@@ -61,7 +61,9 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
+__version__ = "0.1.0"
+
+PROJECTS =Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
 REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
@@ -191,14 +193,29 @@ def files_under(targets):
             yield target
 
 
+def gitleaks():
+    """The gitleaks binary, or None: SCRUBSCRIPT_GITLEAKS names one that is not on PATH."""
+    return shutil.which(os.environ.get("SCRUBSCRIPT_GITLEAKS", "gitleaks"))
+
+
+def need_gitleaks():
+    binary = gitleaks()
+    if not binary:
+        sys.exit("scrubscript: gitleaks is not installed, and it does the detection. Install it "
+                 "(brew install gitleaks, or see https://github.com/gitleaks/gitleaks#installing), "
+                 "or name its binary in SCRUBSCRIPT_GITLEAKS.")
+    return binary
+
+
 def scan(targets, workdir):
+    binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
     config.write_text(gitleaks_config())
     findings = []
     for i, target in enumerate(targets):
         report = workdir / f"report-{i}.json"
         proc = subprocess.run(
-            ["gitleaks", "dir", str(target), "--config", str(config),
+            [binary, "dir", str(target), "--config", str(config),
              "--gitleaks-ignore-path", str(workdir), "--no-banner", "--no-color",
              "--log-level", "error", "--exit-code", "0",
              "--report-format", "json", "--report-path", str(report)],
@@ -455,7 +472,7 @@ def scrub_file(path, findings, apply, scanned_stamp):
 def fingerprint():
     """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
     digest = hashlib.sha256(gitleaks_config().encode())
-    with open(shutil.which("gitleaks"), "rb") as f:
+    with open(need_gitleaks(), "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -568,7 +585,7 @@ def detach(sid, cmd, env):
 
 def schedule(sid, projects):
     """Start a scrub of one ended session after the delay; returns what was done."""
-    if not shutil.which("gitleaks"):
+    if not gitleaks():
         return "not scheduled (gitleaks is not installed)"
     cmd = [sys.executable, os.path.abspath(__file__), "--apply", "--ended", sid]
     # The scrub looks in the projects folder that holds the transcript, so a session
@@ -675,7 +692,8 @@ def run_all(apply, full):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="scrubscript", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--version", action="version", version=f"scrubscript {__version__}")
     parser.add_argument("targets", nargs="*", metavar="session-id|path")
     parser.add_argument("--all", action="store_true", help="every session, each in a memory-capped scope")
     parser.add_argument("--apply", action="store_true", help="rewrite the files; default is a dry run")

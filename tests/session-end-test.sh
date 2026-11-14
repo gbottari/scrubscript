@@ -24,7 +24,7 @@ sid=11111111-2222-4333-8444-555555555555
 mkdir -p "$tmp/projects/-x" && : > "$tmp/projects/-x/$sid.jsonl"
 tp="$tmp/projects/-x/$sid.jsonl"
 
-run() { rm -f "$tmp/args"; printf '%s' "$1" | "$here/scrubscript" --session-end; echo $?; }
+run() { rm -f "$tmp/args"; printf '%s' "$1" | "$here/scrubscript.py" --session-end; echo $?; }
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
@@ -33,7 +33,7 @@ if grep -qx -- '--on-active=900s' "$tmp/args" && grep -qx -- 'MemoryMax=2G' "$tm
     && grep -qx -- '--setenv=HOME' "$tmp/args" \
     && grep -qx -- "--setenv=SCRUBSCRIPT_PROJECTS=$tmp/projects" "$tmp/args" \
     && grep -qx -- "--unit=scrubscript-$sid" "$tmp/args" \
-    && [ "$(tail -4 "$tmp/args" | tr '\n' ' ')" = "$here/scrubscript --apply --ended $sid " ]; then
+    && [ "$(tail -4 "$tmp/args" | tr '\n' ' ')" = "$here/scrubscript.py --apply --ended $sid " ]; then
     ok "schedules a delayed, capped --apply --ended for the session"
 else bad "schedules a delayed, capped --apply --ended for the session: $(tr '\n' ' ' < "$tmp/args")"; fi
 grep -q "reason=prompt_input_exit session=$sid: scrub scheduled in 15 min" "$tmp/log" && ok "logs the end" || bad "logs the end"
@@ -46,6 +46,10 @@ done
 [ "$(FAKE_EXIT=1 run "{\"session_id\":\"$sid\",\"reason\":\"clear\",\"transcript_path\":\"$tp\"}")" = 0 ] \
     && grep -q "reason=clear session=$sid: not scheduled" "$tmp/log" && ok "systemd-run failure logged, exit 0" \
     || bad "systemd-run failure logged, exit 0"
+
+[ "$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" run "{\"session_id\":\"$sid\",\"reason\":\"other\",\"transcript_path\":\"$tp\"}")" = 0 ] \
+    && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (gitleaks is not installed)" "$tmp/log" \
+    && ok "no gitleaks: nothing scheduled, logged, exit 0" || bad "no gitleaks: nothing scheduled, logged, exit 0"
 
 # No user manager: the scrub runs from a detached process. The token is joined from
 # two pieces so this file holds no credential-shaped literal.

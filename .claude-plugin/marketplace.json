@@ -1,0 +1,15 @@
+{
+  "name": "scrubscript",
+  "description": "The scrubscript plugin",
+  "owner": {
+    "name": "Giulio Bottari",
+    "url": "https://github.com/gbottari"
+  },
+  "plugins": [
+    {
+      "name": "scrubscript",
+      "source": "./",
+      "description": "Redacts secrets from a Claude Code session's transcript when the session ends"
+    }
+  ]
+}

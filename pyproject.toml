@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrubscript"
+dynamic = ["version"]
+description = "Redact secrets from Claude Code transcripts when a session ends"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Giulio Bottari" }]
+keywords = ["claude-code", "secrets", "redaction", "transcripts", "gitleaks"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/gbottari/scrubscript"
+Issues = "https://github.com/gbottari/scrubscript/issues"
+
+[project.scripts]
+scrubscript = "scrubscript:main"
+
+[tool.setuptools]
+py-modules = ["scrubscript"]
+
+[tool.setuptools.dynamic]
+version = { attr = "scrubscript.__version__" }

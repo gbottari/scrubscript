@@ -1,0 +1,14 @@
+{
+  "name": "scrubscript",
+  "displayName": "scrubscript",
+  "version": "0.1.0",
+  "description": "Redacts secrets from a Claude Code session's transcript when the session ends: a SessionEnd hook schedules a gitleaks-based scrub that keeps every JSONL line valid",
+  "author": {
+    "name": "Giulio Bottari",
+    "url": "https://github.com/gbottari"
+  },
+  "homepage": "https://github.com/gbottari/scrubscript",
+  "repository": "https://github.com/gbottari/scrubscript",
+  "license": "MIT",
+  "keywords": ["security", "secrets", "transcripts", "hooks", "redaction", "gitleaks"]
+}
