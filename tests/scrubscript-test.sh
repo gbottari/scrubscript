@@ -97,6 +97,7 @@ for procfs in /proc "$tmp/no-proc"; do
     export SCRUBSCRIPT_PROC="$procfs"
     [[ -d $procfs ]] && via="/proc" || via="ps and lsof"
     restore
+    # shellcheck disable=SC2217  # the redirect is the point: sleep holds the file open
     sleep 300 < "$proj/$sid/tool-results/out.txt" & holder=$!
     skipped_while "an open file, read from $via"
     kill "$holder"; holder=
