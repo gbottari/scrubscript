@@ -222,6 +222,31 @@ EOF
 then pass "escape-splitting, straddling and base64 secrets redacted, JSON intact"
 else fail "escape-splitting, straddling and base64 secrets redacted, JSON intact: $(cat "$tmp/shapes.out")"; fi
 
+# Nothing above asked for a backup, so none was made. --backup keeps each original,
+# secrets and all, where only its owner can read it, and a later pass keeps that copy.
+if [[ ! -e "$tmp/backup" ]]; then pass "no copy is kept without --backup"; else fail "no copy is kept without --backup"; fi
+restore
+"$here/scrubscript" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup1.out"
+"$here/scrubscript" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup2.out"
+if python3 - "$tmp/backup" "$tmp/orig" "$sid" <<'EOF'
+import os, stat, sys
+from pathlib import Path
+backup, orig, sid = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+copies = sorted(p for p in backup.rglob("*") if p.is_file())
+originals = {p.name: p.read_bytes() for p in orig.rglob("*") if p.is_file()}
+assert len(copies) == 2, copies
+for copy in copies:
+    name = copy.name.rsplit(".", 1)[0]
+    assert copy.read_bytes() == originals[name], f"{copy} is not the original"
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o600, oct(copy.stat().st_mode)
+assert stat.S_IMODE(backup.stat().st_mode) == 0o700, oct(backup.stat().st_mode)
+EOF
+then pass "--backup keeps each original once, owner-only"
+else fail "--backup keeps each original once, owner-only: $(cat "$tmp/backup1.out")"; fi
+if grep -q "original kept in $tmp/backup" "$tmp/backup1.out" && ! leaks "$proj/$sid.jsonl" && ! leaks "$tmp/backup1.out"; then
+    pass "--backup still redacts and says where the original is"
+else fail "--backup still redacts and says where the original is: $(cat "$tmp/backup1.out")"; fi
+
 # A rules file adds a shape no stock rule knows: named by --rules or found at the
 # default path it is redacted, without one it is left, and it voids the recorded scrub.
 mkdir -p "$tmp/rules"
