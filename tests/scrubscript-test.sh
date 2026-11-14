@@ -15,6 +15,9 @@ trap '[[ -n "$holder" ]] && kill "$holder" 2>/dev/null; rm -rf "$tmp"' EXIT
 export SCRUBSCRIPT_PROJECTS="$tmp/projects"
 export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
 export SCRUBSCRIPT_REGISTRY="$tmp/registry"
+# Away from the rules file of whoever runs the test.
+export XDG_CONFIG_HOME="$tmp/config"
+unset SCRUBSCRIPT_RULES
 mkdir -p "$tmp/registry"
 
 sid=11111111-2222-4333-8444-555555555555
@@ -194,5 +197,41 @@ assert docs[4]["m"] == "token [redacted]"
 EOF
 then pass "escape-splitting, straddling and base64 secrets redacted, JSON intact"
 else fail "escape-splitting, straddling and base64 secrets redacted, JSON intact: $(cat "$tmp/shapes.out")"; fi
+
+# A rules file adds a shape no stock rule knows: named by --rules or found at the
+# default path it is redacted, without one it is left, and it voids the recorded scrub.
+mkdir -p "$tmp/rules"
+ticket="ACME-7Q2M4N6P5R3T"
+cat > "$tmp/rules/extra.toml" <<'EOF'
+[[rules]]
+id = "acme-ticket"
+description = "An internal ticket id"
+regex = '''ACME-[A-Z0-9]{12}'''
+EOF
+plant() { printf '{"m":"see %s for details"}\n' "$ticket" > "$tmp/rules/t.jsonl"; }
+plant
+"$here/scrubscript" --apply "$tmp/rules/t.jsonl" > "$tmp/rules0.out"
+"$here/scrubscript" --apply --rules "$tmp/rules/extra.toml" "$tmp/rules/t.jsonl" > "$tmp/rules1.out"
+if grep -q 'no secrets found' "$tmp/rules0.out" && grep -qF '"see [redacted] for details"' "$tmp/rules/t.jsonl"; then
+    pass "--rules redacts a shape the stock rules leave"
+else fail "--rules redacts a shape the stock rules leave: $(cat "$tmp/rules0.out" "$tmp/rules1.out")"; fi
+plant
+mkdir -p "$XDG_CONFIG_HOME/scrubscript" && cp "$tmp/rules/extra.toml" "$XDG_CONFIG_HOME/scrubscript/rules.toml"
+"$here/scrubscript" --apply "$tmp/rules/t.jsonl" > "$tmp/rules2.out"
+if grep -qF '"see [redacted] for details"' "$tmp/rules/t.jsonl"; then pass "rules file at the default path is read"
+else fail "rules file at the default path is read: $(cat "$tmp/rules2.out")"; fi
+rm -r "$XDG_CONFIG_HOME/scrubscript"
+restore && rm -f "$SCRUBSCRIPT_STATE"
+"$here/scrubscript" --all --apply > /dev/null
+status=0
+"$here/scrubscript" --status > /dev/null || status=$?
+changed=0
+"$here/scrubscript" --rules "$tmp/rules/extra.toml" --status > /dev/null || changed=$?
+if [[ $status == 0 && $changed == 3 ]]; then pass "a rules change voids the recorded scrub"
+else fail "a rules change voids the recorded scrub: exit $status then $changed"; fi
+missing=0
+"$here/scrubscript" --rules "$tmp/rules/none.toml" "$tmp/rules/t.jsonl" > "$tmp/rules3.out" 2>&1 || missing=$?
+if [[ $missing != 0 ]] && grep -q 'no such file' "$tmp/rules3.out"; then pass "a named rules file that is missing stops the run"
+else fail "a named rules file that is missing stops the run: exit $missing"; fi
 
 [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Replace secrets in Claude Code transcripts (or any text files) with [redacted].
 
-    scrubscript [--apply] [--ended] <session-id | path>...
-    scrubscript [--apply] --all
+    scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
+    scrubscript [--apply] [--rules FILE] --all
 
 A session id covers every file Claude Code keeps for that session under
 ~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
@@ -14,8 +14,10 @@ says when that was and how many sessions changed since, exiting 3 when there is 
 record under the current rules, so the next --all would scan everything. Without
 --apply it only reports what it would redact; secret values are never printed.
 
-Detection is gitleaks with its default rules. Each secret gitleaks reports is
-replaced everywhere it occurs in that file. Files are streamed
+Detection is gitleaks with its default rules, plus your own: gitleaks [[rules]] and
+[[allowlists]] tables in ~/.config/scrubscript/rules.toml, or in the file --rules or
+SCRUBSCRIPT_RULES names. Changing the rules voids the record of the last full scrub.
+Each secret gitleaks reports is replaced everywhere it occurs in that file. Files are streamed
 line by line, so memory peaks at the longest line. In JSON and JSONL every edited
 line must still parse: a match that would split an escape or that runs across
 strings is cut per string value instead, and a secret gitleaks found only inside
@@ -80,6 +82,18 @@ targetRules = ["generic-api-key"]
 regexTarget = "secret"
 regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
 """
+DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
+
+
+def gitleaks_config():
+    """The built-in config followed by the user's rules file, when there is one."""
+    named = os.environ.get("SCRUBSCRIPT_RULES")
+    path = Path(named) if named else DEFAULT_RULES
+    if not path.is_file():
+        if named:
+            sys.exit(f"scrubscript: rules file {path}: no such file")
+        return GITLEAKS_CONFIG
+    return GITLEAKS_CONFIG + "\n" + path.read_text()
 
 
 def live_sessions():
@@ -134,7 +148,7 @@ def files_under(targets):
 
 def scan(targets, workdir):
     config = workdir / "gitleaks.toml"
-    config.write_text(GITLEAKS_CONFIG)
+    config.write_text(gitleaks_config())
     findings = []
     for i, target in enumerate(targets):
         report = workdir / f"report-{i}.json"
@@ -365,7 +379,7 @@ def scrub_file(path, findings, apply, scanned_stamp):
 
 def fingerprint():
     """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
-    digest = hashlib.sha256(GITLEAKS_CONFIG.encode())
+    digest = hashlib.sha256(gitleaks_config().encode())
     with open(shutil.which("gitleaks"), "rb") as f:
         digest.update(hashlib.file_digest(f, "sha256").digest())
     return digest.hexdigest()
@@ -466,7 +480,11 @@ def main():
     parser.add_argument("--full", action="store_true", help="with --all, ignore the last full scrub")
     parser.add_argument("--status", action="store_true", help="when the last full scrub ran, what changed since")
     parser.add_argument("--ended", action="store_true", help="the sessions just ended: shorter quiet period")
+    parser.add_argument("--rules", metavar="FILE", help="extra gitleaks rules; default ~/.config/scrubscript/rules.toml")
     args = parser.parse_args()
+    if args.rules:
+        # In the environment, so the per-session runs of --all read the same file.
+        os.environ["SCRUBSCRIPT_RULES"] = os.path.abspath(args.rules)
     if args.status:
         sys.exit(status())
     if bool(args.targets) == args.all:
