@@ -3,6 +3,7 @@
 
     scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
     scrubscript [--apply] [--rules FILE] --all
+    scrubscript --session-end
 
 A session id covers every file Claude Code keeps for that session under
 ~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
@@ -32,8 +33,13 @@ session counts as in use while any process names it (an open file under its id,
 its command line, or ~/.claude/sessions) or it was written in the quiet period,
 and a file that changed between scan and write is skipped. No one signal names
 every live session; the quiet period covers the ones none of them name. --ended
-shortens the quiet period, for a caller that knows the session just ended, such
-as the SessionEnd hook.
+shortens the quiet period, for a caller that knows the session just ended.
+
+--session-end is that caller: registered as a Claude Code SessionEnd hook, it reads
+the hook's payload on stdin and starts `--apply --ended` for that session 15 minutes
+later (SCRUBSCRIPT_DELAY_MINUTES), as a memory-capped systemd user unit where there
+is a user manager and as a detached process elsewhere. It always exits 0, and logs
+what it did, with the scrub's own output, to ~/.local/state/scrubscript/session-end.log.
 """
 
 import argparse
@@ -60,6 +66,10 @@ ENDED_QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_ENDED_QUIET_MINUTES",
 MEMORY_MAX = os.environ.get("SCRUBSCRIPT_MEMORY_MAX", "2G")
 STATE = Path(os.environ.get(
     "SCRUBSCRIPT_STATE", Path.home() / ".local/state/scrubscript/last-full-scrub.json"))
+# What --session-end did at each session end, and the output of the scrubs it started.
+HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "session-end.log"))
+# How long after a session ends its scrub starts: a session can be resumed.
+DELAY_SECONDS = round(60 * float(os.environ.get("SCRUBSCRIPT_DELAY_MINUTES", "15")))
 # Sessions whose --apply left a secret behind or skipped them, so the next --all
 # rescans them however old their files are.
 UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
@@ -462,23 +472,149 @@ def status():
     return 0
 
 
+def systemd_user():
+    """Whether a systemd user manager is here to run a command in a scope or on a timer."""
+    if not shutil.which("systemd-run"):
+        return False
+    probe = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--", "true"],
+                           capture_output=True)
+    return probe.returncode == 0
+
+
+def detach(sid, cmd, env):
+    """Run cmd after the delay in a process of its own session, one per session id.
+
+    The hook that asks for this is gone long before the delay ends, and its process
+    group may be killed with it, so the wait happens in a grandchild that has left the
+    group. A lock file named for the session holds that grandchild's pid.
+    """
+    pending = STATE.parent / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    lock = pending / sid
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            try:
+                os.kill(int(lock.read_text()), 0)
+                return "not scheduled (one is already pending)"
+            except (OSError, ValueError):
+                lock.unlink(missing_ok=True)  # left by a process that is gone
+    else:
+        return "not scheduled (could not take the lock)"
+    ready_r, ready_w = os.pipe()
+    child = os.fork()
+    if child:
+        os.close(fd)
+        os.close(ready_w)
+        os.read(ready_r, 1)  # until the grandchild has written its pid
+        os.close(ready_r)
+        os.waitpid(child, 0)
+        return f"scrub scheduled in {DELAY_SECONDS / 60:g} min (detached process)"
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        os.close(ready_r)
+        os.close(ready_w)
+        null = os.open(os.devnull, os.O_RDONLY)
+        log = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.dup2(null, 0)
+        os.dup2(log, 1)
+        os.dup2(log, 2)
+        time.sleep(DELAY_SECONDS)
+        lock.unlink(missing_ok=True)
+        os.execve(cmd[0], cmd, env)
+    finally:
+        os._exit(1)
+
+
+def schedule(sid, projects):
+    """Start a scrub of one ended session after the delay; returns what was done."""
+    if not shutil.which("gitleaks"):
+        return "not scheduled (gitleaks is not installed)"
+    cmd = [sys.executable, os.path.abspath(__file__), "--apply", "--ended", sid]
+    # The scrub looks in the projects folder that holds the transcript, so a session
+    # saved under another config folder is found too.
+    env = dict(os.environ, SCRUBSCRIPT_PROJECTS=str(projects))
+    if not systemd_user():
+        return detach(sid, cmd, env)
+    # --setenv=HOME: a unit gets the user manager's HOME, which is not this one when a
+    # second Claude Code install runs under a HOME of its own.
+    settings = ["--setenv=HOME"] + [
+        f"--setenv={name}={value}" for name, value in sorted(env.items()) if name.startswith("SCRUBSCRIPT_")]
+    run = subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", f"--on-active={DELAY_SECONDS}s",
+         f"--unit=scrubscript-{sid}", "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0",
+         "-p", "Nice=10", "-p", f"StandardOutput=append:{HOOK_LOG}",
+         "-p", f"StandardError=append:{HOOK_LOG}", *settings, *cmd],
+        capture_output=True)
+    if run.returncode == 0:
+        return f"scrub scheduled in {DELAY_SECONDS / 60:g} min"
+    # The unit name is per session, so this is usually a scrub already pending.
+    return "not scheduled (systemd-run failed; one may already be pending)"
+
+
+def session_end():
+    """The SessionEnd hook: schedule a scrub of the session whose payload is on stdin.
+
+    Claude Code gives the hook about 1.5 s, far short of a scrub, so the scrub runs
+    later and apart. Nothing here may fail the hook: ending a session must always work.
+    """
+    sid, reason, result = "?", "?", "failed"
+    try:
+        HOOK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        reason = str(payload.get("reason") or "?")
+        transcript = payload.get("transcript_path")
+        named = payload.get("session_id")
+        if not isinstance(named, str) or not SESSION_ID.fullmatch(named):
+            result = "no session id"
+        elif not isinstance(transcript, str) or not os.path.isfile(transcript):
+            # A headless run that saves no transcript still ends a session.
+            sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
+        else:
+            sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        result = f"failed: {error}"
+    try:
+        with open(HOOK_LOG, "a") as log:
+            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} SessionEnd reason={reason} "
+                      f"session={sid}: {result}\n")
+    except OSError:
+        pass
+
+
 def run_all(apply, full):
-    """Each session in its own memory-capped, low-priority scope."""
+    """Each session in a run of its own: a memory-capped, low-priority scope under systemd."""
     started = time.time()
     since, pinned = (None, set()) if full else last_full_scrub()
     me = os.path.abspath(__file__)
     sessions = session_ids()
     unchanged, unfinished, failed = 0, set(), 0
     newest = newest_by_session() if since is not None else {}
+    scope = []
+    if systemd_user():
+        # A low CPU weight of its own: a child scope sits outside the caller's, so a
+        # weight set on the caller would not reach it.
+        scope = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={MEMORY_MAX}",
+                 "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--"]
+    else:
+        print("scrubscript: no systemd user manager here, so sessions run without a memory cap",
+              file=sys.stderr)
     for sid in sessions:
         if since is not None and sid not in pinned and newest.get(sid, 0) < since:
             unchanged += 1
             continue
-        # polite's CPU weight: a child scope sits outside the caller's, so a polite
-        # wrapper's weight would not reach it (its core pinning does, by inheritance).
-        cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={MEMORY_MAX}",
-               "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--",
-               sys.executable, me, sid]
+        cmd = scope + [sys.executable, me, sid]
         if apply:
             cmd.insert(-1, "--apply")
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -513,7 +649,12 @@ def main():
     parser.add_argument("--status", action="store_true", help="when the last full scrub ran, what changed since")
     parser.add_argument("--ended", action="store_true", help="the sessions just ended: shorter quiet period")
     parser.add_argument("--rules", metavar="FILE", help="extra gitleaks rules; default ~/.config/scrubscript/rules.toml")
+    parser.add_argument("--session-end", action="store_true",
+                        help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
     args = parser.parse_args()
+    if args.session_end:
+        session_end()
+        return
     if args.rules:
         # In the environment, so the per-session runs of --all read the same file.
         os.environ["SCRUBSCRIPT_RULES"] = os.path.abspath(args.rules)

@@ -160,6 +160,16 @@ if grep -q 'a process still names it' "$tmp/pin1.out" && grep -q 'would redact 3
     pass "session in use during a full scrub is rescanned"
 else fail "session in use during a full scrub is rescanned: $(cat "$tmp/pin1.out" "$tmp/pin2.out")"; fi
 
+# Without a systemd user manager (a systemd-run that fails its probe) --all still runs
+# each session, with no memory cap, and says so.
+mkdir -p "$tmp/nosystemd"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/nosystemd/systemd-run" && chmod +x "$tmp/nosystemd/systemd-run"
+restore && rm -f "$SCRUBSCRIPT_STATE"
+PATH="$tmp/nosystemd:$PATH" "$here/scrubscript" --all --apply > "$tmp/nosd.out" 2> "$tmp/nosd.err"
+if ! leaks "$proj/$sid.jsonl" && grep -q 'without a memory cap' "$tmp/nosd.err"; then
+    pass "--all runs without a systemd user manager"
+else fail "--all runs without a systemd user manager: $(cat "$tmp/nosd.out" "$tmp/nosd.err")"; fi
+
 # Secrets whose byte-level replace would break the JSON, and one inside base64: each
 # is redacted, every line still parses, and a token beside them is not left behind.
 # The JWT and the private key are built here, for the reason the tokens above are.
