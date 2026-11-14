@@ -9,7 +9,8 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
-tmp="$(mktemp -d)"
+# Resolved, because macOS reaches its temp folder through a symlink.
+tmp="$(cd "$(mktemp -d)" && pwd -P)"
 holder=
 trap '[[ -n "$holder" ]] && kill "$holder" 2>/dev/null; rm -rf "$tmp"' EXIT
 export SCRUBSCRIPT_PROJECTS="$tmp/projects"
@@ -47,8 +48,14 @@ with open(path, "w") as f:
     f.writelines(json.dumps(l) + "\n" for l in lines)
 EOF
 printf 'header\n"token %s",\n' "$key3" > "$proj/$sid/tool-results/out.txt"
-find "$tmp/projects" -exec touch -d '2026-01-02 03:04:05' {} +
-before_mtime=$(stat -c %Y "$proj/$sid.jsonl")
+# GNU and BSD disagree on how touch and stat take and print a time, so times go
+# through Python.
+aged() { python3 -c 'import os, sys, time
+t = time.time() - 60 * float(sys.argv[1])
+for path in sys.argv[2:]: os.utime(path, (t, t))' "$@"; }
+mtime() { python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+find "$tmp/projects" -exec touch -t 202601020304.05 {} +
+before_mtime=$(mtime "$proj/$sid.jsonl")
 cp -a "$tmp/projects" "$tmp/orig"
 
 fails=0
@@ -72,7 +79,7 @@ if grep -qF "KeyError: 'abcdefghijkl' Error:SomethingWentWrong Time:123456789012
     pass "near-misses left alone"
 else fail "near-misses left alone"; fi
 if jq -c . "$proj/$sid.jsonl" > /dev/null 2>&1; then pass "JSONL still parses"; else fail "JSONL still parses"; fi
-if [[ $(stat -c %Y "$proj/$sid.jsonl") == "$before_mtime" ]]; then pass "mtime kept"; else fail "mtime kept"; fi
+if [[ $(mtime "$proj/$sid.jsonl") == "$before_mtime" ]]; then pass "mtime kept"; else fail "mtime kept"; fi
 if leaks "$tmp/dry.out" || leaks "$tmp/apply.out"; then fail "no key value printed"; else pass "no key value printed"; fi
 
 restore() { rm -rf "$tmp/projects" && cp -a "$tmp/orig" "$tmp/projects"; }
@@ -105,7 +112,7 @@ skipped_while "the session registry"
 rm "$tmp/registry/$$.json"
 
 restore
-touch -d '-30 minutes' "$proj/$sid.jsonl"
+aged 30 "$proj/$sid.jsonl"
 "$here/scrubscript" --apply "$sid" > "$tmp/ended1.out"
 "$here/scrubscript" --apply --ended "$sid" > "$tmp/ended2.out"
 if grep -q 'SKIP session' "$tmp/ended1.out" && ! leaks "$proj/$sid.jsonl"; then
@@ -142,7 +149,7 @@ if grep -q 'would redact 1 secret' "$tmp/all3.out"; then
 else fail "session written since the scrub is rescanned: $(cat "$tmp/all3.out")"; fi
 # A session skipped for its quiet period must not count as scrubbed afterwards.
 restore && rm -f "$SCRUBSCRIPT_STATE"
-touch -d '-30 minutes' "$proj/$sid.jsonl"
+aged 30 "$proj/$sid.jsonl"
 SCRUBSCRIPT_QUIET_MINUTES=60 "$here/scrubscript" --all --apply > "$tmp/all4.out"
 "$here/scrubscript" --all > "$tmp/all5.out"
 if grep -q "SKIP session" "$tmp/all4.out" && grep -q 'would redact 3 secret' "$tmp/all5.out"; then

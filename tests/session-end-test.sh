@@ -7,7 +7,7 @@
 # The hook always exits 0.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd); fail=0
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 # The probe for a user manager is the --scope call; every other call is a schedule.
 cat > "$tmp/bin/systemd-run" <<EOF
