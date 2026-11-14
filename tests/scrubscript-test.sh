@@ -1,0 +1,198 @@
+#!/bin/bash
+# Tests scrubscript on a fake projects tree with fake credentials: a dry run changes
+# nothing, --apply redacts each credential across the transcript and tool-results while
+# JSONL stays valid and mtime is kept, the text around a credential and near-misses
+# stay, and no credential is printed. A session some process names (an open file, its
+# command line, the session registry) or one written in the quiet period is skipped,
+# --ended shortens that period, and --all --apply records the scrub so the next --all
+# skips untouched sessions but rescans one written or skipped since.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+tmp="$(mktemp -d)"
+holder=
+trap '[[ -n "$holder" ]] && kill "$holder" 2>/dev/null; rm -rf "$tmp"' EXIT
+export SCRUBSCRIPT_PROJECTS="$tmp/projects"
+export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
+export SCRUBSCRIPT_REGISTRY="$tmp/registry"
+mkdir -p "$tmp/registry"
+
+sid=11111111-2222-4333-8444-555555555555
+proj="$tmp/projects/-home-someone"
+mkdir -p "$proj/$sid/tool-results"
+
+# Fake credentials of real shapes (two GitHub tokens, a GitLab token, an AWS key id).
+# Each is joined from two pieces so this file holds no credential-shaped literal: a
+# secret scanner run over the repo finds nothing, and the files written below still
+# carry whole ones.
+key1="gh""p_R4nD0mT0k3nB0dyZ7xQ2mN6pL5vK3wJ8cYtH"
+key2="gl""pat-x7Kq2mVb9TzL4pNc8RyH"
+key3="gh""p_k9WmT2xVb7QpL4zNc8RyH3sJd6FgA1uEoX5i"
+aws="AK""IAZ7Q2M4N6P5R3TXV2"
+python3 - "$proj/$sid.jsonl" "$key1" "$key2" "$aws" <<'EOF'
+import json, sys
+path, k1, k2, aws = sys.argv[1:]
+lines = [
+    {"type": "user", "message": {"content": "line\nGITHUB_TOKEN=" + k1 + "\n  'name': 'ci'"}},
+    {"type": "assistant", "message": {"content": "curl -H 'PRIVATE-TOKEN: " + k2 + "' https://x"}},
+    {"type": "assistant", "message": {"content": "export AWS_ACCESS_KEY_ID=" + aws}},
+    {"type": "user", "message": {"content": "KeyError: 'abcdefghijkl' Error:SomethingWentWrong Time:1234567890123"}},
+    # Joined for the same reason: a stock scan reads the flag after "oauth-…" as a key.
+    {"type": "assistant", "message": {"betas": ["oauth-2025-04-20", "interleaved-" + "thinking-2025-05-14"]}},
+]
+with open(path, "w") as f:
+    f.writelines(json.dumps(l) + "\n" for l in lines)
+EOF
+printf 'header\n"token %s",\n' "$key3" > "$proj/$sid/tool-results/out.txt"
+find "$tmp/projects" -exec touch -d '2026-01-02 03:04:05' {} +
+before_mtime=$(stat -c %Y "$proj/$sid.jsonl")
+cp -a "$tmp/projects" "$tmp/orig"
+
+fails=0
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1"; fails=$((fails + 1)); }
+leaks() { grep -qF -e "$key1" -e "$key2" -e "$key3" -e "$aws" "$1"; }
+
+"$here/scrubscript" "$sid" > "$tmp/dry.out"
+if diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "dry run changes nothing"; else fail "dry run changes nothing"; fi
+if grep -q 'would redact 3 secret' "$tmp/dry.out" && grep -q 'would redact 1 secret.*out.txt' "$tmp/dry.out"; then
+    pass "dry run reports both files"
+else fail "dry run reports both files: $(cat "$tmp/dry.out")"; fi
+
+"$here/scrubscript" --apply "$sid" > "$tmp/apply.out"
+if leaks "$proj/$sid.jsonl" || leaks "$proj/$sid/tool-results/out.txt"; then fail "every key redacted"; else pass "every key redacted"; fi
+if grep -qF 'GITHUB_TOKEN=[redacted]' "$proj/$sid.jsonl" && grep -qF '"token [redacted]"' "$proj/$sid/tool-results/out.txt"; then
+    pass "text beside a credential kept"
+else fail "text beside a credential kept"; fi
+if grep -qF "KeyError: 'abcdefghijkl' Error:SomethingWentWrong Time:1234567890123" "$proj/$sid.jsonl" \
+    && grep -qF 'interleaved-thinking-2025-05-14' "$proj/$sid.jsonl"; then
+    pass "near-misses left alone"
+else fail "near-misses left alone"; fi
+if jq -c . "$proj/$sid.jsonl" > /dev/null 2>&1; then pass "JSONL still parses"; else fail "JSONL still parses"; fi
+if [[ $(stat -c %Y "$proj/$sid.jsonl") == "$before_mtime" ]]; then pass "mtime kept"; else fail "mtime kept"; fi
+if leaks "$tmp/dry.out" || leaks "$tmp/apply.out"; then fail "no key value printed"; else pass "no key value printed"; fi
+
+restore() { rm -rf "$tmp/projects" && cp -a "$tmp/orig" "$tmp/projects"; }
+
+# Each signal alone marks the session in use; it must come out untouched.
+skipped_while() { # name; the holder is already running as $holder, or a registry entry exists
+    "$here/scrubscript" --apply "$sid" > "$tmp/live.out" 2>&1
+    if grep -q 'a process still names it' "$tmp/live.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then
+        pass "in use by $1: skipped"
+    else fail "in use by $1: skipped: $(cat "$tmp/live.out")"; fi
+}
+restore
+sleep 300 < "$proj/$sid/tool-results/out.txt" & holder=$!
+skipped_while "an open file"
+kill "$holder"; holder=
+restore
+python3 -c 'import time; time.sleep(300)' --resume "$sid" & holder=$!
+skipped_while "a command line"
+kill "$holder"; holder=
+restore
+printf '{"pid": %s, "sessionId": "%s"}\n' "$$" "$sid" > "$tmp/registry/$$.json"
+skipped_while "the session registry"
+rm "$tmp/registry/$$.json"
+
+restore
+touch -d '-30 minutes' "$proj/$sid.jsonl"
+"$here/scrubscript" --apply "$sid" > "$tmp/ended1.out"
+"$here/scrubscript" --apply --ended "$sid" > "$tmp/ended2.out"
+if grep -q 'SKIP session' "$tmp/ended1.out" && ! leaks "$proj/$sid.jsonl"; then
+    pass "--ended scrubs a session the full quiet period would skip"
+else fail "--ended scrubs a session the full quiet period would skip: $(cat "$tmp/ended1.out" "$tmp/ended2.out")"; fi
+
+restore
+touch "$proj/$sid/tool-results/out.txt"
+"$here/scrubscript" --apply "$sid" > "$tmp/quiet.out"
+if grep -q "SKIP session $sid" "$tmp/quiet.out" && leaks "$proj/$sid.jsonl"; then
+    pass "recently written session skipped"
+else fail "recently written session skipped: $(cat "$tmp/quiet.out")"; fi
+
+status=0
+"$here/scrubscript" --status > "$tmp/status1.out" || status=$?
+if [[ $status == 3 ]] && grep -q 'no full scrub' "$tmp/status1.out"; then pass "--status with no record exits 3"
+else fail "--status with no record exits 3: exit $status"; fi
+
+# Quiet period 0, so a write right after the scrub counts as newer than it.
+export SCRUBSCRIPT_QUIET_MINUTES=0
+restore
+"$here/scrubscript" --all --apply > "$tmp/all1.out"
+"$here/scrubscript" --all > "$tmp/all2.out"
+if [[ -f "$SCRUBSCRIPT_STATE" ]] && grep -q '1 unchanged since the last full scrub' "$tmp/all2.out" \
+    && ! grep -q 'would redact' "$tmp/all2.out"; then
+    pass "full scrub recorded, untouched session skipped next time"
+else fail "full scrub recorded, untouched session skipped next time: $(cat "$tmp/all2.out")"; fi
+if "$here/scrubscript" --status | grep -q '0 session(s) to scan'; then pass "--status after a full scrub"
+else fail "--status after a full scrub"; fi
+printf '{"c":"token %s"}\n' "$key1" >> "$proj/$sid.jsonl"
+"$here/scrubscript" --all > "$tmp/all3.out"
+if grep -q 'would redact 1 secret' "$tmp/all3.out"; then
+    pass "session written since the scrub is rescanned"
+else fail "session written since the scrub is rescanned: $(cat "$tmp/all3.out")"; fi
+# A session skipped for its quiet period must not count as scrubbed afterwards.
+restore && rm -f "$SCRUBSCRIPT_STATE"
+touch -d '-30 minutes' "$proj/$sid.jsonl"
+SCRUBSCRIPT_QUIET_MINUTES=60 "$here/scrubscript" --all --apply > "$tmp/all4.out"
+"$here/scrubscript" --all > "$tmp/all5.out"
+if grep -q "SKIP session" "$tmp/all4.out" && grep -q 'would redact 3 secret' "$tmp/all5.out"; then
+    pass "session skipped as recent is rescanned"
+else fail "session skipped as recent is rescanned: $(cat "$tmp/all4.out" "$tmp/all5.out")"; fi
+if leaks "$tmp/all1.out" || leaks "$tmp/all2.out" || leaks "$tmp/all3.out"; then fail "--all prints no key value"; else pass "--all prints no key value"; fi
+
+# A session in use during a full scrub is pinned, however old its files are.
+restore && rm -f "$SCRUBSCRIPT_STATE"
+python3 -c 'import time; time.sleep(300)' --resume "$sid" & holder=$!
+"$here/scrubscript" --all --apply > "$tmp/pin1.out"
+kill "$holder"; holder=
+"$here/scrubscript" --all > "$tmp/pin2.out"
+if grep -q 'a process still names it' "$tmp/pin1.out" && grep -q 'would redact 3 secret' "$tmp/pin2.out"; then
+    pass "session in use during a full scrub is rescanned"
+else fail "session in use during a full scrub is rescanned: $(cat "$tmp/pin1.out" "$tmp/pin2.out")"; fi
+
+# Secrets whose byte-level replace would break the JSON, and one inside base64: each
+# is redacted, every line still parses, and a token beside them is not left behind.
+# The JWT and the private key are built here, for the reason the tokens above are.
+mkdir -p "$tmp/shapes"
+python3 - "$tmp/shapes/t.jsonl" "$tmp/shapes/planted.json" "$aws" "$key1" <<'EOF'
+import json, base64, sys
+out, planted, aws, token = sys.argv[1:]
+
+def b64url(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+signature = base64.urlsafe_b64encode(b"CurbedSignatureTestOnly123456").rstrip(b"=").decode()
+jwt = ".".join([b64url({"alg": "HS256", "typ": "JWT"}), b64url({"sub": "user-3f9a2c", "iat": 1700000000}), signature])
+body = base64.b64encode(bytes(range(7, 70))).decode()
+dashes = "-" * 5
+begin = dashes + "BEGIN RSA PRIVATE " + "KEY" + dashes
+end = dashes + "END RSA PRIVATE " + "KEY" + dashes
+pem = begin + "\n" + body + "\n" + end
+blob = base64.b64encode(("# deploy env\nexport AWS_ACCESS_KEY_ID=" + aws + "\nexport REGION=us-west-2\n").encode()).decode()
+lines = [
+    {"m": "curl -H \"Authorization: Bearer " + jwt + "\" https://x"},  # jwt swallows the \ of \"
+    {"m": json.dumps({"stdout": pem})},                                 # key escaped twice
+    {"a": begin, "b": body + end},                                      # match spans two strings
+    {"m": "base64 of deploy.env: " + blob + " end"},                    # found only by decoding
+    {"m": "token " + token},
+]
+open(out, "w").writelines(json.dumps(l) + "\n" for l in lines)
+json.dump([jwt[:20], body[:20], aws, token], open(planted, "w"))
+EOF
+"$here/scrubscript" --apply "$tmp/shapes/t.jsonl" > "$tmp/shapes.out" 2>&1
+if python3 - "$tmp/shapes/t.jsonl" "$tmp/shapes/planted.json" <<'EOF'
+import json, base64, re, sys
+raw = open(sys.argv[1]).read()
+docs = [json.loads(l) for l in raw.splitlines()]
+for leak in json.load(open(sys.argv[2])):
+    assert leak not in raw, leak
+assert docs[0]["m"] == 'curl -H "Authorization: Bearer [redacted]" https://x', docs[0]
+assert set(docs[2]) == {"a", "b"}, docs[2]
+blob = re.search(r"[A-Za-z0-9+/=]{24,}", docs[3]["m"]).group(0)
+assert b"AWS_ACCESS_KEY_ID=[redacted]\nexport REGION" in base64.b64decode(blob), "base64 not re-encoded"
+assert docs[4]["m"] == "token [redacted]"
+EOF
+then pass "escape-splitting, straddling and base64 secrets redacted, JSON intact"
+else fail "escape-splitting, straddling and base64 secrets redacted, JSON intact: $(cat "$tmp/shapes.out")"; fi
+
+[[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

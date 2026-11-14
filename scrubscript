@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Replace secrets in Claude Code transcripts (or any text files) with [redacted].
+
+    scrubscript [--apply] [--ended] <session-id | path>...
+    scrubscript [--apply] --all
+
+A session id covers every file Claude Code keeps for that session under
+~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
+subagents). A path is scanned as given, file or folder. --all runs every session,
+each in its own memory-capped scope, so one huge transcript cannot exhaust the
+machine. A finished --all --apply records when it ran, and the next --all skips
+every session untouched since then; --full scans them all regardless. --status
+says when that was and how many sessions changed since, exiting 3 when there is no
+record under the current rules, so the next --all would scan everything. Without
+--apply it only reports what it would redact; secret values are never printed.
+
+Detection is gitleaks with its default rules. Each secret gitleaks reports is
+replaced everywhere it occurs in that file. Files are streamed
+line by line, so memory peaks at the longest line. In JSON and JSONL every edited
+line must still parse: a match that would split an escape or that runs across
+strings is cut per string value instead, and a secret gitleaks found only inside
+base64 is redacted in the decoded blob, which is then encoded again. --apply rescans
+what it rewrote, since removing one secret can expose another gitleaks did not
+report beside it. A file it still cannot redact cleanly is left untouched.
+
+A session still in use is skipped, and --all pins it for the next pass. Claude
+Code opens a transcript only to append and closes it again, so replacing the file
+loses nothing as long as no write lands between reading it and replacing it. A
+session counts as in use while any process names it (an open file under its id,
+its command line, or ~/.claude/sessions) or it was written in the quiet period,
+and a file that changed between scan and write is skipped. No one signal names
+every live session; the quiet period covers the ones none of them name. --ended
+shortens the quiet period, for a caller that knows the session just ended, such
+as the SessionEnd hook.
+"""
+
+import argparse
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
+REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
+QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
+ENDED_QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_ENDED_QUIET_MINUTES", "10"))
+# Per-session cap under --all: a breach kills that one run, not the desktop.
+MEMORY_MAX = os.environ.get("SCRUBSCRIPT_MEMORY_MAX", "2G")
+STATE = Path(os.environ.get(
+    "SCRUBSCRIPT_STATE", Path.home() / ".local/state/scrubscript/last-full-scrub.json"))
+# Sessions whose --apply left a secret behind or skipped them, so the next --all
+# rescans them however old their files are.
+UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
+REDACTED = b"[redacted]"
+# Shorter values are left alone: replacing every occurrence of a short string
+# would hit ordinary text.
+MIN_SECRET_LEN = 8
+MAX_PASSES = 3
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+GITLEAKS_CONFIG = r"""
+title = "scrubscript"
+[extend]
+useDefault = true
+
+# Transcripts list the API beta flags of each request, and generic-api-key reads a
+# flag after "oauth-2025-04-20" as a key: most of its hits in transcripts are these.
+[[allowlists]]
+description = "Anthropic API beta-flag names, such as interleaved-thinking-2025-05-14"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
+"""
+
+
+def live_sessions():
+    """Session ids some process names: in an open file, its command line, or the registry."""
+    ids = set()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            cmdline = (proc / "cmdline").read_bytes().decode(errors="replace")
+            # A scrub run names the sessions it scrubs; it is not using them.
+            if "scrubscript" not in cmdline:
+                ids.update(SESSION_ID.findall(cmdline))
+            for fd in (proc / "fd").iterdir():
+                ids.update(SESSION_ID.findall(os.readlink(fd)))
+        except OSError:
+            continue
+    for entry in REGISTRY.glob("*.json"):
+        try:
+            record = json.loads(entry.read_text())
+            os.kill(int(record["pid"]), 0)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        ids.add(record.get("sessionId", ""))
+    return ids
+
+
+def session_ids():
+    return sorted({p.stem for p in PROJECTS.glob("*/*.jsonl") if SESSION_ID.fullmatch(p.stem)})
+
+
+def resolve(arg):
+    """Targets for one command-line argument, and whether it names a session."""
+    if SESSION_ID.fullmatch(arg):
+        targets = sorted(PROJECTS.glob(f"*/{arg}.jsonl")) + sorted(
+            p for p in PROJECTS.glob(f"*/{arg}") if p.is_dir()
+        )
+        if not targets:
+            sys.exit(f"scrubscript: no session {arg} under {PROJECTS}")
+        return targets, True
+    path = Path(arg)
+    if not path.exists():
+        sys.exit(f"scrubscript: {arg}: no such file, folder or session id")
+    return [path], False
+
+
+def files_under(targets):
+    for target in targets:
+        if target.is_dir():
+            yield from (p for p in target.rglob("*") if p.is_file())
+        else:
+            yield target
+
+
+def scan(targets, workdir):
+    config = workdir / "gitleaks.toml"
+    config.write_text(GITLEAKS_CONFIG)
+    findings = []
+    for i, target in enumerate(targets):
+        report = workdir / f"report-{i}.json"
+        proc = subprocess.run(
+            ["gitleaks", "dir", str(target), "--config", str(config),
+             "--gitleaks-ignore-path", str(workdir), "--no-banner", "--no-color",
+             "--log-level", "error", "--exit-code", "0",
+             "--report-format", "json", "--report-path", str(report)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr}")
+        findings += json.loads(report.read_text() or "[]")
+        report.unlink()
+    return findings
+
+
+def parses(line):
+    try:
+        json.loads(line)
+    except ValueError:
+        return False
+    return True
+
+
+def trimmed(secret):
+    """The secret without a trailing backslash that opens the next JSON escape.
+
+    gitleaks' jwt rule admits backslashes, so in `\"Bearer eyJ...\"` it swallows the
+    backslash of the closing escaped quote; replacing that leaves a bare quote.
+    """
+    run = len(secret) - len(secret.rstrip(b"\\"))
+    return secret[:-1] if run % 2 else secret
+
+
+JSON_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"')
+
+
+def escaped_at(line, i):
+    """Whether line[i] is the character an escape's backslash applies to."""
+    run = 0
+    while i - run > 0 and line[i - run - 1] == 0x5C:
+        run += 1
+    return run % 2 == 1
+
+
+def cut_spans(line, spans):
+    """Redact the part of each JSON string value a span covers, keeping the JSON valid.
+
+    A match can straddle JSON structure (a private key whose match runs on into the
+    next string, a token ending on its closing quote), so the cut is made per string
+    value, widened so no escape is split, and object keys are left alone.
+    """
+    cuts = []
+    for token in JSON_STRING.finditer(line):
+        ts, te = token.start() + 1, token.end() - 1
+        rest = line[token.end():token.end() + 64].lstrip()
+        if rest.startswith(b":"):
+            continue
+        for a, b in spans:
+            s, e = max(a, ts), min(b, te)
+            if s >= e:
+                continue
+            if escaped_at(line, s):
+                s -= 1
+            if e < te and escaped_at(line, e):
+                e += 1
+            cuts.append((s, e))
+    merged = []
+    for s, e in sorted(cuts):
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    for s, e in reversed(merged):
+        line = line[:s] + REDACTED + line[e:]
+    return line
+
+
+def crosses_strings(secret):
+    """Whether the match holds an unescaped quote, so it runs across JSON strings."""
+    run = 0
+    for byte in secret:
+        if byte == 0x22 and run % 2 == 0:
+            return True
+        run = run + 1 if byte == 0x5C else 0
+    return False
+
+
+def redact_line(line, secrets, check_json):
+    """(new line, secrets found on it, or None when it cannot be redacted cleanly)."""
+    present = [s for s in secrets if trimmed(s) in line]
+    if not present:
+        return line, present
+    new = line
+    for secret in present:
+        new = new.replace(trimmed(secret), REDACTED)
+    # Replacing a match that crosses strings can still parse with a key cut out of it.
+    straddles = check_json and any(crosses_strings(trimmed(s)) for s in present)
+    if not check_json or not new.strip() or (parses(new) and not straddles):
+        return new, present
+    spans = []
+    for secret in present:
+        t, start = trimmed(secret), 0
+        while (k := line.find(t, start)) >= 0:
+            spans.append((k, k + len(t)))
+            start = k + 1
+    new = cut_spans(line, spans)
+    return (new if parses(new) else None), present
+
+
+# A base64 run, possibly wrapped: inside a JSON string a line break is the two bytes \n.
+BASE64_RUN = re.compile(rb"(?:[A-Za-z0-9+/_-]{4,}(?:(?:\\r)?\\n)?)+={0,2}")
+
+
+def redact_base64(line, secrets):
+    """(new line, secrets redacted) for secrets gitleaks found only by decoding base64.
+
+    Each run that decodes to bytes holding a secret is decoded, redacted and encoded
+    again, keeping its line width. Its content changes length, which is harmless in a
+    transcript but would corrupt a binary attachment, and no secret is found in one.
+    """
+    done = set()
+
+    def decode(chunks):
+        """(bytes, urlsafe) or (None, False)."""
+        flat = b"".join(chunks)
+        if len(flat) < 24:
+            return None, False
+        urlsafe = b"-" in flat or b"_" in flat
+        try:
+            padded = flat + b"=" * (-len(flat) % 4)
+            if urlsafe:
+                return base64.b64decode(padded, altchars=b"-_", validate=True), True
+            return base64.b64decode(padded, validate=True), False
+        except (binascii.Error, ValueError):
+            return None, False
+
+    def recode(match):
+        parts = re.split(rb"(?:\\r)?\\n", match.group(0))
+        # A word before a line break reads as a chunk too, so the blob may start a
+        # chunk or two in; it ends at the first chunk wider than its wrap width.
+        for start in range(min(3, len(parts))):
+            width, end = len(parts[start]), start + 1
+            while end < len(parts) and len(parts[end - 1]) == width and len(parts[end]) <= width:
+                end += 1
+            raw, urlsafe = decode(parts[start:end])
+            hit = [s for s in secrets if raw is not None and s in raw]
+            if not hit:
+                continue
+            for secret in sorted(hit, key=len, reverse=True):
+                raw = raw.replace(secret, REDACTED)
+            done.update(hit)
+            encoded = base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)
+            if not parts[end - 1].endswith(b"="):
+                encoded = encoded.rstrip(b"=")
+            wrapped = [encoded[i:i + width] for i in range(0, len(encoded), width)] if end - start > 1 else [encoded]
+            return b"\\n".join(parts[:start] + wrapped + parts[end:])
+        return match.group(0)
+
+    return BASE64_RUN.sub(recode, line), done
+
+
+def stamp(path):
+    st = path.stat()
+    return st.st_size, st.st_mtime_ns
+
+
+def scrub_file(path, findings, apply, scanned_stamp):
+    """Redact one file, streaming it line by line; returns a one-line report."""
+    rules = Counter(f["RuleID"] for f in findings)
+    candidates = {f["Secret"].encode() for f in findings}
+    too_short = sum(1 for s in candidates if len(s) < MIN_SECRET_LEN)
+    secrets = sorted((s for s in candidates if len(s) >= MIN_SECRET_LEN), key=len, reverse=True)
+    by_line = defaultdict(set)
+    for f in findings:
+        if len(f["Secret"]) >= MIN_SECRET_LEN:
+            by_line[f["StartLine"]].add(f["Secret"].encode())
+    summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
+    if stamp(path) != scanned_stamp:
+        return f"SKIP {path}: changed since the scan ({summary})"
+
+    seen = set()
+    check_json = path.suffix in (".jsonl", ".json")
+    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
+    try:
+        with open(path, "rb") as src:
+            for number, line in enumerate(src, 1):
+                new, present = redact_line(line, secrets, check_json)
+                encoded = [s for s in by_line.get(number, ()) if s not in present]
+                if new is not None and encoded:
+                    new, done = redact_base64(new, encoded)
+                    present = present + sorted(done)
+                if new is None or any(trimmed(s) in new for s in present) or (
+                        check_json and new.strip() and not parses(new)):
+                    if out:
+                        out.close()
+                        os.unlink(out.name)
+                    return f"SKIP {path}: a secret could not be redacted cleanly ({summary})"
+                seen.update(present)
+                if out:
+                    out.write(new)
+        if out:
+            out.close()
+            if not seen or stamp(path) != scanned_stamp:
+                os.unlink(out.name)
+                if seen:
+                    return f"SKIP {path}: changed while redacting ({summary})"
+            else:
+                st = path.stat()
+                os.chmod(out.name, st.st_mode & 0o7777)
+                os.replace(out.name, path)
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except BaseException:
+        if out and os.path.exists(out.name):
+            out.close()
+            os.unlink(out.name)
+        raise
+
+    notes = []
+    if too_short:
+        notes.append(f"{too_short} too short to redact")
+    if len(secrets) > len(seen):
+        notes.append(f"{len(secrets) - len(seen)} found only after decoding, left in place")
+    verb = "redacted" if apply else "would redact"
+    return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
+
+
+def fingerprint():
+    """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
+    digest = hashlib.sha256(GITLEAKS_CONFIG.encode())
+    with open(shutil.which("gitleaks"), "rb") as f:
+        digest.update(hashlib.file_digest(f, "sha256").digest())
+    return digest.hexdigest()
+
+
+def last_full_scrub():
+    """(time, pinned session ids) of the last full --apply under these rules."""
+    try:
+        state = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return None, set()
+    if state.get("fingerprint") != fingerprint():
+        return None, set()
+    return state["since"], set(state["rescan"])
+
+
+def newest_by_session():
+    """Newest mtime among each session's files, from one walk of the tree."""
+    newest = {}
+    for root, _, files in os.walk(PROJECTS):
+        # <project>/<id>.jsonl, or anything under <project>/<id>/.
+        parts = Path(root).relative_to(PROJECTS).parts
+        for name in files:
+            if len(parts) == 1:
+                sid = name.removesuffix(".jsonl") if name.endswith(".jsonl") else None
+            else:
+                sid = parts[1] if len(parts) > 1 else None
+            if sid and SESSION_ID.fullmatch(sid):
+                try:
+                    mtime = os.stat(os.path.join(root, name)).st_mtime
+                except OSError:
+                    continue
+                newest[sid] = max(newest.get(sid, 0), mtime)
+    return newest
+
+
+def status():
+    since, pinned = last_full_scrub()
+    if since is None:
+        print("scrubscript: no full scrub under the current rules; the next --all scans "
+              "every session (hours): run scrubscript --all --apply.")
+        return 3
+    ran = json.loads(STATE.read_text())["ran"]
+    newest = newest_by_session()
+    pending = sum(1 for sid in session_ids() if sid in pinned or newest.get(sid, 0) >= since)
+    # Every --all --apply moves the record, incremental runs included.
+    print(f"scrubscript: last --all --apply {ran}; {pending} session(s) to scan since")
+    return 0
+
+
+def run_all(apply, full):
+    """Each session in its own memory-capped, low-priority scope."""
+    started = time.time()
+    since, pinned = (None, set()) if full else last_full_scrub()
+    me = os.path.abspath(__file__)
+    sessions = session_ids()
+    unchanged, unfinished, failed = 0, set(), 0
+    newest = newest_by_session() if since is not None else {}
+    for sid in sessions:
+        if since is not None and sid not in pinned and newest.get(sid, 0) < since:
+            unchanged += 1
+            continue
+        # polite's CPU weight: a child scope sits outside the caller's, so a polite
+        # wrapper's weight would not reach it (its core pinning does, by inheritance).
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={MEMORY_MAX}",
+               "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--",
+               sys.executable, me, sid]
+        if apply:
+            cmd.insert(-1, "--apply")
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        lines = proc.stdout.splitlines()
+        if proc.returncode != 0:
+            failed += 1
+            lines.append(f"FAILED {sid}: exit {proc.returncode}")
+        for line in lines:
+            if not line.startswith(("no secrets found", "dry run:")):
+                print(line, flush=True)
+            if any(mark in line for mark in UNFINISHED):
+                unfinished.add(sid)
+    print(f"{len(sessions)} sessions: {unchanged} unchanged since the last full scrub, "
+          f"{len(unfinished)} left unfinished")
+    if apply:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps({
+            "since": started - QUIET_SECONDS,
+            "ran": time.strftime("%Y-%m-%d %H:%M", time.localtime(started)),
+            "fingerprint": fingerprint(),
+            "rescan": sorted(unfinished),
+        }, indent=2) + "\n")
+    return 1 if failed else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("targets", nargs="*", metavar="session-id|path")
+    parser.add_argument("--all", action="store_true", help="every session, each in a memory-capped scope")
+    parser.add_argument("--apply", action="store_true", help="rewrite the files; default is a dry run")
+    parser.add_argument("--full", action="store_true", help="with --all, ignore the last full scrub")
+    parser.add_argument("--status", action="store_true", help="when the last full scrub ran, what changed since")
+    parser.add_argument("--ended", action="store_true", help="the sessions just ended: shorter quiet period")
+    args = parser.parse_args()
+    if args.status:
+        sys.exit(status())
+    if bool(args.targets) == args.all:
+        parser.error("give session ids or paths, or --all")
+
+    if args.all:
+        sys.exit(run_all(args.apply, args.full))
+
+    quiet = ENDED_QUIET_SECONDS if args.ended else QUIET_SECONDS
+    live = live_sessions()
+    targets = []
+    for arg in args.targets:
+        t, is_session = resolve(arg)
+        named = live & set(SESSION_ID.findall(arg if is_session else str(Path(arg).resolve())))
+        if named:
+            print(f"SKIP session {' '.join(sorted(named))}: a process still names it")
+            continue
+        if is_session:
+            newest = max(p.stat().st_mtime for p in files_under(t))
+            if time.time() - newest < quiet:
+                print(f"SKIP session {arg}: written in the last {quiet // 60} min")
+                continue
+        targets += t
+    if not targets:
+        return
+
+    # Redacting one secret can expose another gitleaks did not report beside it, so
+    # --apply rescans what it rewrote until a pass changes nothing.
+    for attempt in range(MAX_PASSES if args.apply else 1):
+        stamps = {p.resolve(): stamp(p) for p in files_under(targets)}
+        with tempfile.TemporaryDirectory(prefix="scrubscript-") as workdir:
+            findings = scan(targets, Path(workdir))
+        by_file = defaultdict(list)
+        for f in findings:
+            by_file[Path(f["File"])].append(f)
+        rewritten = []
+        for path in sorted(by_file):
+            report = scrub_file(path, by_file[path], args.apply, stamps[path.resolve()])
+            print(report if attempt == 0 else f"pass {attempt + 1}: {report}")
+            if report.startswith("redacted") and not report.startswith("redacted 0 "):
+                rewritten.append(path)
+        if not by_file and attempt == 0:
+            print("no secrets found")
+        if not rewritten:
+            break
+        targets = rewritten
+    if by_file and not args.apply:
+        print("dry run: rerun with --apply to rewrite these files")
+
+
+if __name__ == "__main__":
+    main()
