@@ -84,14 +84,21 @@ skipped_while() { # name; the holder is already running as $holder, or a registr
         pass "in use by $1: skipped"
     else fail "in use by $1: skipped: $(cat "$tmp/live.out")"; fi
 }
-restore
-sleep 300 < "$proj/$sid/tool-results/out.txt" & holder=$!
-skipped_while "an open file"
-kill "$holder"; holder=
-restore
-python3 -c 'import time; time.sleep(300)' --resume "$sid" & holder=$!
-skipped_while "a command line"
-kill "$holder"; holder=
+# Processes are read from /proc where there is one and from ps and lsof elsewhere; a
+# /proc that does not exist puts the second way under test on Linux too.
+for procfs in /proc "$tmp/no-proc"; do
+    export SCRUBSCRIPT_PROC="$procfs"
+    [[ -d $procfs ]] && via="/proc" || via="ps and lsof"
+    restore
+    sleep 300 < "$proj/$sid/tool-results/out.txt" & holder=$!
+    skipped_while "an open file, read from $via"
+    kill "$holder"; holder=
+    restore
+    python3 -c 'import time; time.sleep(300)' --resume "$sid" & holder=$!
+    skipped_while "a command line, read from $via"
+    kill "$holder"; holder=
+done
+unset SCRUBSCRIPT_PROC
 restore
 printf '{"pid": %s, "sessionId": "%s"}\n' "$$" "$sid" > "$tmp/registry/$$.json"
 skipped_while "the session registry"

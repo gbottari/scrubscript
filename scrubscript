@@ -53,6 +53,7 @@ from pathlib import Path
 
 PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
 REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
+PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
 ENDED_QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_ENDED_QUIET_MINUTES", "10"))
 # Per-session cap under --all: a breach kills that one run, not the desktop.
@@ -96,19 +97,49 @@ def gitleaks_config():
     return GITLEAKS_CONFIG + "\n" + path.read_text()
 
 
+def process_mentions():
+    """(command line, open file paths) of the running processes.
+
+    Linux reads /proc. Where there is none (macOS), ps gives the command lines and
+    lsof the open files, as one entry with no command line; without lsof only the
+    command lines are seen, and the quiet period covers what that misses.
+    """
+    if (PROC / "self").exists():
+        for proc in PROC.glob("[0-9]*"):
+            try:
+                cmdline = (proc / "cmdline").read_bytes().decode(errors="replace")
+            except OSError:
+                continue
+            files = []
+            try:
+                for fd in (proc / "fd").iterdir():
+                    files.append(os.readlink(fd))
+            except OSError:
+                pass
+            yield cmdline, files
+        return
+    ps = subprocess.run(["ps", "-A", "-ww", "-o", "args="],
+                        capture_output=True, text=True, errors="replace")
+    for line in ps.stdout.splitlines():
+        yield line, []
+    if shutil.which("lsof"):
+        try:
+            lsof = subprocess.run(["lsof", "-nP", "-Fn"], capture_output=True, text=True,
+                                  errors="replace", timeout=120)
+        except subprocess.TimeoutExpired:
+            return
+        yield "", [line[1:] for line in lsof.stdout.splitlines() if line.startswith("n")]
+
+
 def live_sessions():
     """Session ids some process names: in an open file, its command line, or the registry."""
     ids = set()
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            cmdline = (proc / "cmdline").read_bytes().decode(errors="replace")
-            # A scrub run names the sessions it scrubs; it is not using them.
-            if "scrubscript" not in cmdline:
-                ids.update(SESSION_ID.findall(cmdline))
-            for fd in (proc / "fd").iterdir():
-                ids.update(SESSION_ID.findall(os.readlink(fd)))
-        except OSError:
-            continue
+    for cmdline, files in process_mentions():
+        # A scrub run names the sessions it scrubs; it is not using them.
+        if "scrubscript" not in cmdline:
+            ids.update(SESSION_ID.findall(cmdline))
+        for name in files:
+            ids.update(SESSION_ID.findall(name))
     for entry in REGISTRY.glob("*.json"):
         try:
             record = json.loads(entry.read_text())
@@ -381,7 +412,8 @@ def fingerprint():
     """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
     digest = hashlib.sha256(gitleaks_config().encode())
     with open(shutil.which("gitleaks"), "rb") as f:
-        digest.update(hashlib.file_digest(f, "sha256").digest())
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
     return digest.hexdigest()
 
 
