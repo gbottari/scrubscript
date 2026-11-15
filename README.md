@@ -41,7 +41,7 @@ In a terminal:
 claude plugin install scrubscript --marketplace gbottari/scrubscript
 ```
 
-The plugin registers two hooks, `SessionEnd` and `SessionStart`, and that is the whole setup. To see it work, end a session, then read `~/.local/state/scrubscript/session-end.log`:
+The plugin registers two hooks, `SessionEnd` and `SessionStart`, and that is the whole setup. To see it work, end a session, then read `~/.local/state/scrubscript/hooks.log`:
 
 ```
 2026-11-14T18:55:15-0300 SessionEnd reason=prompt_input_exit session=c25e2e65-…: scrub scheduled in 5 s

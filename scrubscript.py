@@ -44,7 +44,7 @@ signals still apply.
 the hook's payload on stdin and starts `--apply --ended` for that session a few
 seconds later (SCRUBSCRIPT_DELAY_SECONDS, 5), as a memory-capped systemd user unit
 where there is a user manager and as a detached process elsewhere. It always exits 0, and logs
-what it did, with the scrub's own output, to ~/.local/state/scrubscript/session-end.log.
+what it did, with the scrub's own output, to ~/.local/state/scrubscript/hooks.log.
 
 A session that is killed runs no SessionEnd hook. --session-start, registered as a
 SessionStart hook, covers those: it notes the session as started, and at most every
@@ -83,8 +83,8 @@ QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
 MEMORY_MAX = os.environ.get("SCRUBSCRIPT_MEMORY_MAX", "2G")
 STATE = Path(os.environ.get(
     "SCRUBSCRIPT_STATE", Path.home() / ".local/state/scrubscript/last-full-scrub.json"))
-# What --session-end did at each session end, and the output of the scrubs it started.
-HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "session-end.log"))
+# What the two hooks did, and the output of the scrubs and sweeps they started.
+HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "hooks.log"))
 # How long after a session ends its scrub starts: long enough for Claude Code to
 # finish writing and exit, short enough that the secret is not left lying.
 DELAY_SECONDS = round(float(os.environ.get("SCRUBSCRIPT_DELAY_SECONDS", "5")))
