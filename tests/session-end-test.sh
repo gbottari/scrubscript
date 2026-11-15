@@ -47,9 +47,9 @@ done
     && grep -q "reason=clear session=$sid: not scheduled" "$tmp/log" && ok "systemd-run failure logged, exit 0" \
     || bad "systemd-run failure logged, exit 0"
 
-[ "$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" run "{\"session_id\":\"$sid\",\"reason\":\"other\",\"transcript_path\":\"$tp\"}")" = 0 ] \
-    && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (gitleaks is not installed)" "$tmp/log" \
-    && ok "no gitleaks: nothing scheduled, logged, exit 0" || bad "no gitleaks: nothing scheduled, logged, exit 0"
+[ "$(SCRUBSCRIPT_SCANNER="$tmp/no-scanner" run "{\"session_id\":\"$sid\",\"reason\":\"other\",\"transcript_path\":\"$tp\"}")" = 0 ] \
+    && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (no secret scanner is installed)" "$tmp/log" \
+    && ok "no scanner: nothing scheduled, logged, exit 0" || bad "no scanner: nothing scheduled, logged, exit 0"
 
 # No user manager: the scrub runs from a detached process. The token is joined from
 # two pieces so this file holds no credential-shaped literal.

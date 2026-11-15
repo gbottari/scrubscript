@@ -84,6 +84,8 @@ REDACTED = b"[redacted]"
 # would hit ordinary text.
 MIN_SECRET_LEN = 8
 MAX_PASSES = 3
+# Scanners that take gitleaks' commands and config, in the order they are looked for.
+SCANNERS = ("gitleaks", "betterleaks")
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 GITLEAKS_CONFIG = r"""
@@ -193,22 +195,35 @@ def files_under(targets):
             yield target
 
 
-def gitleaks():
-    """The gitleaks binary, or None: SCRUBSCRIPT_GITLEAKS names one that is not on PATH."""
-    return shutil.which(os.environ.get("SCRUBSCRIPT_GITLEAKS", "gitleaks"))
+def scanner():
+    """The binary that does the detection, or None.
+
+    SCRUBSCRIPT_SCANNER names one, by path or by name. Otherwise it is the first of
+    SCANNERS on PATH: gitleaks, then Betterleaks, its successor, whose v1 takes the same
+    commands and config.
+    """
+    named = os.environ.get("SCRUBSCRIPT_SCANNER")
+    if named:
+        return shutil.which(named)
+    for name in SCANNERS:
+        binary = shutil.which(name)
+        if binary:
+            return binary
+    return None
 
 
-def need_gitleaks():
-    binary = gitleaks()
+def need_scanner():
+    binary = scanner()
     if not binary:
-        sys.exit("scrubscript: gitleaks is not installed, and it does the detection. Install it "
-                 "(brew install gitleaks, or see https://github.com/gitleaks/gitleaks#installing), "
-                 "or name its binary in SCRUBSCRIPT_GITLEAKS.")
+        sys.exit("scrubscript: no secret scanner is installed, and one does the detection. Install "
+                 "gitleaks (brew install gitleaks, or see "
+                 "https://github.com/gitleaks/gitleaks#installing), or name a scanner's binary in "
+                 "SCRUBSCRIPT_SCANNER.")
     return binary
 
 
 def scan(targets, workdir):
-    binary = need_gitleaks()
+    binary = need_scanner()
     config = workdir / "gitleaks.toml"
     config.write_text(gitleaks_config())
     findings = []
@@ -472,7 +487,7 @@ def scrub_file(path, findings, apply, scanned_stamp):
 def fingerprint():
     """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
     digest = hashlib.sha256(gitleaks_config().encode())
-    with open(need_gitleaks(), "rb") as f:
+    with open(need_scanner(), "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -585,8 +600,8 @@ def detach(sid, cmd, env):
 
 def schedule(sid, projects):
     """Start a scrub of one ended session after the delay; returns what was done."""
-    if not gitleaks():
-        return "not scheduled (gitleaks is not installed)"
+    if not scanner():
+        return "not scheduled (no secret scanner is installed)"
     cmd = [sys.executable, os.path.abspath(__file__), "--apply", "--ended", sid]
     # The scrub looks in the projects folder that holds the transcript, so a session
     # saved under another config folder is found too.
