@@ -128,7 +128,7 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 ## ⚠️ Limits
 
 - **The secret is on disk for the whole session.** The scrub starts seconds after the session ends, not before. scrubscript shortens the exposure; it does not prevent it.
-- **A killed session fires no `SessionEnd` hook.** Run `scrubscript --all --apply` now and then, or from a timer, to catch those.
+- **A killed session fires no `SessionEnd` hook.** Closing a pane in a terminal multiplexer can kill it that way: in a test, one did, while `/exit`, `/clear` and a plain hang-up all ran the hook. Run `scrubscript --all --apply` now and then, or from a timer, to catch those.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it. A change there needs a change here.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
