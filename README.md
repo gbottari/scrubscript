@@ -46,38 +46,17 @@ The plugin registers two hooks, `SessionEnd` and `SessionStart`, and that is the
 redacted 2 secret(s) in /home/you/.claude/projects/-home-you-app/c25e2e65-….jsonl: 1 github-pat, 1 aws-access-token
 ```
 
-### What about the sessions I already have?
+### Past sessions
 
-The hooks scrub the sessions that end after you install the plugin, and the first sweep looks back one day. Older transcripts still hold whatever they held. To scrub them, type this in any session:
+The hooks scrub the sessions that end after you install the plugin, and the first sweep looks back one day. Older transcripts still hold whatever they held. To scrub every one of them, type this in any session:
 
 ```
-/scrubscript:scrub
+/scrubscript:scrub all
 ```
 
-The skill runs `scrubscript --doctor` to check the setup, then a dry run over every session. It applies the redactions only after you say yes. It costs no context until you type it, because Claude Code never loads it on its own. Ask it for anything else scrubscript does too, such as scrubbing one session now or adding a rule of your own.
+The skill shows what it would redact and applies the redactions only after you say yes. It costs no context until you type it, because Claude Code never loads it on its own. Give it a session id instead of `all` to scrub one session now, or ask it for anything else scrubscript does, such as adding a rule of your own.
 
-### Without the plugin
-
-Install the `scrubscript` command:
-
-```bash
-uv tool install git+https://github.com/gbottari/scrubscript   # or: pipx install git+https://…
-```
-
-Then register the hooks yourself in `~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "scrubscript --session-end", "timeout": 5 }] }
-    ],
-    "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "scrubscript --session-start", "timeout": 5 }] }
-    ]
-  }
-}
-```
+To run scrubscript without the plugin, see [INSTALL.md](INSTALL.md).
 
 ## 🧩 Where it fits
 
@@ -143,6 +122,22 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 
 ## ⚙️ How it works
 
+```mermaid
+flowchart TD
+  ended[Session ends] --> endhook[SessionEnd hook schedules a scrub]
+  endhook --> wait[Wait 5 s]
+  started[Session starts] --> starthook[SessionStart hook starts a sweep]
+  starthook --> missed[Sessions that ended without their hook]
+  wait --> inuse{Still in use?}
+  missed --> inuse
+  inuse -- yes --> later[Left for the next sweep]
+  inuse -- no --> scan[Scan with gitleaks]
+  scan --> redact[Redact each secret]
+  redact --> again{New secret in the rewritten files?}
+  again -- yes, up to 3 passes --> redact
+  again -- no --> done[Done]
+```
+
 The `SessionEnd` hook, `scrubscript --session-end`, reads the hook's JSON payload on stdin: `session_id`, `transcript_path` and `reason`. Claude Code gives it about 1.5 seconds, far too little for a scan, so it schedules one and returns. Each scrub then goes through five steps:
 
 1. **Wait.** The scrub starts after `SCRUBSCRIPT_DELAY_SECONDS`, 5 by default, so Claude Code can finish writing and exit. Where a systemd user manager runs, the scrub is a transient unit with a memory cap. Elsewhere it is a detached process, one per session.
@@ -154,8 +149,6 @@ The `SessionEnd` hook, `scrubscript --session-end`, reads the hook's JSON payloa
 A file that changes between the scan and the write is skipped, so a write from Claude Code is never lost. The rewrite goes through a temporary file and a rename, and the file's modification time is kept.
 
 The `SessionStart` hook, `scrubscript --session-start`, is for the sessions that never reached their `SessionEnd`. It notes that the session started and which Claude Code process runs it, and at most every `SCRUBSCRIPT_SWEEP_MINUTES` it starts a sweep, in the background like a scrub. A sweep looks at the sessions written since the last sweep. One whose process is gone is over, and is scrubbed at once. One with no process on record is scrubbed once it has been quiet for `SCRUBSCRIPT_QUIET_MINUTES`. The hook prints nothing, so it adds nothing to the session's context.
-
-Sessions often start together, each running the hook. One hook among them starts the sweep, because the check and the mark for "a sweep is due" happen under a file lock. One sweep runs at a time, because a sweep holds a lock for its whole run and a second one leaves at once. A session counts as written at the moment it starts, so a sweep leaves alone one that was resumed while it runs.
 
 scrubscript makes no network calls. Beside the hook log it keeps three kinds of record: when the last full `--all --apply` ran and which sessions it had to skip, the same for the last sweep of each projects folder, and one small file per session it saw start.
 
