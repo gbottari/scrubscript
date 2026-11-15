@@ -36,10 +36,10 @@ Requirements: Python 3.9 or later and gitleaks 8.19 or later (`brew install gitl
 
 When gitleaks is not installed, scrubscript looks for [Betterleaks](https://github.com/betterleaks/betterleaks), its successor, and drives it the same way. Betterleaks v1 is said to accept gitleaks' commands and config. That pairing has not been tested here yet, so treat it as experimental.
 
-In Claude Code:
+In a terminal:
 
 ```
-/plugin install scrubscript --marketplace gbottari/scrubscript
+claude plugin install scrubscript --marketplace gbottari/scrubscript
 ```
 
 The plugin registers the `SessionEnd` hook, and that is the whole setup. To see it work, end a session, then read `~/.local/state/scrubscript/session-end.log`:
