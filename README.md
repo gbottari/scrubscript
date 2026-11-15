@@ -161,7 +161,7 @@ Each is an environment variable.
 | `SCRUBSCRIPT_BACKUP` | unset | Folder that receives each original before a rewrite |
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
 | `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
-| `SCRUBSCRIPT_PROJECTS` | `~/.claude/projects` | Where the transcripts are |
+| `SCRUBSCRIPT_PROJECTS` | `projects` under `~/.claude`, or under `CLAUDE_CONFIG_DIR` | Where the transcripts are |
 
 ## 🧪 Tests
 
