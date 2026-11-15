@@ -3,7 +3,7 @@
 
     scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
     scrubscript [--apply] [--rules FILE] --all
-    scrubscript --session-end
+    scrubscript --session-end | --session-start | --sweep
 
 A session id covers every file Claude Code keeps for that session under
 ~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
@@ -45,11 +45,20 @@ the hook's payload on stdin and starts `--apply --ended` for that session a few
 seconds later (SCRUBSCRIPT_DELAY_SECONDS, 5), as a memory-capped systemd user unit
 where there is a user manager and as a detached process elsewhere. It always exits 0, and logs
 what it did, with the scrub's own output, to ~/.local/state/scrubscript/session-end.log.
+
+A session that is killed runs no SessionEnd hook. --session-start, registered as a
+SessionStart hook, covers those: it notes the session as started, and at most every
+SCRUBSCRIPT_SWEEP_MINUTES (10) starts --sweep, apart from the hook in the same way.
+A sweep scrubs the sessions written since the last sweep that are no longer in use.
+A session counts as written at the moment it starts, so one resumed while a sweep
+runs is left alone. Sessions may start together: one hook among them starts the
+sweep, and one sweep runs at a time.
 """
 
 import argparse
 import base64
 import binascii
+import fcntl
 import hashlib
 import json
 import os
@@ -64,7 +73,7 @@ from pathlib import Path
 
 __version__ = "0.1.0"
 
-PROJECTS =Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
+PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
 REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
@@ -77,6 +86,12 @@ HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "session-e
 # How long after a session ends its scrub starts: long enough for Claude Code to
 # finish writing and exit, short enough that the secret is not left lying.
 DELAY_SECONDS = round(float(os.environ.get("SCRUBSCRIPT_DELAY_SECONDS", "5")))
+# One empty file per session a SessionStart hook saw start, named for its id.
+STARTED = STATE.parent / "started"
+# The least time between two sweeps that --session-start starts.
+SWEEP_SECONDS = 60 * float(os.environ.get("SCRUBSCRIPT_SWEEP_MINUTES", "10"))
+# How far back the first sweep of a projects folder looks. Older sessions are --all's.
+FIRST_SWEEP_SECONDS = 24 * 3600
 # Sessions whose --apply left a secret behind or skipped them, so the next --all
 # rescans them however old their files are.
 UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
@@ -165,6 +180,14 @@ def live_sessions():
             continue
         ids.add(record.get("sessionId", ""))
     return ids
+
+
+def started_at(sid):
+    """When a SessionStart hook last saw the session start, or 0."""
+    try:
+        return (STARTED / sid).stat().st_mtime
+    except OSError:
+        return 0
 
 
 def session_ids():
@@ -533,16 +556,17 @@ def systemd_user():
     return probe.returncode == 0
 
 
-def detach(sid, cmd, env):
-    """Run cmd after the delay in a process of its own session, one per session id.
+def detach(name, cmd, env, delay):
+    """Run cmd after the delay in a process of its own session; why not, or None.
 
     The hook that asks for this is gone long before the delay ends, and its process
     group may be killed with it, so the wait happens in a grandchild that has left the
-    group. A lock file named for the session holds that grandchild's pid.
+    group. A lock file under that name holds the grandchild's pid until the delay is
+    over, so a second request for the same name starts nothing.
     """
     pending = STATE.parent / "pending"
     pending.mkdir(parents=True, exist_ok=True)
-    lock = pending / sid
+    lock = pending / name
     for _ in range(2):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -550,11 +574,11 @@ def detach(sid, cmd, env):
         except FileExistsError:
             try:
                 os.kill(int(lock.read_text()), 0)
-                return "not scheduled (one is already pending)"
+                return "one is already pending"
             except (OSError, ValueError):
                 lock.unlink(missing_ok=True)  # left by a process that is gone
     else:
-        return "not scheduled (could not take the lock)"
+        return "could not take the lock"
     ready_r, ready_w = os.pipe()
     child = os.fork()
     if child:
@@ -563,7 +587,7 @@ def detach(sid, cmd, env):
         os.read(ready_r, 1)  # until the grandchild has written its pid
         os.close(ready_r)
         os.waitpid(child, 0)
-        return f"scrub scheduled in {DELAY_SECONDS} s (detached process)"
+        return None
     try:
         os.setsid()
         if os.fork():
@@ -577,39 +601,70 @@ def detach(sid, cmd, env):
         os.dup2(null, 0)
         os.dup2(log, 1)
         os.dup2(log, 2)
-        time.sleep(DELAY_SECONDS)
+        time.sleep(delay)
         lock.unlink(missing_ok=True)
         os.execve(cmd[0], cmd, env)
     finally:
         os._exit(1)
 
 
+def start_apart(name, args, projects, delay):
+    """Run this script with args outside the hook's process; (started, a note on how).
+
+    A hook has about 1.5 s and may be killed with its process group, so the work runs
+    as a memory-capped systemd user unit where there is a user manager and as a
+    detached process elsewhere. One unit or process per name at a time.
+    """
+    cmd = [sys.executable, os.path.abspath(__file__), *args]
+    # The work looks in the projects folder that holds the transcript, so a session
+    # saved under another config folder is found too.
+    env = dict(os.environ, SCRUBSCRIPT_PROJECTS=str(projects))
+    if not systemd_user():
+        why = detach(name, cmd, env, delay)
+        return why is None, why or "detached process"
+    # --setenv=HOME: a unit gets the user manager's HOME, which is not this one when a
+    # second Claude Code install runs under a HOME of its own.
+    settings = ["--setenv=HOME"] + [
+        f"--setenv={key}={value}" for key, value in sorted(env.items()) if key.startswith("SCRUBSCRIPT_")]
+    # AccuracySec: a timer may fire up to a minute late by default, far past the delay.
+    timer = [f"--on-active={delay}s", "--timer-property=AccuracySec=1s"] if delay else []
+    run = subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", *timer,
+         f"--unit=scrubscript-{name}", "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0",
+         "-p", "Nice=10", "-p", f"StandardOutput=append:{HOOK_LOG}",
+         "-p", f"StandardError=append:{HOOK_LOG}", *settings, *cmd],
+        capture_output=True)
+    # The unit name is taken while a unit of that name exists, so a failure is
+    # usually one already pending.
+    return run.returncode == 0, "" if run.returncode == 0 else "systemd-run failed; one may already be pending"
+
+
 def schedule(sid, projects):
     """Start a scrub of one ended session after the delay; returns what was done."""
     if not gitleaks():
         return "not scheduled (gitleaks is not installed)"
-    cmd = [sys.executable, os.path.abspath(__file__), "--apply", "--ended", sid]
-    # The scrub looks in the projects folder that holds the transcript, so a session
-    # saved under another config folder is found too.
-    env = dict(os.environ, SCRUBSCRIPT_PROJECTS=str(projects))
-    if not systemd_user():
-        return detach(sid, cmd, env)
-    # --setenv=HOME: a unit gets the user manager's HOME, which is not this one when a
-    # second Claude Code install runs under a HOME of its own.
-    settings = ["--setenv=HOME"] + [
-        f"--setenv={name}={value}" for name, value in sorted(env.items()) if name.startswith("SCRUBSCRIPT_")]
-    run = subprocess.run(
-        # AccuracySec: a timer may fire up to a minute late by default, far past the delay.
-        ["systemd-run", "--user", "--quiet", "--collect", f"--on-active={DELAY_SECONDS}s",
-         "--timer-property=AccuracySec=1s",
-         f"--unit=scrubscript-{sid}", "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0",
-         "-p", "Nice=10", "-p", f"StandardOutput=append:{HOOK_LOG}",
-         "-p", f"StandardError=append:{HOOK_LOG}", *settings, *cmd],
-        capture_output=True)
-    if run.returncode == 0:
-        return f"scrub scheduled in {DELAY_SECONDS} s"
-    # The unit name is per session, so this is usually a scrub already pending.
-    return "not scheduled (systemd-run failed; one may already be pending)"
+    started, note = start_apart(sid, ["--apply", "--ended", sid], projects, DELAY_SECONDS)
+    if not started:
+        return f"not scheduled ({note})"
+    return f"scrub scheduled in {DELAY_SECONDS} s" + (f" ({note})" if note else "")
+
+
+def hook_payload():
+    """The hook's JSON payload from stdin, or an empty dict for anything else."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def log_hook(event, detail, sid, result):
+    try:
+        with open(HOOK_LOG, "a") as log:
+            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {event} {detail} "
+                      f"session={sid}: {result}\n")
+    except OSError:
+        pass
 
 
 def session_end():
@@ -621,12 +676,7 @@ def session_end():
     sid, reason, result = "?", "?", "failed"
     try:
         HOOK_LOG.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            payload = json.loads(sys.stdin.read() or "{}")
-        except ValueError:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload = hook_payload()
         reason = str(payload.get("reason") or "?")
         transcript = payload.get("transcript_path")
         named = payload.get("session_id")
@@ -639,35 +689,75 @@ def session_end():
             sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
     except Exception as error:  # noqa: BLE001 - see the docstring
         result = f"failed: {error}"
+    log_hook("SessionEnd", f"reason={reason}", sid, result)
+
+
+def sweep_is_due():
+    """Whether this session start should start a sweep: at most one per SWEEP_SECONDS.
+
+    Sessions often start together, each running this hook. The check and the mark
+    happen under a lock on the mark's own file, so of any number of hooks running at
+    once exactly one finds the sweep due.
+    """
+    fd = os.open(STATE.parent / "sweep-started", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        with open(HOOK_LOG, "a") as log:
-            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} SessionEnd reason={reason} "
-                      f"session={sid}: {result}\n")
-    except OSError:
-        pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # a hook running at this moment is deciding it
+        mark = os.fstat(fd)
+        if mark.st_size and time.time() - mark.st_mtime < SWEEP_SECONDS:
+            return False
+        os.pwrite(fd, b"1", 0)
+        return True
+    finally:
+        os.close(fd)
 
 
-def run_all(apply, full):
-    """Each session in a run of its own: a memory-capped, low-priority scope under systemd."""
-    started = time.time()
-    since, pinned = (None, set()) if full else last_full_scrub()
+def session_start():
+    """The SessionStart hook: note the session as started, and start a sweep when one is due.
+
+    The sweep is what reaches a session that ended with no SessionEnd hook run, by a
+    crash or a kill. Nothing here may fail the hook or print: a SessionStart hook's
+    output goes into the session's context.
+    """
+    sid, source, result = "?", "?", None
+    try:
+        HOOK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        payload = hook_payload()
+        source = str(payload.get("source") or "?")
+        named = payload.get("session_id")
+        if isinstance(named, str) and SESSION_ID.fullmatch(named):
+            sid = named
+            STARTED.mkdir(parents=True, exist_ok=True)
+            (STARTED / sid).touch()
+        transcript = payload.get("transcript_path")
+        projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
+        # Without gitleaks there is nothing to start; --session-end logs that.
+        if projects.is_dir() and gitleaks() and sweep_is_due():
+            started, note = start_apart("sweep", ["--sweep"], projects, 0)
+            result = "sweep started" + (f" ({note})" if note else "") if started else f"no sweep ({note})"
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        result = f"failed: {error}"
+    if result:
+        log_hook("SessionStart", f"source={source}", sid, result)
+
+
+def scope_prefix():
+    """The command prefix that runs one session's scrub in a memory-capped, low-priority scope."""
+    if not systemd_user():
+        return []
+    # A low CPU weight of its own: a child scope sits outside the caller's, so a
+    # weight set on the caller would not reach it.
+    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={MEMORY_MAX}",
+            "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--"]
+
+
+def scrub_each(sessions, apply, scope, show_skips=True):
+    """Scrub each session in a run of its own; (ids left unfinished, ids skipped as in use, failures)."""
     me = os.path.abspath(__file__)
-    sessions = session_ids()
-    unchanged, unfinished, failed = 0, set(), 0
-    newest = newest_by_session() if since is not None else {}
-    scope = []
-    if systemd_user():
-        # A low CPU weight of its own: a child scope sits outside the caller's, so a
-        # weight set on the caller would not reach it.
-        scope = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={MEMORY_MAX}",
-                 "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--"]
-    else:
-        print("scrubscript: no systemd user manager here, so sessions run without a memory cap",
-              file=sys.stderr)
+    unfinished, skipped, failed = set(), set(), 0
     for sid in sessions:
-        if since is not None and sid not in pinned and newest.get(sid, 0) < since:
-            unchanged += 1
-            continue
         cmd = scope + [sys.executable, me, sid]
         if apply:
             cmd.insert(-1, "--apply")
@@ -677,11 +767,31 @@ def run_all(apply, full):
             failed += 1
             lines.append(f"FAILED {sid}: exit {proc.returncode}")
         for line in lines:
+            if line.startswith("SKIP"):
+                skipped.add(sid)
+                if not show_skips:
+                    continue
             if not line.startswith(("no secrets found", "dry run:")):
                 print(line, flush=True)
             if any(mark in line for mark in UNFINISHED):
                 unfinished.add(sid)
-    print(f"{len(sessions)} sessions: {unchanged} unchanged since the last full scrub, "
+    return unfinished, skipped, failed
+
+
+def run_all(apply, full):
+    """Every session changed since the last full scrub, or every session without one."""
+    started = time.time()
+    since, pinned = (None, set()) if full else last_full_scrub()
+    sessions = session_ids()
+    newest = newest_by_session() if since is not None else {}
+    scope = scope_prefix()
+    if not scope:
+        print("scrubscript: no systemd user manager here, so sessions run without a memory cap",
+              file=sys.stderr)
+    changed = [sid for sid in sessions
+               if since is None or sid in pinned or newest.get(sid, 0) >= since]
+    unfinished, _, failed = scrub_each(changed, apply, scope)
+    print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
           f"{len(unfinished)} left unfinished")
     if apply:
         STATE.parent.mkdir(parents=True, exist_ok=True)
@@ -692,6 +802,56 @@ def run_all(apply, full):
             "rescan": sorted(unfinished),
         }, indent=2) + "\n")
     return 1 if failed else 0
+
+
+def sweep():
+    """Scrub the sessions written since the last sweep that are no longer in use.
+
+    A session too recent to tell from a live one, or still named by a process, is kept
+    for the next sweep. One whose scrub failed is not: the next sweep would fail the
+    same way, and --all still reaches it. The first sweep looks back a day. The record
+    is the sweep's own, one per projects folder and apart from the full scrub's, so a
+    new gitleaks build does not stop the sweeps. One sweep runs at a time; a second
+    one leaves at once.
+    """
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    lock = os.open(STATE.parent / "sweep.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    started = time.time()
+    folder = hashlib.sha256(str(PROJECTS.resolve()).encode()).hexdigest()[:12]
+    record = STATE.parent / f"sweep-{folder}.json"
+    try:
+        state = json.loads(record.read_text())
+        since, kept = float(state["since"]), set(state["rescan"])
+    except (OSError, ValueError, KeyError, TypeError):
+        since, kept = started - FIRST_SWEEP_SECONDS, set()
+    newest = newest_by_session()
+    due, recent = [], set()
+    for sid in session_ids():
+        if sid not in kept and newest.get(sid, 0) < since:
+            continue
+        if started - max(newest.get(sid, 0), started_at(sid)) < QUIET_SECONDS:
+            recent.add(sid)
+        else:
+            due.append(sid)
+    _, skipped, failed = scrub_each(due, True, scope_prefix(), show_skips=False)
+    again = recent | skipped
+    partial = record.with_suffix(".tmp")
+    partial.write_text(json.dumps({"since": started, "rescan": sorted(again)}, indent=2) + "\n")
+    os.replace(partial, record)
+    for mark in STARTED.glob("*"):
+        try:
+            if started - mark.stat().st_mtime > QUIET_SECONDS:
+                mark.unlink()
+        except OSError:
+            pass
+    if due:
+        print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(due)} session(s) scanned, "
+              f"{failed} failed, {len(again)} to look at again", flush=True)
+    return 0
 
 
 def main():
@@ -708,6 +868,10 @@ def main():
                         help="keep each file's original there before rewriting it; the copies hold the secrets")
     parser.add_argument("--session-end", action="store_true",
                         help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
+    parser.add_argument("--session-start", action="store_true",
+                        help="as a Claude Code SessionStart hook: start a sweep when one is due")
+    parser.add_argument("--sweep", action="store_true",
+                        help="scrub the sessions written since the last sweep that are no longer in use")
     args = parser.parse_args()
     if args.backup:
         # In the environment, like --rules, and for the scrub --session-end starts.
@@ -715,11 +879,16 @@ def main():
     if args.session_end:
         session_end()
         return
+    if args.session_start:
+        session_start()
+        return
     if args.rules:
         # In the environment, so the per-session runs of --all read the same file.
         os.environ["SCRUBSCRIPT_RULES"] = os.path.abspath(args.rules)
     if args.status:
         sys.exit(status())
+    if args.sweep:
+        sys.exit(sweep())
     if bool(args.targets) == args.all:
         parser.error("give session ids or paths, or --all")
 
@@ -736,9 +905,9 @@ def main():
             print(f"SKIP session {' '.join(sorted(named))}: a process still names it")
             continue
         if is_session:
-            newest = max(p.stat().st_mtime for p in files_under(t))
+            newest = max(max(p.stat().st_mtime for p in files_under(t)), started_at(arg))
             if time.time() - newest < quiet:
-                print(f"SKIP session {arg}: written in the last {quiet // 60} min; "
+                print(f"SKIP session {arg}: written or started in the last {quiet // 60} min; "
                       "add --ended if the session is over")
                 continue
         targets += t
