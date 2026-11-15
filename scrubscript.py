@@ -50,8 +50,10 @@ A session that is killed runs no SessionEnd hook. --session-start, registered as
 SessionStart hook, covers those: it notes the session as started, and at most every
 SCRUBSCRIPT_SWEEP_MINUTES (10) starts --sweep, apart from the hook in the same way.
 A sweep scrubs the sessions written since the last sweep that are no longer in use.
-A session counts as written at the moment it starts, so one resumed while a sweep
-runs is left alone. Sessions may start together: one hook among them starts the
+The hook records which Claude Code process runs the session, so a sweep knows a
+session is over once that process is gone, and scrubs it without waiting out the
+quiet period. A session counts as written at the moment it starts, so one resumed
+while a sweep runs is left alone. Sessions may start together: one hook among them starts the
 sweep, and one sweep runs at a time.
 """
 
@@ -86,7 +88,8 @@ HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "session-e
 # How long after a session ends its scrub starts: long enough for Claude Code to
 # finish writing and exit, short enough that the secret is not left lying.
 DELAY_SECONDS = round(float(os.environ.get("SCRUBSCRIPT_DELAY_SECONDS", "5")))
-# One empty file per session a SessionStart hook saw start, named for its id.
+# One file per session a SessionStart hook saw start, named for its id and holding the
+# pid of the Claude Code process that runs it, when the hook could tell.
 STARTED = STATE.parent / "started"
 # The least time between two sweeps that --session-start starts.
 SWEEP_SECONDS = 60 * float(os.environ.get("SCRUBSCRIPT_SWEEP_MINUTES", "10"))
@@ -188,6 +191,24 @@ def started_at(sid):
         return (STARTED / sid).stat().st_mtime
     except OSError:
         return 0
+
+
+def process_of(sid):
+    """The pid of the Claude Code process a SessionStart hook saw running the session, or None."""
+    try:
+        return int((STARTED / sid).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def session_ids():
@@ -692,6 +713,36 @@ def session_end():
     log_hook("SessionEnd", f"reason={reason}", sid, result)
 
 
+def parent_of(pid):
+    try:
+        stat = (PROC / str(pid) / "stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    ps = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True)
+    return int(ps.stdout) if ps.stdout.strip().isdigit() else None
+
+
+def claude_process(sid):
+    """The pid of the Claude Code process running the session, or None.
+
+    It is the hook's parent, or close above it when a shell runs the hook's command,
+    and the registry is what tells it from a shell: Claude Code lists itself there
+    under its pid, with the session it runs.
+    """
+    pid = os.getppid()
+    for _ in range(3):
+        try:
+            if json.loads((REGISTRY / f"{pid}.json").read_text()).get("sessionId") == sid:
+                return pid
+        except (OSError, ValueError, AttributeError):
+            pass
+        pid = parent_of(pid)
+        if not pid or pid <= 1:
+            break
+    return None
+
+
 def sweep_is_due():
     """Whether this session start should start a sweep: at most one per SWEEP_SECONDS.
 
@@ -730,7 +781,7 @@ def session_start():
         if isinstance(named, str) and SESSION_ID.fullmatch(named):
             sid = named
             STARTED.mkdir(parents=True, exist_ok=True)
-            (STARTED / sid).touch()
+            (STARTED / sid).write_text(str(claude_process(sid) or ""))
         transcript = payload.get("transcript_path")
         projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
         # Without gitleaks there is nothing to start; --session-end logs that.
@@ -753,14 +804,16 @@ def scope_prefix():
             "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--"]
 
 
-def scrub_each(sessions, apply, scope, show_skips=True):
-    """Scrub each session in a run of its own; (ids left unfinished, ids skipped as in use, failures)."""
+def scrub_each(sessions, apply, scope, show_skips=True, ended=False):
+    """Scrub each session in a run of its own; (ids left unfinished, ids skipped as in use, failures).
+
+    ended says the sessions are known to be over, so their runs drop the quiet period.
+    """
     me = os.path.abspath(__file__)
     unfinished, skipped, failed = set(), set(), 0
     for sid in sessions:
-        cmd = scope + [sys.executable, me, sid]
-        if apply:
-            cmd.insert(-1, "--apply")
+        cmd = scope + [sys.executable, me, *(["--apply"] if apply else []),
+                       *(["--ended"] if ended else []), sid]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         lines = proc.stdout.splitlines()
         if proc.returncode != 0:
@@ -807,8 +860,10 @@ def run_all(apply, full):
 def sweep():
     """Scrub the sessions written since the last sweep that are no longer in use.
 
-    A session too recent to tell from a live one, or still named by a process, is kept
-    for the next sweep. One whose scrub failed is not: the next sweep would fail the
+    A session whose Claude Code process is gone is over, and is scrubbed at once: that
+    is the killed session, reached by the first sweep after it died. Without a process
+    on record, a session too recent to tell from a live one is kept for the next sweep,
+    as is one a process still names. One whose scrub failed is not: the next sweep would fail the
     same way, and --all still reaches it. The first sweep looks back a day. The record
     is the sweep's own, one per projects folder and apart from the full scrub's, so a
     new gitleaks build does not stop the sweeps. One sweep runs at a time; a second
@@ -829,16 +884,22 @@ def sweep():
     except (OSError, ValueError, KeyError, TypeError):
         since, kept = started - FIRST_SWEEP_SECONDS, set()
     newest = newest_by_session()
-    due, recent = [], set()
+    over, due, recent = [], [], set()
     for sid in session_ids():
         if sid not in kept and newest.get(sid, 0) < since:
             continue
-        if started - max(newest.get(sid, 0), started_at(sid)) < QUIET_SECONDS:
+        pid = process_of(sid)
+        if pid and gone(pid):
+            over.append(sid)
+        elif started - max(newest.get(sid, 0), started_at(sid)) < QUIET_SECONDS:
             recent.add(sid)
         else:
             due.append(sid)
-    _, skipped, failed = scrub_each(due, True, scope_prefix(), show_skips=False)
-    again = recent | skipped
+    scope = scope_prefix()
+    _, skipped, failed = scrub_each(over, True, scope, show_skips=False, ended=True)
+    _, skipped_due, failed_due = scrub_each(due, True, scope, show_skips=False)
+    again = recent | skipped | skipped_due
+    failed += failed_due
     partial = record.with_suffix(".tmp")
     partial.write_text(json.dumps({"since": started, "rescan": sorted(again)}, indent=2) + "\n")
     os.replace(partial, record)
@@ -848,8 +909,8 @@ def sweep():
                 mark.unlink()
         except OSError:
             pass
-    if due:
-        print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(due)} session(s) scanned, "
+    if over or due:
+        print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(over) + len(due)} session(s) scanned, "
               f"{failed} failed, {len(again)} to look at again", flush=True)
     return 0
 

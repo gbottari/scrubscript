@@ -2,9 +2,9 @@
 # Tests `scrubscript --session-start`, the SessionStart hook, and the `--sweep` it
 # starts. The hook notes the session as started, prints nothing, always exits 0, and
 # starts at most one sweep per interval however many sessions start together. A sweep
-# scrubs a session that ended with no hook run, leaves alone one written or started
-# too recently to tell from a live one and comes back to it, and leaves at once when
-# another sweep is running.
+# scrubs a session that ended with no hook run: at once when the process the hook saw
+# running it is gone, and otherwise once it is no longer too recent to tell from a live
+# one. It leaves at once when another sweep is running.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd); fail=0
 tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
@@ -67,14 +67,32 @@ p=$(payload cccccccc startup)
 [ "$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" hook "$p")" = "exit=0" ] && [ ! -e "$tmp/args" ] && [ ! -s "$tmp/log" ] \
     && ok "no gitleaks: no sweep, nothing logged, exit 0" || bad "no gitleaks: no sweep, nothing logged, exit 0"
 
-# Eight sessions start at the same moment, with no user manager: one sweep, run by a
-# detached process. Session 1 ended two hours ago with no hook run. Session 2 was
-# written a minute ago. Session 3 is as old as session 1 and was resumed just now.
-# Session 4 ended before the day the first sweep looks back over.
+# Stands in for a Claude Code process: it lists itself in the registry as running the
+# session, runs the hook, and exits.
+cat > "$tmp/claude-stub" <<'STUB'
+#!/usr/bin/env bash
+printf '{"pid":%s,"sessionId":"%s"}' "$$" "$1" > "$SCRUBSCRIPT_REGISTRY/$$.json"
+printf '%s' "$2" | "$3" --session-start
+STUB
+chmod +x "$tmp/claude-stub"; mkdir -p "$tmp/registry"
+
+# Session 1 ended two hours ago with no hook run. Session 2 was written a minute ago by
+# a process that is still there: this script, listed in the registry. Session 3 is as
+# old as session 1 and was resumed just now. Session 4 ended before the day the first
+# sweep looks back over. Session 6 was written a minute ago, and its process is gone.
+session 11111111 120; session 22222222 1; session 33333333 120; session 44444444 4320; session 66666666 1
+mkdir -p "$tmp/state/started" && : > "$tmp/state/started/$(sid 33333333)"
+printf '{"pid":%s,"sessionId":"%s"}' "$$" "$(sid 22222222)" > "$tmp/registry/$$.json"
+p=$(payload 22222222 startup); hook "$p" > /dev/null
+p=$(payload 66666666 startup); "$tmp/claude-stub" "$(sid 66666666)" "$p" "$here/scrubscript.py"
+[ "$(cat "$tmp/state/started/$(sid 22222222)")" = "$$" ] && [ -s "$tmp/state/started/$(sid 66666666)" ] \
+    && ok "records the Claude Code process that runs the session" \
+    || bad "records the Claude Code process that runs the session: $(cat "$tmp/state/started/$(sid 22222222)")"
+
+# Eight more sessions start at the same moment, with no user manager: one sweep, run
+# by a detached process.
 export FAKE_PROBE_EXIT=1 SCRUBSCRIPT_SWEEP_MINUTES=10
 rm -f "$tmp/state/sweep-started"
-session 11111111 120; session 22222222 1; session 33333333 120; session 44444444 4320
-mkdir -p "$tmp/state/started" && : > "$tmp/state/started/$(sid 33333333)"
 : > "$tmp/log"
 for n in 1 2 3 4 5 6 7 8; do
     p=$(payload "0000000$n" startup)
@@ -90,6 +108,8 @@ for _ in $(seq 60); do ls "$tmp"/state/sweep-*.json > /dev/null 2>&1 && break; s
 if ! leaks 11111111 && grep -qF '"token [redacted]"' "$(file 11111111)"; then ok "the sweep scrubs a session that ended with no hook run"
 else bad "the sweep scrubs a session that ended with no hook run: $(cat "$tmp/log")"; fi
 leaks 22222222 && ok "a session written a minute ago is left alone" || bad "a session written a minute ago is left alone"
+! leaks 66666666 && ok "a session whose process is gone is scrubbed at once, however recent" \
+    || bad "a session whose process is gone is scrubbed at once, however recent: $(cat "$tmp/log")"
 leaks 33333333 && ok "an old session resumed a moment ago is left alone" || bad "an old session resumed a moment ago is left alone"
 leaks 44444444 && ok "the first sweep looks back a day, not further" || bad "the first sweep looks back a day, not further"
 
@@ -98,8 +118,10 @@ leaks 44444444 && ok "the first sweep looks back a day, not further" || bad "the
 grep -q "SKIP session $(sid 33333333): written or started in the last 60 min" "$tmp/started.out" && leaks 33333333 \
     && ok "a scrub by hand skips a session that just started" || bad "a scrub by hand skips a session that just started: $(cat "$tmp/started.out")"
 
-# An hour later both sessions are quiet, and the next sweep comes back to them.
-aged 120 "$(file 22222222)" "$tmp/state/started/$(sid 33333333)"
+# An hour later both sessions are quiet and the registry no longer lists session 2, and
+# the next sweep comes back to them.
+rm -f "$tmp/registry/$$.json"
+aged 120 "$(file 22222222)" "$tmp/state/started/$(sid 22222222)" "$tmp/state/started/$(sid 33333333)"
 "$here/scrubscript.py" --sweep > "$tmp/sweep2.out" 2>&1; rc=$?
 if [ $rc = 0 ] && ! leaks 22222222 && ! leaks 33333333 && [ ! -e "$tmp/state/started/$(sid 33333333)" ] \
     && grep -q 'sweep: 2 session(s) scanned, 0 failed, 0 to look at again' "$tmp/sweep2.out"; then
