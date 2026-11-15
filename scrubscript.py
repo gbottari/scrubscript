@@ -3,6 +3,7 @@
 
     scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
     scrubscript [--apply] [--rules FILE] --all
+    scrubscript --status | --doctor
     scrubscript --session-end | --session-start | --sweep
 
 A session id covers every file Claude Code keeps for that session under
@@ -571,6 +572,73 @@ def status():
     return 0
 
 
+def doctor():
+    """Check what a scrub depends on, one line per check; 1 when one fails."""
+    failed = False
+
+    def report(level, text):
+        nonlocal failed
+        failed |= level == "FAIL"
+        print(f"{level:<5} {text}")
+
+    binary = gitleaks()
+    if not binary:
+        report("FAIL", "gitleaks is not installed, and it does the detection: brew install "
+               "gitleaks, or see https://github.com/gitleaks/gitleaks#installing")
+    else:
+        # Planted at run time, so this file holds no credential-shaped literal.
+        token = "gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36]
+        with tempfile.TemporaryDirectory(prefix="scrubscript-doctor-") as workdir:
+            planted = Path(workdir) / "planted" / "t.jsonl"
+            planted.parent.mkdir()
+            # Apart from the planted file: scan() has gitleaks ignore its work folder.
+            (Path(workdir) / "work").mkdir()
+            planted.write_text(json.dumps({"content": f"GITHUB_TOKEN={token}"}) + "\n")
+            try:
+                found = scan([planted.parent], Path(workdir) / "work")
+            except SystemExit as e:
+                report("FAIL", f"{str(e.code).strip()}\n      scrubscript needs gitleaks 8.19 or later")
+            else:
+                if any(f.get("RuleID") == "github-pat" for f in found):
+                    report("ok", f"gitleaks at {binary} finds a planted GitHub token")
+                else:
+                    report("FAIL", f"gitleaks at {binary} missed a planted GitHub token: "
+                           "check the allowlists in your rules file")
+        named = os.environ.get("SCRUBSCRIPT_RULES")
+        rules = Path(named) if named else DEFAULT_RULES
+        report("ok", f"your rules: {rules}" if rules.is_file()
+               else f"no rules file at {rules}; the stock rules apply")
+
+    if PROJECTS.is_dir():
+        report("ok", f"{sum(1 for _ in session_ids())} session(s) under {PROJECTS}")
+    else:
+        report("WARN", f"no transcripts folder at {PROJECTS}: set SCRUBSCRIPT_PROJECTS "
+               "or CLAUDE_CONFIG_DIR if Claude Code keeps them elsewhere")
+
+    try:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=STATE.parent):
+            pass
+        report("ok", f"state and hook log in {STATE.parent}")
+    except OSError as e:
+        report("FAIL", f"cannot write the state folder {STATE.parent}: {e}")
+
+    if systemd_user():
+        report("ok", f"scrubs run as systemd user units, capped at {MEMORY_MAX}")
+    else:
+        report("ok", "scrubs run as detached processes, with no memory cap (no systemd user manager)")
+
+    try:
+        ends = [line for line in HOOK_LOG.read_text().splitlines() if " SessionEnd " in line]
+    except OSError:
+        ends = []
+    if ends:
+        report("ok", f"last SessionEnd hook: {ends[-1].split(' ', 1)[0]}")
+    else:
+        report("WARN", "no SessionEnd hook has run yet: end a session, and if this stays, "
+               "install the plugin or register the hooks")
+    return 1 if failed else 0
+
 def systemd_user():
     """Whether a systemd user manager is here to run a command in a scope or on a timer."""
     if not shutil.which("systemd-run"):
@@ -927,6 +995,7 @@ def main():
     parser.add_argument("--apply", action="store_true", help="rewrite the files; default is a dry run")
     parser.add_argument("--full", action="store_true", help="with --all, ignore the last full scrub")
     parser.add_argument("--status", action="store_true", help="when the last full scrub ran, what changed since")
+    parser.add_argument("--doctor", action="store_true", help="check gitleaks, the folders and the hooks")
     parser.add_argument("--ended", action="store_true", help="the sessions just ended: no quiet period")
     parser.add_argument("--rules", metavar="FILE", help="extra gitleaks rules; default ~/.config/scrubscript/rules.toml")
     parser.add_argument("--backup", metavar="DIR",
@@ -952,6 +1021,8 @@ def main():
         os.environ["SCRUBSCRIPT_RULES"] = os.path.abspath(args.rules)
     if args.status:
         sys.exit(status())
+    if args.doctor:
+        sys.exit(doctor())
     if args.sweep:
         sys.exit(sweep())
     if bool(args.targets) == args.all:

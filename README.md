@@ -97,6 +97,7 @@ scrubscript --apply --ended <id>     # the same for a session that ended in the 
 scrubscript --apply path/to/file     # or any file or folder
 scrubscript --all --apply            # every session; later runs skip sessions untouched since
 scrubscript --status                 # when the last full scrub ran, how many sessions changed since
+scrubscript --doctor                 # check gitleaks, your rules, the folders and the hooks
 ```
 
 Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over and drops that wait, while a session a running process still names is skipped either way. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.

@@ -290,6 +290,17 @@ SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" "$tmp/rules/t.jso
 if [[ $nogl != 0 ]] && grep -q 'gitleaks is not installed' "$tmp/nogl.out"; then pass "a missing gitleaks stops the run"
 else fail "a missing gitleaks stops the run: exit $nogl"; fi
 
+# --doctor proves the detection works by scanning a token it plants, and fails
+# without gitleaks.
+doc=0
+"$here/scrubscript.py" --doctor > "$tmp/doctor.out" 2>&1 || doc=$?
+if [[ $doc == 0 ]] && grep -q '^ok .*gitleaks' "$tmp/doctor.out" && ! grep -q '^FAIL' "$tmp/doctor.out"; then pass "--doctor passes with gitleaks"
+else fail "--doctor passes with gitleaks: exit $doc"; cat "$tmp/doctor.out"; fi
+doc=0
+SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --doctor > "$tmp/doctor2.out" 2>&1 || doc=$?
+if [[ $doc == 1 ]] && grep -q '^FAIL .*gitleaks is not installed' "$tmp/doctor2.out"; then pass "--doctor fails without gitleaks"
+else fail "--doctor fails without gitleaks: exit $doc"; cat "$tmp/doctor2.out"; fi
+
 # With no SCRUBSCRIPT_STATE, the records and the hook log go under XDG_STATE_HOME.
 # The interpreter is resolved first: a version manager's python3 shim may keep its own
 # state under XDG_STATE_HOME and refuse to run without it.
