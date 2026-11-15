@@ -41,6 +41,30 @@ jobs:
       - run: tests/session-end-test.sh
       - run: tests/session-start-test.sh
 
+  # One real Claude Code session with the plugin loaded. It needs no login.
+  real-session:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+      - name: Install gitleaks (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gitleaks
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: claude --version
+      - run: tests/real-session-test.sh
+
   lint:
     runs-on: ubuntu-latest
     steps:

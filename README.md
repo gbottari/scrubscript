@@ -27,7 +27,7 @@ scrubscript is a pair of Claude Code hooks. A few seconds after a session ends i
 - **A killed session is covered too.** A crash or a closed terminal pane runs no hook, so the next session to start scrubs what that one left.
 - **It finds the awkward ones.** A key printed across two JSON fields, a token that ends on an escaped quote, a secret that only shows once a base64 blob is decoded.
 
-**Status:** early, version 0.1.0. Developed and used daily on Linux. On macOS the test suite passes in CI, but no real Claude Code session has been scrubbed there yet: the tests use made-up transcripts and a stand-in for the Claude Code process. Windows is not supported yet.
+**Status:** early, version 0.1.0. Developed and used daily on Linux. On macOS it is proven by CI only: the test suite passes there, and so does a real Claude Code session whose planted token is redacted at session end. Nobody has used it day to day on a Mac yet. Windows is not supported yet.
 
 Redacting a transcript limits where a leaked key can be read. It does not make the key safe again: rotate any key that leaked.
 
@@ -169,8 +169,9 @@ Each is an environment variable.
 tests/scrubscript-test.sh
 tests/session-end-test.sh
 tests/session-start-test.sh
+tests/real-session-test.sh   # runs a real Claude Code session; needs `claude`, and no login
 ```
 
-All three need gitleaks. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
+All four need gitleaks. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
 
 MIT licensed. See [LICENSE](LICENSE).
