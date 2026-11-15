@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, windows]
   pull_request:
 
 permissions:
@@ -13,6 +13,8 @@ env:
 
 jobs:
   test:
+    # The windows branch runs only the Windows job while that port is in progress.
+    if: github.ref_name != 'windows' && github.head_ref != 'windows'
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +43,33 @@ jobs:
       - run: tests/session-end-test.sh
       - run: tests/session-start-test.sh
 
+  windows:
+    if: github.ref_name == 'windows'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o gitleaks.zip "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_windows_x64.zip"
+          mkdir -p "$RUNNER_TEMP/gitleaks" && unzip -q gitleaks.zip gitleaks.exe -d "$RUNNER_TEMP/gitleaks" && rm gitleaks.zip
+          cygpath -w "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      - run: gitleaks version
+      - run: command -v python3 python; python3 --version
+      - run: tests/scrubscript-test.sh
+        if: always()
+      - run: tests/session-end-test.sh
+        if: always()
+      - run: tests/session-start-test.sh
+        if: always()
+
   lint:
+    if: github.ref_name != 'windows' && github.head_ref != 'windows'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
