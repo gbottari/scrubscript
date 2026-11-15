@@ -37,12 +37,13 @@ session counts as in use while any process names it (an open file under its id,
 its command line, or ~/.claude/sessions) or it was written in the quiet period,
 and a file that changed between scan and write is skipped. No one signal names
 every live session; the quiet period covers the ones none of them name. --ended
-shortens the quiet period, for a caller that knows the session just ended.
+drops the quiet period, for a caller that knows the session just ended: the other
+signals still apply.
 
 --session-end is that caller: registered as a Claude Code SessionEnd hook, it reads
-the hook's payload on stdin and starts `--apply --ended` for that session 15 minutes
-later (SCRUBSCRIPT_DELAY_MINUTES), as a memory-capped systemd user unit where there
-is a user manager and as a detached process elsewhere. It always exits 0, and logs
+the hook's payload on stdin and starts `--apply --ended` for that session a few
+seconds later (SCRUBSCRIPT_DELAY_SECONDS, 5), as a memory-capped systemd user unit
+where there is a user manager and as a detached process elsewhere. It always exits 0, and logs
 what it did, with the scrub's own output, to ~/.local/state/scrubscript/session-end.log.
 """
 
@@ -67,15 +68,15 @@ PROJECTS =Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/pro
 REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
-ENDED_QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_ENDED_QUIET_MINUTES", "10"))
 # Per-session cap under --all: a breach kills that one run, not the desktop.
 MEMORY_MAX = os.environ.get("SCRUBSCRIPT_MEMORY_MAX", "2G")
 STATE = Path(os.environ.get(
     "SCRUBSCRIPT_STATE", Path.home() / ".local/state/scrubscript/last-full-scrub.json"))
 # What --session-end did at each session end, and the output of the scrubs it started.
 HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "session-end.log"))
-# How long after a session ends its scrub starts: a session can be resumed.
-DELAY_SECONDS = round(60 * float(os.environ.get("SCRUBSCRIPT_DELAY_MINUTES", "15")))
+# How long after a session ends its scrub starts: long enough for Claude Code to
+# finish writing and exit, short enough that the secret is not left lying.
+DELAY_SECONDS = round(float(os.environ.get("SCRUBSCRIPT_DELAY_SECONDS", "5")))
 # Sessions whose --apply left a secret behind or skipped them, so the next --all
 # rescans them however old their files are.
 UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
@@ -577,7 +578,7 @@ def detach(sid, cmd, env):
         os.read(ready_r, 1)  # until the grandchild has written its pid
         os.close(ready_r)
         os.waitpid(child, 0)
-        return f"scrub scheduled in {DELAY_SECONDS / 60:g} min (detached process)"
+        return f"scrub scheduled in {DELAY_SECONDS} s (detached process)"
     try:
         os.setsid()
         if os.fork():
@@ -613,13 +614,15 @@ def schedule(sid, projects):
     settings = ["--setenv=HOME"] + [
         f"--setenv={name}={value}" for name, value in sorted(env.items()) if name.startswith("SCRUBSCRIPT_")]
     run = subprocess.run(
+        # AccuracySec: a timer may fire up to a minute late by default, far past the delay.
         ["systemd-run", "--user", "--quiet", "--collect", f"--on-active={DELAY_SECONDS}s",
+         "--timer-property=AccuracySec=1s",
          f"--unit=scrubscript-{sid}", "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0",
          "-p", "Nice=10", "-p", f"StandardOutput=append:{HOOK_LOG}",
          "-p", f"StandardError=append:{HOOK_LOG}", *settings, *cmd],
         capture_output=True)
     if run.returncode == 0:
-        return f"scrub scheduled in {DELAY_SECONDS / 60:g} min"
+        return f"scrub scheduled in {DELAY_SECONDS} s"
     # The unit name is per session, so this is usually a scrub already pending.
     return "not scheduled (systemd-run failed; one may already be pending)"
 
@@ -714,7 +717,7 @@ def main():
     parser.add_argument("--apply", action="store_true", help="rewrite the files; default is a dry run")
     parser.add_argument("--full", action="store_true", help="with --all, ignore the last full scrub")
     parser.add_argument("--status", action="store_true", help="when the last full scrub ran, what changed since")
-    parser.add_argument("--ended", action="store_true", help="the sessions just ended: shorter quiet period")
+    parser.add_argument("--ended", action="store_true", help="the sessions just ended: no quiet period")
     parser.add_argument("--rules", metavar="FILE", help="extra gitleaks rules; default ~/.config/scrubscript/rules.toml")
     parser.add_argument("--backup", metavar="DIR",
                         help="keep each file's original there before rewriting it; the copies hold the secrets")
@@ -738,7 +741,7 @@ def main():
     if args.all:
         sys.exit(run_all(args.apply, args.full))
 
-    quiet = ENDED_QUIET_SECONDS if args.ended else QUIET_SECONDS
+    quiet = 0 if args.ended else QUIET_SECONDS
     live = live_sessions()
     targets = []
     for arg in args.targets:

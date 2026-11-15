@@ -15,7 +15,7 @@
 
 Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. Those files stay on disk, get backed up and synced, and are read by other tools.
 
-scrubscript is a `SessionEnd` hook. Fifteen minutes after a session ends it scans that session's transcript, tool results and subagents with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
+scrubscript is a `SessionEnd` hook. A few seconds after a session ends it scans that session's transcript, tool results and subagents with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
 
 ```diff
 - {"type":"user","message":{"content":"export GITHUB_TOKEN=ghp_…"}}
@@ -45,7 +45,7 @@ In Claude Code:
 The plugin registers the `SessionEnd` hook, and that is the whole setup. To see it work, end a session, then read `~/.local/state/scrubscript/session-end.log`:
 
 ```
-2026-11-14T18:55:15-0300 SessionEnd reason=prompt_input_exit session=c25e2e65-…: scrub scheduled in 15 min
+2026-11-14T18:55:15-0300 SessionEnd reason=prompt_input_exit session=c25e2e65-…: scrub scheduled in 5 s
 redacted 2 secret(s) in /home/you/.claude/projects/-home-you-app/c25e2e65-….jsonl: 1 github-pat, 1 aws-access-token
 ```
 
@@ -127,7 +127,7 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 
 ## ⚠️ Limits
 
-- **The secret is on disk for the whole session and for the delay after it.** scrubscript shortens the exposure; it does not prevent it.
+- **The secret is on disk for the whole session.** The scrub starts seconds after the session ends, not before. scrubscript shortens the exposure; it does not prevent it.
 - **A killed session fires no `SessionEnd` hook.** Run `scrubscript --all --apply` now and then, or from a timer, to catch those.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it. A change there needs a change here.
@@ -138,8 +138,8 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 
 One `SessionEnd` hook, `scrubscript --session-end`, reads the hook's JSON payload on stdin: `session_id`, `transcript_path` and `reason`. Claude Code gives it about 1.5 seconds, far too little for a scan, so it schedules one and returns. Each scrub then goes through five steps:
 
-1. **Wait.** The scrub starts after `SCRUBSCRIPT_DELAY_MINUTES`, 15 by default, because a session can be resumed. Where a systemd user manager runs, the scrub is a transient unit with a memory cap. Elsewhere it is a detached process, one per session.
-2. **Still in use?** A session is skipped while a process names it (an open file, a command line, Claude Code's session registry) or it was written in the last 10 minutes. A skipped session is picked up by the next `--all`.
+1. **Wait.** The scrub starts after `SCRUBSCRIPT_DELAY_SECONDS`, 5 by default, so Claude Code can finish writing and exit. Where a systemd user manager runs, the scrub is a transient unit with a memory cap. Elsewhere it is a detached process, one per session.
+2. **Still in use?** A session is skipped while a process names it (an open file, a command line, Claude Code's session registry) which is how a session you resumed straight away shows up. A skipped session is picked up by the next `--all`.
 3. **Scan.** gitleaks scans the session's `<id>.jsonl` and everything under its `<id>/` folder, with its default rules, your rules file, and one allowlist for API beta-flag names, which the stock rules read as keys.
 4. **Redact.** Each secret is replaced everywhere it occurs in the file. In `.json` and `.jsonl` files an edited line must still parse: a match that would split an escape, or that runs from one string value into the next, is cut per string value instead. A secret found only inside base64 is redacted in the decoded blob, which is then encoded again. A file that cannot be redacted cleanly is left untouched and reported.
 5. **Scan again.** Removing one secret can expose another beside it, so the rewritten files are rescanned, up to three passes.
@@ -154,9 +154,8 @@ Each is an environment variable.
 
 | Variable | Default | What it sets |
 | --- | --- | --- |
-| `SCRUBSCRIPT_DELAY_MINUTES` | `15` | How long after a session ends its scrub starts |
-| `SCRUBSCRIPT_ENDED_QUIET_MINUTES` | `10` | How recently written a session must be for the session-end scrub to skip it |
-| `SCRUBSCRIPT_QUIET_MINUTES` | `60` | The same, for a scrub you run yourself |
+| `SCRUBSCRIPT_DELAY_SECONDS` | `5` | How long after a session ends its scrub starts |
+| `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it |
 | `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
 | `SCRUBSCRIPT_BACKUP` | unset | Folder that receives each original before a rewrite |
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
