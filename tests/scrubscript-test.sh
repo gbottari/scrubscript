@@ -123,9 +123,9 @@ else fail "--ended scrubs a session the full quiet period would skip: $(cat "$tm
 restore
 touch "$proj/$sid/tool-results/out.txt"
 "$here/scrubscript.py" --apply "$sid" > "$tmp/quiet.out"
-if grep -q "SKIP session $sid" "$tmp/quiet.out" && leaks "$proj/$sid.jsonl"; then
-    pass "recently written session skipped"
-else fail "recently written session skipped: $(cat "$tmp/quiet.out")"; fi
+if grep -q "SKIP session $sid: written in the last 60 min; add --ended" "$tmp/quiet.out" && leaks "$proj/$sid.jsonl"; then
+    pass "recently written session skipped, with the way past the quiet period"
+else fail "recently written session skipped, with the way past the quiet period: $(cat "$tmp/quiet.out")"; fi
 
 status=0
 "$here/scrubscript.py" --status > "$tmp/status1.out" || status=$?

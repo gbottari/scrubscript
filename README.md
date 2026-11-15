@@ -99,12 +99,13 @@ Use something else when you want one tool for many agents. [agentsweep](https://
 ```bash
 scrubscript <session-id>             # dry run: what it would redact in one session
 scrubscript --apply <session-id>     # rewrite that session's transcript, tool results and subagents
+scrubscript --apply --ended <id>     # the same for a session that ended in the last hour
 scrubscript --apply path/to/file     # or any file or folder
 scrubscript --all --apply            # every session; later runs skip sessions untouched since
 scrubscript --status                 # when the last full scrub ran, how many sessions changed since
 ```
 
-Nothing is rewritten without `--apply`, and a secret's value is never printed. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.
+Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over and drops that wait, while a session a running process still names is skipped either way. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.
 
 ### Your own rules
 
@@ -126,7 +127,7 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 ## ⚠️ Limits
 
 - **The secret is on disk for the whole session.** The scrub starts seconds after the session ends, not before. scrubscript shortens the exposure; it does not prevent it.
-- **A killed session fires no `SessionEnd` hook.** Closing a pane in a terminal multiplexer can kill it that way: in a test, one did, while `/exit`, `/clear` and a plain hang-up all ran the hook. Run `scrubscript --all --apply` now and then, or from a timer, to catch those.
+- **A killed session fires no `SessionEnd` hook.** Closing a pane in a terminal multiplexer can kill it that way: in a test, one did, while `/exit`, `/clear` and a plain hang-up all ran the hook. Run `scrubscript --apply --ended <session-id>` for one you know of, and `scrubscript --all --apply` now and then, or from a timer, to catch the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it. A change there needs a change here.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.

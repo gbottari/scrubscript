@@ -738,7 +738,8 @@ def main():
         if is_session:
             newest = max(p.stat().st_mtime for p in files_under(t))
             if time.time() - newest < quiet:
-                print(f"SKIP session {arg}: written in the last {quiet // 60} min")
+                print(f"SKIP session {arg}: written in the last {quiet // 60} min; "
+                      "add --ended if the session is over")
                 continue
         targets += t
     if not targets:
