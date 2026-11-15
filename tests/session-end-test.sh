@@ -25,10 +25,14 @@ mkdir -p "$tmp/projects/-x" && : > "$tmp/projects/-x/$sid.jsonl"
 tp="$tmp/projects/-x/$sid.jsonl"
 
 run() { rm -f "$tmp/args"; printf '%s' "$1" | "$here/scrubscript.py" --session-end; echo $?; }
+# The payload for an end of $sid with the given reason. Built here and passed as a
+# variable: bash 3.2, the bash macOS ships, misreads \" inside "$(...)".
+payload() { printf '{"session_id":"%s","reason":"%s","transcript_path":"%s"}' "$sid" "$1" "$tp"; }
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
-[ "$(run "{\"session_id\":\"$sid\",\"reason\":\"prompt_input_exit\",\"transcript_path\":\"$tp\"}")" = 0 ] && ok "exits 0" || bad "exits 0"
+p=$(payload prompt_input_exit)
+[ "$(run "$p")" = 0 ] && ok "exits 0" || bad "exits 0"
 if grep -qx -- '--on-active=5s' "$tmp/args" && grep -qx -- '--timer-property=AccuracySec=1s' "$tmp/args" && grep -qx -- 'MemoryMax=2G' "$tmp/args" \
     && grep -qx -- '--setenv=HOME' "$tmp/args" \
     && grep -qx -- "--setenv=SCRUBSCRIPT_PROJECTS=$tmp/projects" "$tmp/args" \
@@ -43,11 +47,13 @@ for input in '{"session_id":"../../etc"}' '{}' '[]' 'not json' '' "{\"session_id
         || bad "nothing scheduled for: ${input:-empty input}"
 done
 
-[ "$(FAKE_EXIT=1 run "{\"session_id\":\"$sid\",\"reason\":\"clear\",\"transcript_path\":\"$tp\"}")" = 0 ] \
+p=$(payload clear)
+[ "$(FAKE_EXIT=1 run "$p")" = 0 ] \
     && grep -q "reason=clear session=$sid: not scheduled" "$tmp/log" && ok "systemd-run failure logged, exit 0" \
     || bad "systemd-run failure logged, exit 0"
 
-[ "$(SCRUBSCRIPT_SCANNER="$tmp/no-scanner" run "{\"session_id\":\"$sid\",\"reason\":\"other\",\"transcript_path\":\"$tp\"}")" = 0 ] \
+p=$(payload other)
+[ "$(SCRUBSCRIPT_SCANNER="$tmp/no-scanner" run "$p")" = 0 ] \
     && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (no secret scanner is installed)" "$tmp/log" \
     && ok "no scanner: nothing scheduled, logged, exit 0" || bad "no scanner: nothing scheduled, logged, exit 0"
 
@@ -57,8 +63,9 @@ token="gh""p_R4nD0mT0k3nB0dyZ7xQ2mN6pL5vK3wJ8cYtH"
 printf '{"m":"token %s"}\n' "$token" > "$tp"
 export FAKE_PROBE_EXIT=1 SCRUBSCRIPT_DELAY_SECONDS=3
 : > "$tmp/log"
-first=$(run "{\"session_id\":\"$sid\",\"reason\":\"logout\",\"transcript_path\":\"$tp\"}")
-second=$(run "{\"session_id\":\"$sid\",\"reason\":\"logout\",\"transcript_path\":\"$tp\"}")
+p=$(payload logout)
+first=$(run "$p")
+second=$(run "$p")
 if [ "$first$second" = 00 ] && [ ! -e "$tmp/args" ] && [ -s "$tmp/state/pending/$sid" ] \
     && [ "$(grep -c 'scrub scheduled in 3 s (detached process)' "$tmp/log")" = 1 ] \
     && grep -q 'not scheduled (one is already pending)' "$tmp/log"; then
