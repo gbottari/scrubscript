@@ -290,6 +290,17 @@ SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" "$tmp/rules/t.jso
 if [[ $nogl != 0 ]] && grep -q 'gitleaks is not installed' "$tmp/nogl.out"; then pass "a missing gitleaks stops the run"
 else fail "a missing gitleaks stops the run: exit $nogl"; fi
 
+# With no SCRUBSCRIPT_STATE, the records and the hook log go under XDG_STATE_HOME.
+# The interpreter is resolved first: a version manager's python3 shim may keep its own
+# state under XDG_STATE_HOME and refuse to run without it.
+py=$(python3 -c 'import sys; print(sys.executable)')
+xdg=$(env -u SCRUBSCRIPT_STATE XDG_STATE_HOME="$tmp/xdg-state" "$py" -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+print(scrubscript.STATE, scrubscript.HOOK_LOG)' "$here")
+if [[ $xdg == "$tmp/xdg-state/scrubscript/last-full-scrub.json $tmp/xdg-state/scrubscript/hooks.log" ]]; then pass "state follows XDG_STATE_HOME"
+else fail "state follows XDG_STATE_HOME: $xdg"; fi
+
 # The plugin manifest carries the version a second time; the two must agree.
 manifest=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$here/.claude-plugin/plugin.json")
 if [[ $("$here/scrubscript.py" --version) == "scrubscript $manifest" ]]; then pass "--version matches the plugin manifest"
