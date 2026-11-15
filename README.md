@@ -1,7 +1,7 @@
 <h1 align="center">scrubscript</h1>
 
 <p align="center">
-  Secrets out of your Claude Code transcripts, as each session ends.
+  Redacts secrets from your Claude Code transcripts when a session ends.
 </p>
 
 <p align="center">
@@ -13,27 +13,25 @@
   <a href="#-install">Install</a> · <a href="#-where-it-fits">Where it fits</a> · <a href="#-use">Use</a> · <a href="#-limits">Limits</a> · <a href="#-how-it-works">How it works</a>
 </p>
 
-Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. Those files stay on disk, get backed up and synced, and are read by other tools.
+Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. They stay on disk after the session is over, where anything that reads your home folder reads them too: a backup, a sync client, a search index, the next tool you install.
 
 scrubscript is a pair of Claude Code hooks. A few seconds after a session ends it scans that session's transcript, tool results and subagents with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
 
 ```diff
-- {"type":"user","message":{"content":"export GITHUB_TOKEN=ghp_…"}}
+- {"type":"user","message":{"content":"export GITHUB_TOKEN=ghp_8fK2mQx9Lr4T…"}}
 + {"type":"user","message":{"content":"export GITHUB_TOKEN=[redacted]"}}
 ```
 
 - **Nothing to remember.** The scrub is scheduled by the hook. No cron job, no command to run before you share a session.
-- **The transcript still works.** Every edited line is still valid JSON, modification times are kept, and a session you resumed is left alone until it ends again.
+- **The transcript still works.** Every edited line is still valid JSON, modification times are kept, and a session you reopen with `claude --resume` is not touched while it is open. It is scrubbed again when it ends.
 - **A killed session is covered too.** A crash or a closed terminal pane runs no hook, so the next session to start scrubs what that one left.
 - **It finds the awkward ones.** A key printed across two JSON fields, a token that ends on an escaped quote, a secret that only shows once a base64 blob is decoded.
-
-**Status:** early, version 0.1.0. Developed and used daily on Linux. On macOS it is proven by CI only: the test suite passes there, and so does a real Claude Code session whose planted token is redacted at session end. Nobody has used it day to day on a Mac yet. Windows is not supported yet.
 
 Redacting a transcript limits where a leaked key can be read. It does not make the key safe again: rotate any key that leaked.
 
 ## 🚀 Install
 
-Requirements: Python 3.9 or later and gitleaks 8.19 or later (`brew install gitleaks`, or see [its install notes](https://github.com/gitleaks/gitleaks#installing)).
+Requirements: Linux or macOS, Python 3.9 or later and gitleaks 8.19 or later (`brew install gitleaks`, or see [its install notes](https://github.com/gitleaks/gitleaks#installing)).
 
 In a terminal:
 
