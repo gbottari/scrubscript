@@ -46,13 +46,25 @@ The plugin registers two hooks, `SessionEnd` and `SessionStart`, and that is the
 redacted 2 secret(s) in /home/you/.claude/projects/-home-you-app/c25e2e65-….jsonl: 1 github-pat, 1 aws-access-token
 ```
 
-To also have the `scrubscript` command, for the sessions you already have:
+### What about the sessions I already have?
+
+The hooks scrub the sessions that end after you install the plugin, and the first sweep looks back one day. Older transcripts still hold whatever they held. To scrub them, type this in any session:
+
+```
+/scrubscript:scrub
+```
+
+The skill runs `scrubscript --doctor` to check the setup, then a dry run over every session. It applies the redactions only after you say yes. It costs no context until you type it, because Claude Code never loads it on its own. Ask it for anything else scrubscript does too, such as scrubbing one session now or adding a rule of your own.
+
+### Without the plugin
+
+Install the `scrubscript` command:
 
 ```bash
 uv tool install git+https://github.com/gbottari/scrubscript   # or: pipx install git+https://…
 ```
 
-With the command and no plugin, register the hooks yourself in `~/.claude/settings.json`:
+Then register the hooks yourself in `~/.claude/settings.json`:
 
 ```json
 {
@@ -123,7 +135,7 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 
 - **The secret is on disk for the whole session.** The scrub starts seconds after the session ends, not before. scrubscript shortens the exposure; it does not prevent it.
 - **A killed session waits for the next session to start.** A crash runs no `SessionEnd` hook, and neither did closing a pane in a terminal multiplexer in a test here, while `/exit`, `/clear` and a plain hang-up all ran it. The `SessionStart` hook covers those, so the secret stays until some session starts. `scrubscript --apply --ended <session-id>` scrubs one now.
-- **Sessions from before the install are not swept.** The first sweep looks back one day. Run `scrubscript --all --apply` once for the rest.
+- **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it. A change there needs a change here.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
