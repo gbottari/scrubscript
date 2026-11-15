@@ -60,7 +60,7 @@ sweep, and one sweep runs at a time.
 import argparse
 import base64
 import binascii
-import fcntl
+import ctypes
 import hashlib
 import json
 import os
@@ -73,8 +73,14 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows, which locks files through msvcrt
+    import msvcrt
+
 __version__ = "0.1.0"
 
+WINDOWS = os.name == "nt"
 PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
 REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
@@ -153,6 +159,8 @@ def process_mentions():
                 pass
             yield cmdline, files
         return
+    if not shutil.which("ps"):
+        return  # Windows: the registry and the quiet period are the signals there
     ps = subprocess.run(["ps", "-A", "-ww", "-o", "args="],
                         capture_output=True, text=True, errors="replace")
     for line in ps.stdout.splitlines():
@@ -178,10 +186,10 @@ def live_sessions():
     for entry in REGISTRY.glob("*.json"):
         try:
             record = json.loads(entry.read_text())
-            os.kill(int(record["pid"]), 0)
-        except (OSError, ValueError, KeyError, TypeError):
+            if alive(int(record["pid"])):
+                ids.add(record.get("sessionId", ""))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
-        ids.add(record.get("sessionId", ""))
     return ids
 
 
@@ -201,14 +209,42 @@ def process_of(sid):
         return None
 
 
-def gone(pid):
+def alive(pid):
+    """Whether a process has that pid."""
+    if WINDOWS:
+        # os.kill(pid, 0) is no test on Windows: it ends the process.
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        known = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel.CloseHandle(handle)
+        return bool(known) and code.value == 259  # STILL_ACTIVE
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return True
+        return False
     except OSError:
         pass
-    return False
+    return True
+
+
+def try_lock(path):
+    """An exclusive lock on the file, held until the descriptor returned is closed.
+
+    None when another process holds it.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if WINDOWS:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
 
 
 def session_ids():
@@ -577,13 +613,13 @@ def systemd_user():
     return probe.returncode == 0
 
 
-def detach(name, cmd, env, delay):
-    """Run cmd after the delay in a process of its own session; why not, or None.
+def detach(name, args, env, delay):
+    """Run this script with args after the delay, in a process that outlives the hook; why not, or None.
 
-    The hook that asks for this is gone long before the delay ends, and its process
-    group may be killed with it, so the wait happens in a grandchild that has left the
-    group. A lock file under that name holds the grandchild's pid until the delay is
-    over, so a second request for the same name starts nothing.
+    The hook is gone long before the delay ends, and its process group may be killed
+    with it, so the child gets a session of its own and does the waiting itself
+    (--after). A lock file under that name holds its pid until the delay is over, so
+    a second request for the same name starts nothing.
     """
     pending = STATE.parent / "pending"
     pending.mkdir(parents=True, exist_ok=True)
@@ -594,39 +630,33 @@ def detach(name, cmd, env, delay):
             break
         except FileExistsError:
             try:
-                os.kill(int(lock.read_text()), 0)
-                return "one is already pending"
+                if alive(int(lock.read_text())):
+                    return "one is already pending"
             except (OSError, ValueError):
-                lock.unlink(missing_ok=True)  # left by a process that is gone
+                pass
+            try:
+                lock.unlink()  # left by a process that is gone
+            except OSError:
+                pass
     else:
         return "could not take the lock"
-    ready_r, ready_w = os.pipe()
-    child = os.fork()
-    if child:
-        os.close(fd)
-        os.close(ready_w)
-        os.read(ready_r, 1)  # until the grandchild has written its pid
-        os.close(ready_r)
-        os.waitpid(child, 0)
-        return None
     try:
-        os.setsid()
-        if os.fork():
-            os._exit(0)
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        os.close(ready_r)
-        os.close(ready_w)
-        null = os.open(os.devnull, os.O_RDONLY)
+        os.write(fd, str(os.getpid()).encode())  # this hook holds the lock until the child does
+        apart = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                 if WINDOWS else {"start_new_session": True})
         log = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.dup2(null, 0)
-        os.dup2(log, 1)
-        os.dup2(log, 2)
-        time.sleep(delay)
-        lock.unlink(missing_ok=True)
-        os.execve(cmd[0], cmd, env)
+        try:
+            child = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--after", str(delay), name, *args],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, **apart)
+        finally:
+            os.close(log)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(child.pid).encode())
     finally:
-        os._exit(1)
+        os.close(fd)
+    return None
 
 
 def start_apart(name, args, projects, delay):
@@ -636,13 +666,13 @@ def start_apart(name, args, projects, delay):
     as a memory-capped systemd user unit where there is a user manager and as a
     detached process elsewhere. One unit or process per name at a time.
     """
-    cmd = [sys.executable, os.path.abspath(__file__), *args]
     # The work looks in the projects folder that holds the transcript, so a session
     # saved under another config folder is found too.
     env = dict(os.environ, SCRUBSCRIPT_PROJECTS=str(projects))
     if not systemd_user():
-        why = detach(name, cmd, env, delay)
+        why = detach(name, args, env, delay)
         return why is None, why or "detached process"
+    cmd = [sys.executable, os.path.abspath(__file__), *args]
     # --setenv=HOME: a unit gets the user manager's HOME, which is not this one when a
     # second Claude Code install runs under a HOME of its own.
     settings = ["--setenv=HOME"] + [
@@ -719,6 +749,8 @@ def parent_of(pid):
         return int(stat[stat.rindex(")") + 2:].split()[1])
     except (OSError, ValueError, IndexError):
         pass
+    if not shutil.which("ps"):
+        return None
     ps = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True)
     return int(ps.stdout) if ps.stdout.strip().isdigit() else None
 
@@ -750,16 +782,14 @@ def sweep_is_due():
     happen under a lock on the mark's own file, so of any number of hooks running at
     once exactly one finds the sweep due.
     """
-    fd = os.open(STATE.parent / "sweep-started", os.O_CREAT | os.O_RDWR, 0o600)
+    fd = try_lock(STATE.parent / "sweep-started")
+    if fd is None:
+        return False  # a hook running at this moment is deciding it
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False  # a hook running at this moment is deciding it
         mark = os.fstat(fd)
         if mark.st_size and time.time() - mark.st_mtime < SWEEP_SECONDS:
             return False
-        os.pwrite(fd, b"1", 0)
+        os.write(fd, b"1")
         return True
     finally:
         os.close(fd)
@@ -870,10 +900,7 @@ def sweep():
     one leaves at once.
     """
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    lock = os.open(STATE.parent / "sweep.lock", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    if try_lock(STATE.parent / "sweep.lock") is None:
         return 0
     started = time.time()
     folder = hashlib.sha256(str(PROJECTS.resolve()).encode()).hexdigest()[:12]
@@ -889,7 +916,7 @@ def sweep():
         if sid not in kept and newest.get(sid, 0) < since:
             continue
         pid = process_of(sid)
-        if pid and gone(pid):
+        if pid and not alive(pid):
             over.append(sid)
         elif started - max(newest.get(sid, 0), started_at(sid)) < QUIET_SECONDS:
             recent.add(sid)
@@ -931,12 +958,20 @@ def main():
                         help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
     parser.add_argument("--session-start", action="store_true",
                         help="as a Claude Code SessionStart hook: start a sweep when one is due")
+    parser.add_argument("--after", nargs=2, metavar=("SECONDS", "NAME"), help=argparse.SUPPRESS)
     parser.add_argument("--sweep", action="store_true",
                         help="scrub the sessions written since the last sweep that are no longer in use")
     args = parser.parse_args()
     if args.backup:
         # In the environment, like --rules, and for the scrub --session-end starts.
         os.environ["SCRUBSCRIPT_BACKUP"] = os.path.abspath(args.backup)
+    if args.after:
+        # The detached child of a hook: it waits out the delay, then gives up its lock.
+        time.sleep(float(args.after[0]))
+        try:
+            (STATE.parent / "pending" / args.after[1]).unlink()
+        except OSError:
+            pass
     if args.session_end:
         session_end()
         return
