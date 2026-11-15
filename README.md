@@ -34,8 +34,6 @@ Redacting a transcript limits where a leaked key can be read. It does not make t
 
 Requirements: Python 3.9 or later and gitleaks 8.19 or later (`brew install gitleaks`, or see [its install notes](https://github.com/gitleaks/gitleaks#installing)).
 
-When gitleaks is not installed, scrubscript looks for [Betterleaks](https://github.com/betterleaks/betterleaks), its successor, and drives it the same way. Betterleaks v1 is said to accept gitleaks' commands and config. That pairing has not been tested here yet, so treat it as experimental.
-
 In a terminal:
 
 ```
@@ -159,7 +157,7 @@ Each is an environment variable.
 | `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
 | `SCRUBSCRIPT_BACKUP` | unset | Folder that receives each original before a rewrite |
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
-| `SCRUBSCRIPT_SCANNER` | `gitleaks`, else `betterleaks` | The scanner's binary, by name or path |
+| `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
 | `SCRUBSCRIPT_PROJECTS` | `~/.claude/projects` | Where the transcripts are |
 
 ## 🧪 Tests

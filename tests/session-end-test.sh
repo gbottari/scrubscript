@@ -53,9 +53,9 @@ p=$(payload clear)
     || bad "systemd-run failure logged, exit 0"
 
 p=$(payload other)
-[ "$(SCRUBSCRIPT_SCANNER="$tmp/no-scanner" run "$p")" = 0 ] \
-    && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (no secret scanner is installed)" "$tmp/log" \
-    && ok "no scanner: nothing scheduled, logged, exit 0" || bad "no scanner: nothing scheduled, logged, exit 0"
+[ "$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" run "$p")" = 0 ] \
+    && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (gitleaks is not installed)" "$tmp/log" \
+    && ok "no gitleaks: nothing scheduled, logged, exit 0" || bad "no gitleaks: nothing scheduled, logged, exit 0"
 
 # No user manager: the scrub runs from a detached process. The token is joined from
 # two pieces so this file holds no credential-shaped literal.

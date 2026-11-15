@@ -284,39 +284,11 @@ missing=0
 if [[ $missing != 0 ]] && grep -q 'no such file' "$tmp/rules3.out"; then pass "a named rules file that is missing stops the run"
 else fail "a named rules file that is missing stops the run: exit $missing"; fi
 
-# Without a scanner there is no detection, so a run stops and says what to install.
-nosc=0
-SCRUBSCRIPT_SCANNER="$tmp/no-scanner" "$here/scrubscript.py" "$tmp/rules/t.jsonl" > "$tmp/nosc.out" 2>&1 || nosc=$?
-if [[ $nosc != 0 ]] && grep -q 'no secret scanner is installed' "$tmp/nosc.out"; then pass "a missing scanner stops the run"
-else fail "a missing scanner stops the run: exit $nosc"; fi
-
-# The scanner is gitleaks when both are installed, Betterleaks when it alone is, and
-# whatever SCRUBSCRIPT_SCANNER names. A stand-in named betterleaks that hands its
-# arguments to gitleaks shows a second scanner is driven the same way.
-if python3 - "$here/scrubscript.py" <<'EOF'
-import importlib.util, os, sys
-spec = importlib.util.spec_from_file_location("scrubscript", sys.argv[1])
-tool = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tool)
-os.environ.pop("SCRUBSCRIPT_SCANNER", None)
-installed = set()
-tool.shutil.which = lambda name: f"/bin/{name}" if name in installed else None
-assert tool.scanner() is None
-installed.add("betterleaks")
-assert tool.scanner() == "/bin/betterleaks", tool.scanner()
-installed.add("gitleaks")
-assert tool.scanner() == "/bin/gitleaks", tool.scanner()
-os.environ["SCRUBSCRIPT_SCANNER"] = "betterleaks"
-assert tool.scanner() == "/bin/betterleaks", tool.scanner()
-EOF
-then pass "scanner choice: gitleaks, else Betterleaks, else the one named"
-else fail "scanner choice: gitleaks, else Betterleaks, else the one named"; fi
-mkdir -p "$tmp/standin"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v gitleaks)" > "$tmp/standin/betterleaks" && chmod +x "$tmp/standin/betterleaks"
-plant
-SCRUBSCRIPT_SCANNER="$tmp/standin/betterleaks" "$here/scrubscript.py" --apply --rules "$tmp/rules/extra.toml" "$tmp/rules/t.jsonl" > "$tmp/standin.out"
-if grep -qF '"see [redacted] for details"' "$tmp/rules/t.jsonl"; then pass "a named scanner does the detection"
-else fail "a named scanner does the detection: $(cat "$tmp/standin.out")"; fi
+# Without gitleaks there is no detection, so a run stops and says what to install.
+nogl=0
+SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" "$tmp/rules/t.jsonl" > "$tmp/nogl.out" 2>&1 || nogl=$?
+if [[ $nogl != 0 ]] && grep -q 'gitleaks is not installed' "$tmp/nogl.out"; then pass "a missing gitleaks stops the run"
+else fail "a missing gitleaks stops the run: exit $nogl"; fi
 
 # The plugin manifest carries the version a second time; the two must agree.
 manifest=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$here/.claude-plugin/plugin.json")
