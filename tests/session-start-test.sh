@@ -48,6 +48,12 @@ if grep -qx -- '--unit=scrubscript-sweep' "$tmp/args" && grep -qx -- 'MemoryMax=
 else bad "starts a capped sweep, with no delay: $(tr '\n' ' ' < "$tmp/args")"; fi
 grep -q "SessionStart source=startup session=$(sid aaaaaaaa): sweep started" "$tmp/log" && ok "logs the sweep" || bad "logs the sweep"
 
+# Under CLAUDE_CONFIG_DIR the registry is in that folder, and the sweep is told so.
+(unset SCRUBSCRIPT_REGISTRY; export CLAUDE_CONFIG_DIR="$tmp/cfg" SCRUBSCRIPT_SWEEP_MINUTES=0; hook "$p" > /dev/null)
+grep -qx -- "--setenv=SCRUBSCRIPT_REGISTRY=$tmp/cfg/sessions" "$tmp/args" && ok "the registry follows CLAUDE_CONFIG_DIR" \
+    || bad "the registry follows CLAUDE_CONFIG_DIR: $(tr '\n' ' ' < "$tmp/args")"
+rm -f "$tmp/args"
+
 p=$(payload bbbbbbbb resume)
 : > "$tmp/log"
 [ "$(hook "$p")" = "exit=0" ] && [ ! -e "$tmp/args" ] && [ ! -s "$tmp/log" ] && [ -e "$tmp/state/started/$(sid bbbbbbbb)" ] \

@@ -75,8 +75,10 @@ from pathlib import Path
 
 __version__ = "0.1.0"
 
-PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", Path.home() / ".claude/projects"))
-REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", Path.home() / ".claude/sessions"))
+# Claude Code keeps its files here, or in the folder CLAUDE_CONFIG_DIR names.
+CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", CONFIG / "projects"))
+REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", CONFIG / "sessions"))
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
 # Per-session cap under --all: a breach kills that one run, not the desktop.
@@ -639,7 +641,8 @@ def start_apart(name, args, projects, delay):
     cmd = [sys.executable, os.path.abspath(__file__), *args]
     # The work looks in the projects folder that holds the transcript, so a session
     # saved under another config folder is found too.
-    env = dict(os.environ, SCRUBSCRIPT_PROJECTS=str(projects))
+    # The registry is named too: a systemd unit does not get this hook's CLAUDE_CONFIG_DIR.
+    env = dict(os.environ, SCRUBSCRIPT_PROJECTS=str(projects), SCRUBSCRIPT_REGISTRY=str(REGISTRY))
     if not systemd_user():
         why = detach(name, cmd, env, delay)
         return why is None, why or "detached process"
