@@ -547,6 +547,50 @@ def stamp(path):
     return st.st_size, st.st_mtime_ns
 
 
+class Unclean(Exception):
+    """A line could not be redacted and stay valid."""
+
+
+def redacted(lines, findings, check_json):
+    """Each line with the findings' secrets redacted: (new line, what stood there, secrets redacted).
+
+    check_json says every line is JSON and must stay so; None says it of each line that
+    is JSON as it stands. A match that runs over lines comes back as one line in plain
+    text. Raises Unclean for a line that cannot be redacted cleanly.
+    """
+    secrets = sorted({s for f in findings if len(s := f["Secret"].encode()) >= MIN_SECRET_LEN}, key=len, reverse=True)
+    by_line, spanning = defaultdict(set), {}
+    for f in findings:
+        if len(f["Secret"]) >= MIN_SECRET_LEN:
+            by_line[f["StartLine"]].add(f["Secret"].encode())
+            if "\n" in f["Secret"]:
+                spanning[f["StartLine"]] = f["Secret"].encode().split(b"\n")
+    numbered = enumerate(lines, 1)
+    for number, line in numbered:
+        # (the line, what the text held where this line will stand, a match cut out of it already)
+        block = [(line, line, [])]
+        pieces = spanning.get(number)
+        if pieces:
+            held = [line] + [text for _, text in itertools.islice(numbered, len(pieces) - 1)]
+            as_json = all(parses(text) for text in held) if check_json is None else check_json
+            cut = redact_spanning(held, pieces, as_json)
+            block = [(text, text, []) for text in held]
+            if cut is not None:
+                block = list(zip(cut, held if len(cut) > 1 else [b"".join(held)],
+                                 [[b"\n".join(pieces)]] + [[]] * (len(cut) - 1)))
+        for line, held, cut_out in block:
+            as_json = parses(held) if check_json is None else check_json
+            new, present = redact_line(line, secrets, as_json)
+            encoded = [s for s in by_line.get(number, ()) if s not in present]
+            if new is not None and encoded:
+                new, done = redact_base64(new, encoded)
+                present = present + sorted(done)
+            if new is None or any(trimmed(s) in new for s in present) or (
+                    as_json and new.strip() and not parses(new)):
+                raise Unclean
+            yield new, held, present + cut_out
+
+
 def backup_folder():
     return STATE.parent / "backups"
 
@@ -675,13 +719,6 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     rules = Counter(f["RuleID"] for f in findings)
     candidates = {f["Secret"].encode() for f in findings}
     too_short = sum(1 for s in candidates if len(s) < MIN_SECRET_LEN)
-    secrets = sorted((s for s in candidates if len(s) >= MIN_SECRET_LEN), key=len, reverse=True)
-    by_line, spanning = defaultdict(set), {}
-    for f in findings:
-        if len(f["Secret"]) >= MIN_SECRET_LEN:
-            by_line[f["StartLine"]].add(f["Secret"].encode())
-            if "\n" in f["Secret"]:
-                spanning[f["StartLine"]] = f["Secret"].encode().split(b"\n")
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
     if appended_to:
         scanned_stamp = stamp(path)
@@ -694,35 +731,18 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
         with open(path, "rb") as src:
-            numbered = enumerate(src, 1)
-            for number, line in numbered:
-                # (line number, the line, what the file held where this line will stand)
-                block = [(number, line, line)]
-                pieces = spanning.get(number)
-                if pieces:
-                    block += ((n, text, text) for n, text in itertools.islice(numbered, len(pieces) - 1))
-                    held = [text for _, text, _ in block]
-                    cut = redact_spanning(held, pieces, check_json)
-                    if cut is not None:
-                        seen.add(b"\n".join(pieces))
-                        block = list(zip(itertools.repeat(number), cut, held if len(cut) > 1 else [b"".join(held)]))
-                for number, line, held in block:
-                    new, present = redact_line(line, secrets, check_json)
-                    encoded = [s for s in by_line.get(number, ()) if s not in present]
-                    if new is not None and encoded:
-                        new, done = redact_base64(new, encoded)
-                        present = present + sorted(done)
-                    if new is None or any(trimmed(s) in new for s in present) or (
-                            check_json and new.strip() and not parses(new)):
-                        if out:
-                            out.close()
-                            os.unlink(out.name)
-                        return f"SKIP {path}: a secret could not be redacted cleanly ({summary})"
+            try:
+                for new, held, present in redacted(src, findings, check_json):
                     seen.update(present)
                     if out:
                         out.write(new)
                         if encrypting and new != held:
                             changes.append((held, new))
+            except Unclean:
+                if out:
+                    out.close()
+                    os.unlink(out.name)
+                return f"SKIP {path}: a secret could not be redacted cleanly ({summary})"
         if out:
             out.close()
             if seen and appended_to:
@@ -758,8 +778,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
         notes.append(f"original kept in {kept}")
     if too_short:
         notes.append(f"{too_short} too short to redact")
-    if len(secrets) > len(seen):
-        notes.append(f"{len(secrets) - len(seen)} found only after decoding, left in place")
+    left = len(candidates) - too_short - len(seen)
+    if left > 0:
+        notes.append(f"{left} found only after decoding, left in place")
     verb = "redacted" if apply else "would redact"
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
