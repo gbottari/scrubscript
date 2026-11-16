@@ -30,7 +30,9 @@ Each secret gitleaks reports is replaced everywhere it occurs in that file. File
 line by line, so memory peaks at the longest line. In JSON and JSONL every edited
 line must still parse: a match that would split an escape or that runs across
 strings is cut per string value instead, and a secret gitleaks found only inside
-base64 is redacted in the decoded blob, which is then encoded again. --apply rescans
+base64 is redacted in the decoded blob, which is then encoded again. A match that
+runs over line breaks, such as a private key printed the way it is written, is
+replaced as one piece in plain text and cut record by record in JSONL. --apply rescans
 what it rewrote, since removing one secret can expose another gitleaks did not
 report beside it. A file it still cannot redact cleanly is left untouched.
 
@@ -77,6 +79,7 @@ import base64
 import binascii
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -514,6 +517,25 @@ def take_lock(path):
     return None
 
 
+def redact_spanning(block, pieces, check_json):
+    """The lines a match that runs over these lines leaves, or None when it is not there.
+
+    pieces is the match split at its line breaks: the end of the first line, whole
+    lines, the start of the last. Plain text gets the match replaced as one piece. In
+    JSON each line's part is cut inside its string values, so each line stays a record.
+    """
+    texts = [line.rstrip(b"\n") for line in block]
+    if len(block) != len(pieces) or not texts[0].endswith(pieces[0]) or not block[-1].startswith(pieces[-1]) \
+            or texts[1:-1] != pieces[1:-1]:
+        return None
+    start = len(texts[0]) - len(pieces[0])
+    if not check_json:
+        return [block[0][:start] + REDACTED + block[-1][len(pieces[-1]):]]
+    return [cut_spans(block[0], [(start, len(texts[0]))]),
+            *(cut_spans(line, [(0, len(text))]) for line, text in zip(block[1:-1], texts[1:-1])),
+            cut_spans(block[-1], [(0, len(pieces[-1]))])]
+
+
 def stamp(path):
     st = path.stat()
     return st.st_size, st.st_mtime_ns
@@ -554,10 +576,12 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     candidates = {f["Secret"].encode() for f in findings}
     too_short = sum(1 for s in candidates if len(s) < MIN_SECRET_LEN)
     secrets = sorted((s for s in candidates if len(s) >= MIN_SECRET_LEN), key=len, reverse=True)
-    by_line = defaultdict(set)
+    by_line, spanning = defaultdict(set), {}
     for f in findings:
         if len(f["Secret"]) >= MIN_SECRET_LEN:
             by_line[f["StartLine"]].add(f["Secret"].encode())
+            if "\n" in f["Secret"]:
+                spanning[f["StartLine"]] = f["Secret"].encode().split(b"\n")
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
     if appended_to:
         scanned_stamp = stamp(path)
@@ -569,21 +593,31 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
         with open(path, "rb") as src:
-            for number, line in enumerate(src, 1):
-                new, present = redact_line(line, secrets, check_json)
-                encoded = [s for s in by_line.get(number, ()) if s not in present]
-                if new is not None and encoded:
-                    new, done = redact_base64(new, encoded)
-                    present = present + sorted(done)
-                if new is None or any(trimmed(s) in new for s in present) or (
-                        check_json and new.strip() and not parses(new)):
+            numbered = enumerate(src, 1)
+            for number, line in numbered:
+                block = [(number, line)]
+                pieces = spanning.get(number)
+                if pieces:
+                    block += itertools.islice(numbered, len(pieces) - 1)
+                    cut = redact_spanning([text for _, text in block], pieces, check_json)
+                    if cut is not None:
+                        seen.add(b"\n".join(pieces))
+                        block = [(number, text) for text in cut]
+                for number, line in block:
+                    new, present = redact_line(line, secrets, check_json)
+                    encoded = [s for s in by_line.get(number, ()) if s not in present]
+                    if new is not None and encoded:
+                        new, done = redact_base64(new, encoded)
+                        present = present + sorted(done)
+                    if new is None or any(trimmed(s) in new for s in present) or (
+                            check_json and new.strip() and not parses(new)):
+                        if out:
+                            out.close()
+                            os.unlink(out.name)
+                        return f"SKIP {path}: a secret could not be redacted cleanly ({summary})"
+                    seen.update(present)
                     if out:
-                        out.close()
-                        os.unlink(out.name)
-                    return f"SKIP {path}: a secret could not be redacted cleanly ({summary})"
-                seen.update(present)
-                if out:
-                    out.write(new)
+                        out.write(new)
         if out:
             out.close()
             if seen and appended_to:

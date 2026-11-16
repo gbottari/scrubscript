@@ -223,6 +223,45 @@ EOF
 then pass "escape-splitting, straddling and base64 secrets redacted, JSON intact"
 else fail "escape-splitting, straddling and base64 secrets redacted, JSON intact: $(cat "$tmp/shapes.out")"; fi
 
+# A private key printed the way it is written runs over line breaks, so no one line
+# holds the match. In a plain file the match is replaced as one piece; in JSONL each
+# record's part is cut where it lies, and every record still parses.
+python3 - "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" "$tmp/shapes/planted-lines.json" <<'EOF'
+import base64, json, sys
+plain, records, planted = sys.argv[1:]
+body = [base64.b64encode(bytes(range(i, i + 48))).decode() for i in (7, 60, 120)]
+dashes = "-" * 5
+begin = dashes + "BEGIN RSA PRIVATE " + "KEY" + dashes
+end = dashes + "END RSA PRIVATE " + "KEY" + dashes
+open(plain, "w").write("$ cat deploy.key\n" + "\n".join([begin, *body, end]) + "\n$ echo done\n")
+open(records, "w").writelines(json.dumps({"m": part}) + "\n" for part in ["before", begin, *body, end, "after"])
+json.dump(body, open(planted, "w"))
+EOF
+"$here/scrubscript.py" --apply "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/lines.out" 2>&1
+"$here/scrubscript.py" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/lines2.out" 2>&1
+if grep -q 'no secrets found' "$tmp/lines2.out" && python3 - "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" "$tmp/shapes/planted-lines.json" <<'EOF'
+import json, sys
+plain, records = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+for part in json.load(open(sys.argv[3])):
+    assert part not in plain and part not in records, "a line of the key is left"
+assert plain == "$ cat deploy.key\n[redacted]\n$ echo done\n", plain
+docs = [json.loads(l) for l in records.splitlines()]
+assert docs[0] == {"m": "before"} and docs[-1] == {"m": "after"} and len(docs) == 7, docs
+EOF
+then pass "a key that runs over line breaks is redacted, in a plain file and across JSONL records"
+else fail "a key that runs over line breaks is redacted, in a plain file and across JSONL records: $(cat "$tmp/lines.out" "$tmp/lines2.out")"; fi
+# The lines are cut by the line number gitleaks gave, so they must still hold the match.
+if python3 - "$here" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+pieces = [b"BEGIN", b"body", b"END"]
+assert scrubscript.redact_spanning([b"x BEGIN\n", b"body\n", b"END y\n"], pieces, False) == [b"x [redacted] y\n"]
+assert scrubscript.redact_spanning([b"x BEGIN\n", b"other\n", b"END y\n"], pieces, False) is None
+EOF
+then pass "lines that no longer hold a reported match are left alone"
+else fail "lines that no longer hold a reported match are left alone"; fi
+
 # Nothing above asked for a backup, so none was made. --backup keeps each original,
 # secrets and all, where only its owner can read it, and a later pass keeps that copy.
 if [[ ! -e "$tmp/backup" ]]; then pass "no copy is kept without --backup"; else fail "no copy is kept without --backup"; fi
