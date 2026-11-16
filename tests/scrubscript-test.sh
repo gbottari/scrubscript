@@ -395,13 +395,17 @@ if leaks "$tmp/hist-dry.out" || leaks "$tmp/hist-apply.out" || leaks "$tmp/hist-
 else pass "no key value printed for the history"; fi
 rm -rf "$hist" "$tmp/paste-cache" "$SCRUBSCRIPT_STATE"
 
-# Two more folders beside the projects folder hold files named for a session: its debug
-# log, and telemetry events it could not send. A session's scrub redacts its own. --all
-# reaches the ones whose session has no transcript, and reads one again only once it is
-# written again. debug/latest is a link to the newest log, which is scrubbed under its
-# own name: the link is not followed.
+# Three more folders beside the projects folder are kept under a session's id: its debug
+# log, telemetry it could not send, and copies of the files it edited. A session's scrub
+# redacts its own. --all reaches those whose session has no transcript, and reads one
+# again only once it is written. debug/latest links to the newest log, which is scrubbed
+# under its own name: the link is not followed.
 restore
-mkdir -p "$tmp/debug" "$tmp/telemetry"
+mkdir -p "$tmp/debug" "$tmp/telemetry" "$tmp/file-history/$sid" "$tmp/file-history/$gone"
+copy="$tmp/file-history/$sid/0123456789abcdef@v1"
+stray_copy="$tmp/file-history/$gone/fedcba9876543210@v2"
+printf 'API_URL=https://x\nGITHUB_TOKEN=%s\n' "$key3" > "$copy"
+printf 'export AWS_ACCESS_KEY_ID=%s\n' "$aws" > "$stray_copy"
 debug_log="$tmp/debug/$sid.txt"
 unsent="$tmp/telemetry/1p_failed_events.$sid.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.json"
 stray_log="$tmp/debug/$gone.txt"
@@ -412,28 +416,34 @@ printf '[DEBUG] token %s\n' "$key4" > "$stray_log"
 printf '{"event_type":"e","event_data":{"note":"export AWS_ACCESS_KEY_ID=%s"}}\n' "$aws" > "$stray_unsent"
 printf '[DEBUG] token %s\n' "$key2" > "$tmp/newest-log.txt"
 ln -s "$tmp/newest-log.txt" "$tmp/debug/latest"
-aged 120 "$debug_log" "$unsent" "$stray_log" "$stray_unsent"
+aged 120 "$debug_log" "$unsent" "$stray_log" "$stray_unsent" "$copy" "$stray_copy"
 "$here/scrubscript.py" --apply "$sid" > "$tmp/beside.out"
+if ! leaks "$copy" && grep -qF 'API_URL=https://x' "$copy"; then pass "a session's copies of the files it edited are redacted"
+else fail "a session's copies of the files it edited are redacted: $(cat "$tmp/beside.out")"; fi
 if ! leaks "$debug_log" && ! leaks "$unsent" && every_line_parses "$unsent" && grep -qF '[DEBUG] request sent' "$debug_log"; then pass "a session's debug log and unsent telemetry are redacted"
 else fail "a session's debug log and unsent telemetry are redacted: $(cat "$tmp/beside.out")"; fi
-if grep -qF "$key4" "$stray_log" && leaks "$stray_unsent"; then
+if grep -qF "$key4" "$stray_log" && leaks "$stray_unsent" && leaks "$stray_copy"; then
     "$here/scrubscript.py" --all --apply > "$tmp/beside-all.out"
+    if ! leaks "$stray_copy"; then pass "--all redacts the copies a session with no transcript left"
+    else fail "--all redacts the copies a session with no transcript left: $(cat "$tmp/beside-all.out")"; fi
     if ! grep -qF "$key4" "$stray_log" && ! leaks "$stray_unsent" && every_line_parses "$stray_unsent"; then pass "--all redacts a debug log and telemetry whose session has no transcript"
     else fail "--all redacts a debug log and telemetry whose session has no transcript: $(cat "$tmp/beside-all.out")"; fi
     if [[ -L "$tmp/debug/latest" ]] && grep -qF "$key2" "$tmp/newest-log.txt"; then pass "the link to the newest debug log is not followed"
     else fail "the link to the newest debug log is not followed"; fi
     # Holding a token, but dated before the recorded scrub: not written since.
     printf '[DEBUG] token %s\n' "$key4" >> "$stray_log"
-    aged 120 "$stray_log"
+    printf 'export AWS_ACCESS_KEY_ID=%s\n' "$aws" >> "$stray_copy"
+    aged 120 "$stray_log" "$stray_copy"
     "$here/scrubscript.py" --all > "$tmp/beside-all2.out"
-    aged 0 "$stray_log"
+    aged 0 "$stray_log" "$stray_copy"
     "$here/scrubscript.py" --all > "$tmp/beside-all3.out"
-    if ! grep -q "$gone" "$tmp/beside-all2.out" && grep -q "would redact 1 secret.*$gone.txt" "$tmp/beside-all3.out"; then pass "a stray file is read again only once it is written again"
-    else fail "a stray file is read again only once it is written again: $(cat "$tmp/beside-all2.out" "$tmp/beside-all3.out")"; fi
-else fail "a session's scrub reads another session's debug log or telemetry"; fi
+    if ! grep -q "$gone" "$tmp/beside-all2.out" && grep -q "would redact 1 secret.*$gone.txt" "$tmp/beside-all3.out" \
+        && grep -q "would redact 1 secret.*fedcba9876543210@v2" "$tmp/beside-all3.out"; then pass "a stray file or folder is read again only once it is written again"
+    else fail "a stray file or folder is read again only once it is written again: $(cat "$tmp/beside-all2.out" "$tmp/beside-all3.out")"; fi
+else fail "a session's scrub reads another session's debug log, telemetry or copies"; fi
 if leaks "$tmp/beside.out" || leaks "$tmp/beside-all.out" || grep -qF "$key4" "$tmp/beside-all.out"; then fail "no key value printed for the debug log and telemetry"
 else pass "no key value printed for the debug log and telemetry"; fi
-rm -rf "$tmp/debug" "$tmp/telemetry" "$tmp/newest-log.txt" "$SCRUBSCRIPT_STATE"
+rm -rf "$tmp/debug" "$tmp/telemetry" "$tmp/file-history" "$tmp/newest-log.txt" "$SCRUBSCRIPT_STATE"
 
 # Without gitleaks there is no detection, so a run stops and says what to install.
 nogl=0
