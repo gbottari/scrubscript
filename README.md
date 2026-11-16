@@ -26,7 +26,7 @@ scrubscript is a pair of Claude Code hooks. A few seconds after a session ends i
 - **The transcript still works.** Every edited line is still valid JSON, modification times are kept, and a session you reopen with `claude --resume` is not touched while it is open. It is scrubbed again when it ends.
 - **A killed session is covered too.** A crash or a closed terminal pane runs no hook, so the next session to start scrubs what that one left.
 - **It finds the awkward ones.** A key printed across two JSON fields, a token that ends on an escaped quote, a secret that only shows once a base64 blob is decoded.
-- **A pasted secret is cleaned in every copy.** Claude Code keeps what you type a second time, in `~/.claude/history.jsonl`, and a large paste a third time, in `~/.claude/paste-cache`. Both are scrubbed with the session.
+- **A pasted secret is cleaned in three places.** Besides the transcript, Claude Code keeps what you type in `~/.claude/history.jsonl` and a large paste in `~/.claude/paste-cache`. Both are scrubbed with the session.
 
 Redacting a transcript limits where a leaked key can be read. It does not make the key safe again: rotate any key that leaked.
 
@@ -118,6 +118,7 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 - **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it, and `history.jsonl` and `paste-cache` next to `projects`. A change there needs a change here.
+- **Other folders under `~/.claude` are not read.** A session's debug log in `debug`, the copies of files Claude edited in `file-history`, and telemetry events that failed to send in `telemetry` can each hold a secret. `scrubscript <folder>` shows what one holds, and `--apply` redacts it. `file-history` is what a rewind restores from, so a file redacted there comes back redacted.
 - **The prompt history's lock is not a documented interface.** In Claude Code 2.1.325 a session was seen to take the `history.jsonl.lock` folder to save a prompt, and to wait while another process held it. If a later version locks another way, a prompt typed in the instant a redacted history is put in place could be lost from the history. It would still be in the transcript.
 - **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
