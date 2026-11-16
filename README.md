@@ -73,10 +73,10 @@ There are three other ways to keep secrets out of agent transcripts, and each on
 | Run by itself when a session ends | ✅ | ❌ | ✅ | ✅ |
 | Cover a secret you pasted into the prompt | ✅ | ✅ | ❌ | ❌ |
 | Cover a secret a command printed unexpectedly | ✅ | ✅ | ✅ | ❌ |
-| Keep the secret from reaching the transcript at all | ❌ | ❌ | ✅ | ✅ |
+| Keep the secret from reaching the transcript at all | opt-in | ❌ | ✅ | ✅ |
 | Clean the history of agents other than Claude Code | ❌ | ✅ | ❌ | ❌ |
 
-They combine well: a guard or live redaction in front, scrubscript behind for what gets through.
+They combine well: a guard or live redaction in front, scrubscript behind for what gets through. scrubscript has a live redaction of its own, [off until you turn it on](#live-redaction), which also covers the prompt.
 
 Use something else when you want one tool for many agents. [agentsweep](https://github.com/Ishannaik/agent-sweep) and [agentscrub](https://github.com/ppravdin/agentscrub) cover Codex, Cursor, Gemini CLI and more, and keep a backup of everything they rewrite by default.
 
@@ -94,6 +94,22 @@ scrubscript --restore --identity KEY path/to/file   # put back what an encrypted
 ```
 
 Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over and drops that wait, while a session a running process still names is skipped either way. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.
+
+### Live redaction
+
+By default a secret sits in the transcript until the session ends. With the plugin's option **Redact as text comes in** turned on, in `/config`, a secret is replaced before it is stored and before the model reads it:
+
+- **What you type.** The prompt goes to the model, the transcript and the prompt history already redacted.
+- **What a tool returns.** A command's output, a file Claude reads, the output of a command that failed, and output too long for the transcript, which Claude Code saves in a file of its own.
+- **What the model is sent of a file you mention with `@`.** The file's own record in the transcript is stored as it came, because Claude Code lets no plugin rewrite it; the scrub at the end of the session redacts that.
+
+It is off by default because it changes the session, where the scrub at the end does not:
+
+- A false positive changes what the model reads, or what you typed. A hash that looks like a key reaches the model as `[redacted]`.
+- The model cannot reuse a secret it was shown, such as a token one command printed for the next.
+- Each piece of text is scanned on its way in, which takes about a tenth of a second.
+
+It needs Claude Code 2.1.287 or later, where mods load. Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. Subagents, MCP tools and `!` commands were not tested.
 
 ### Your own rules
 
@@ -122,7 +138,7 @@ A scrub holds only the public key, so nothing that reads your home folder can op
 
 ## ⚠️ Limits
 
-- **The secret is on disk for the whole session.** The scrub starts seconds after the session ends, not before. scrubscript shortens the exposure; it does not prevent it.
+- **The secret is on disk for the whole session**, unless [live redaction](#live-redaction) is on. The scrub starts seconds after the session ends, not before. It shortens the exposure; it does not prevent it.
 - **A killed session waits for the next session to start.** A crash runs no `SessionEnd` hook, and neither did closing a pane in a terminal multiplexer in a test here, while `/exit`, `/clear` and a plain hang-up all ran it. The `SessionStart` hook covers those, so the secret stays until some session starts. `scrubscript --apply --ended <session-id>` scrubs one now.
 - **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
@@ -131,7 +147,7 @@ A scrub holds only the public key, so nothing that reads your home folder can op
 - **The prompt history's lock is not a documented interface.** In Claude Code 2.1.325 a session was seen to take the `history.jsonl.lock` folder to save a prompt, and to wait while another process held it. If a later version locks another way, a prompt typed in the instant a redacted history is put in place could be lost from the history. It would still be in the transcript.
 - **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
-- **Whatever Claude Code sent to the model has already left your machine.**
+- **Whatever Claude Code sent to the model has already left your machine.** Live redaction is the only part of scrubscript that acts before that.
 
 ## ⚙️ How it works
 
@@ -167,6 +183,8 @@ A session's scrub reads only that session's prompts. `scrubscript --all` reads t
 
 The `SessionStart` hook, `scrubscript --session-start`, is for the sessions that never reached their `SessionEnd`. It notes that the session started and which Claude Code process runs it, and at most every `SCRUBSCRIPT_SWEEP_MINUTES` it starts a sweep, in the background like a scrub. A sweep looks at the sessions written since the last sweep. One whose process is gone is over, and is scrubbed at once. One with no process on record is scrubbed once it has been quiet for `SCRUBSCRIPT_QUIET_MINUTES`. The hook prints nothing, so it adds nothing to the session's context.
 
+Live redaction is a third piece, a hooks module in `hooks/live.ts` that runs inside Claude Code when its option is on. It passes each prompt, each tool result and each row on its way into the conversation through `scrubscript --filter`, which prints its input with every secret replaced.
+
 scrubscript makes no network calls. Beside the hook log it keeps three kinds of record: when the last full `--all --apply` ran and which sessions it had to skip, the same for the last sweep of each projects folder, and one small file per session it saw start.
 
 ## 🔧 Settings
@@ -193,8 +211,9 @@ tests/scrubscript-test.sh
 tests/session-end-test.sh
 tests/session-start-test.sh
 tests/real-session-test.sh   # runs a real Claude Code session; needs `claude`, and no login
+tests/live-redaction-test.sh # two real sessions with live redaction on and off; needs a login, so CI does not run it
 ```
 
-All four need gitleaks, and the first needs `age` too. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
+All five need gitleaks, and the first needs `age` too. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
 
 MIT licensed. See [LICENSE](LICENSE).

@@ -2,3 +2,5 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+# Written by Claude Code when it loads the hooks module, with the types beside the manifest.
+tsconfig.json

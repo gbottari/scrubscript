@@ -10,5 +10,20 @@
   "homepage": "https://github.com/gbottari/scrubscript",
   "repository": "https://github.com/gbottari/scrubscript",
   "license": "MIT",
-  "keywords": ["security", "secrets", "transcripts", "hooks", "redaction", "gitleaks"]
+  "keywords": [
+    "security",
+    "secrets",
+    "transcripts",
+    "hooks",
+    "redaction",
+    "gitleaks"
+  ],
+  "userConfig": {
+    "live_redaction": {
+      "type": "boolean",
+      "title": "Redact as text comes in",
+      "description": "Replace a secret in a prompt or a tool's output before it is stored and before the model reads it. A false positive then changes what the model sees. Off: secrets are redacted when the session ends.",
+      "default": false
+    }
+  }
 }
