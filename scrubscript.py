@@ -8,14 +8,16 @@
 
 A session id covers every file Claude Code keeps for that session under
 ~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
-subagents). It also covers what the session's prompts left beside that folder: its
-lines in history.jsonl, the prompt history, and the paste-cache files those lines
-name. A path is scanned as given, file or folder. --all runs every session,
+subagents). It also covers what the session left beside that folder: its lines in
+history.jsonl, the prompt history, with the paste-cache files those lines name, its
+debug log and the telemetry events it could not send. A path is scanned as given,
+file or folder. --all runs every session,
 each in its own memory-capped scope, so one huge transcript cannot exhaust the
 machine. A finished --all --apply records when it ran, and the next --all skips
 every session untouched since then; --full scans them all regardless. Every --all
 also reads the whole prompt history and paste cache, for a prompt whose transcript
-is gone and a paste no prompt names. --status
+is gone and a paste no prompt names, and each debug log and telemetry file whose
+session has no transcript, once and then again when it is written. --status
 says when that was and how many sessions changed since, exiting 3 when there is no
 record under the current rules, so the next --all would scan everything. Without
 --apply it only reports what it would redact; secret values are never printed.
@@ -95,6 +97,10 @@ REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", CONFIG / "sessions"))
 # a file per large paste, named for the hash a prompt's line gives.
 HISTORY = PROJECTS.parent / "history.jsonl"
 PASTES = PROJECTS.parent / "paste-cache"
+# Kept beside the projects folder too, in files named for the session's id: its debug
+# log, and the telemetry events it could not send.
+DEBUG = PROJECTS.parent / "debug"
+TELEMETRY = PROJECTS.parent / "telemetry"
 # Claude Code holds <file>.lock, a folder, while it appends to its prompt history or
 # rewrites it, and takes a lock this old as abandoned.
 LOCK_STALE_SECONDS = 10
@@ -244,11 +250,19 @@ def resolve(arg):
         )
         if not targets:
             sys.exit(f"scrubscript: no session {arg} under {PROJECTS}")
-        return targets, True
+        named = [DEBUG / f"{arg}.txt", *sorted(TELEMETRY.glob(f"*.{arg}.*"))]
+        return targets + [p for p in named if p.is_file()], True
     path = Path(arg)
     if not path.exists():
         sys.exit(f"scrubscript: {arg}: no such file, folder or session id")
     return [path], False
+
+
+def strays():
+    """Debug logs and unsent telemetry of sessions with no transcript, which no session's scrub reaches."""
+    known = set(session_ids())
+    return [p for folder in (DEBUG, TELEMETRY) for p in sorted(folder.glob("*"))
+            if p.is_file() and not p.is_symlink() and not known & set(SESSION_ID.findall(p.name))]
 
 
 def files_under(targets):
@@ -1007,6 +1021,8 @@ def run_all(apply, full):
     # A session's scrub reads its own prompts in the history. The rest is reached only
     # here: a prompt whose transcript is gone, a paste no prompt names.
     rest = [str(p) for p in (HISTORY, PASTES) if p.exists()]
+    rest += [str(p) for p in strays()
+             if since is None or str(p) in pinned or p.stat().st_mtime >= since]
     unfinished, _, failed = scrub_each(changed + rest, apply, scope)
     print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
           f"{len(unfinished)} left unfinished")
