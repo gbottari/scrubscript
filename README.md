@@ -74,7 +74,6 @@ There are three other ways to keep secrets out of agent transcripts, and each on
 | Cover a secret you pasted into the prompt | ✅ | ✅ | ❌ | ❌ |
 | Cover a secret a command printed unexpectedly | ✅ | ✅ | ✅ | ❌ |
 | Keep the secret from reaching the transcript at all | opt-in | ❌ | ✅ | ✅ |
-| Clean the history of agents other than Claude Code | ❌ | ✅ | ❌ | ❌ |
 
 They combine well: a guard or live redaction in front, scrubscript behind for what gets through. scrubscript has a live redaction of its own, [off until you turn it on](#live-redaction), which also covers the prompt.
 
