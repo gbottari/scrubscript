@@ -109,7 +109,7 @@ It is off by default because it changes the session, where the scrub at the end 
 - The model cannot reuse a secret it was shown, such as a token one command printed for the next.
 - Each piece of text is scanned on its way in, which takes about a tenth of a second.
 
-It needs Claude Code 2.1.287 or later, where mods load. Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. Subagents, MCP tools and `!` commands were not tested.
+It needs Claude Code 2.1.287 or later, where mods load. Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
 
 ### Your own rules
 
