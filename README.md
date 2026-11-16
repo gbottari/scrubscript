@@ -70,6 +70,7 @@ There are three other ways to keep secrets out of agent transcripts, and each on
 | Job | scrubscript | Sweep tools | Live output redaction | Read guards |
 | --- | :-: | :-: | :-: | :-: |
 | Remove a secret that is already in a transcript | ✅ | ✅ | ❌ | ❌ |
+| Clean the prompt history, debug logs and edited-file copies too | ✅ | some | ❌ | ❌ |
 | Run by itself when a session ends | ✅ | ❌ | ✅ | ✅ |
 | Cover a secret you pasted into the prompt | ✅ | ✅ | ❌ | ❌ |
 | Cover a secret a command printed unexpectedly | ✅ | ✅ | ✅ | ❌ |
