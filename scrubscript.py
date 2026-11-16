@@ -46,9 +46,10 @@ drops the quiet period, for a caller that knows the session just ended: the othe
 signals still apply.
 
 The prompt history is one file for every session, and live sessions append to it.
-Claude Code appends under a lock, a history.jsonl.lock folder, and the rewrite holds
-that same lock, so no prompt is lost. While Claude Code holds the lock the history is
-skipped, and the next sweep reaches it.
+Claude Code appends under a lock, a history.jsonl.lock folder. The redacted copy is
+made first; the lock is then held only to put the copy in place, and only if no
+prompt was added meanwhile. A history that changed, or whose lock Claude Code holds,
+is skipped, and the next sweep reaches it.
 
 --session-end is that caller: registered as a Claude Code SessionEnd hook, it reads
 the hook's payload on stdin and starts `--apply --ended` for that session a few
@@ -95,7 +96,7 @@ REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", CONFIG / "sessions"))
 HISTORY = PROJECTS.parent / "history.jsonl"
 PASTES = PROJECTS.parent / "paste-cache"
 # Claude Code holds <file>.lock, a folder, while it appends to its prompt history or
-# rewrites it, and takes a lock untouched for this long as abandoned.
+# rewrites it, and takes a lock this old as abandoned.
 LOCK_STALE_SECONDS = 10
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
@@ -474,8 +475,10 @@ def history_view(sessions, folder):
 def take_lock(path):
     """Take the lock Claude Code holds while it writes this file; the lock folder, or None.
 
-    Whoever makes the folder holds the lock and removes it when done. One left
-    untouched for LOCK_STALE_SECONDS was abandoned, and is taken over.
+    Whoever makes the folder holds the lock and removes it when done. One older than
+    LOCK_STALE_SECONDS was abandoned, and is taken over. A session that finds the lock
+    held retries for a few seconds and may then drop the prompt it was saving, so the
+    caller holds it for one rename and no longer.
     """
     lock = Path(f"{path.resolve()}.lock")
     for _ in range(40):
@@ -491,20 +494,6 @@ def take_lock(path):
                 continue
             time.sleep(0.05)
     return None
-
-
-def touch_lock(lock):
-    """Mark the lock as held now; returns its time, which changes if another holder takes it."""
-    now = time.time_ns()
-    os.utime(lock, ns=(now, now))
-    return lock.stat().st_mtime_ns
-
-
-def holds_lock(lock, touched):
-    try:
-        return lock.stat().st_mtime_ns == touched
-    except OSError:
-        return False
 
 
 def stamp(path):
@@ -539,8 +528,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     """Redact one file, streaming it line by line; returns a one-line report.
 
     appended_to marks the prompt history, which live sessions add lines to at any
-    moment. It is rewritten under Claude Code's own lock on it instead of being
-    refused for having changed, and a line added since the scan is copied as it is.
+    moment. A line added since the scan is copied as it is, where another file would
+    be refused for having changed. The redacted copy replaces the history under Claude
+    Code's own lock on it, and only if no line was added while the copy was made.
     """
     rules = Counter(f["RuleID"] for f in findings)
     candidates = {f["Secret"].encode() for f in findings}
@@ -551,25 +541,17 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
         if len(f["Secret"]) >= MIN_SECRET_LEN:
             by_line[f["StartLine"]].add(f["Secret"].encode())
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
-    if not appended_to and stamp(path) != scanned_stamp:
+    if appended_to:
+        scanned_stamp = stamp(path)
+    elif stamp(path) != scanned_stamp:
         return f"SKIP {path}: changed since the scan ({summary})"
-    lock = touched = None
-    if appended_to and apply:
-        lock = take_lock(path)
-        if not lock:
-            return f"SKIP {path}: Claude Code holds its lock ({summary})"
 
-    seen, kept, out = set(), None, None
+    seen, kept, lock = set(), None, None
     check_json = path.suffix in (".jsonl", ".json")
+    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
-        if lock:
-            touched = touch_lock(lock)
-        if apply:
-            out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
         with open(path, "rb") as src:
             for number, line in enumerate(src, 1):
-                if lock and number % 4096 == 0:
-                    touched = touch_lock(lock)
                 new, present = redact_line(line, secrets, check_json)
                 encoded = [s for s in by_line.get(number, ()) if s not in present]
                 if new is not None and encoded:
@@ -586,11 +568,12 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
                     out.write(new)
         if out:
             out.close()
-            if lock:
-                changed = not holds_lock(lock, touched)
-            else:
-                changed = stamp(path) != scanned_stamp
-            if not seen or changed:
+            if seen and appended_to:
+                lock = take_lock(path)
+                if not lock:
+                    os.unlink(out.name)
+                    return f"SKIP {path}: Claude Code holds its lock ({summary})"
+            if not seen or stamp(path) != scanned_stamp:
                 os.unlink(out.name)
                 if seen:
                     return f"SKIP {path}: changed while redacting ({summary})"
@@ -610,7 +593,7 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             os.unlink(out.name)
         raise
     finally:
-        if lock and holds_lock(lock, touched):
+        if lock:
             os.rmdir(lock)
 
     notes = []

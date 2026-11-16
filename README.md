@@ -118,6 +118,7 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 - **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it, and `history.jsonl` and `paste-cache` next to `projects`. A change there needs a change here.
+- **The prompt history's lock is not a documented interface.** In Claude Code 2.1.325 a session was seen to take the `history.jsonl.lock` folder to save a prompt, and to wait while another process held it. If a later version locks another way, a prompt typed in the instant a redacted history is put in place could be lost from the history. It would still be in the transcript.
 - **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
 - **Whatever Claude Code sent to the model has already left your machine.**
@@ -150,7 +151,7 @@ The `SessionEnd` hook, `scrubscript --session-end`, reads the hook's JSON payloa
 
 A file that changes between the scan and the write is skipped, so a write from Claude Code is never lost. The rewrite goes through a temporary file and a rename, and the file's modification time is kept.
 
-The prompt history is the exception, because every live session appends to it. Claude Code appends under a lock, a `history.jsonl.lock` folder, and scrubscript rewrites the history while holding that same lock. A prompt typed during the scan is kept as it is. A history that Claude Code has locked is skipped, and the next sweep reaches it.
+The prompt history is the exception, because every live session appends to it. A prompt typed during the scan is kept as it is. Claude Code appends under a lock, a `history.jsonl.lock` folder. scrubscript makes the redacted copy first, then takes that same lock only to put the copy in place, and only if no prompt was added while the copy was made. A history that changed in that time, or that Claude Code has locked, is skipped, and the next sweep reaches it.
 
 A session's scrub reads only that session's prompts. `scrubscript --all` reads the whole history and paste cache every time, which reaches a prompt whose transcript is gone and a paste no prompt names.
 

@@ -287,8 +287,9 @@ else fail "a named rules file that is missing stops the run: exit $missing"; fi
 # Claude Code keeps what was typed and pasted a second time, beside the projects folder:
 # a line per prompt in history.jsonl and a file per large paste in paste-cache. A
 # session's scrub redacts its own lines there and the pastes they name. Live sessions
-# append to the history, so it is rewritten only under Claude Code's own lock on it,
-# and a prompt appended while the scan ran is kept. --all reaches what no session's
+# append to the history, so its redacted copy is put in place only under Claude Code's
+# own lock on it, and a prompt appended during the scan, or while the copy was being
+# made, is kept. --all reaches what no session's
 # scrub does, on a later run too: a prompt whose transcript is gone and a paste no
 # prompt names.
 hist="$tmp/history.jsonl"
@@ -357,6 +358,27 @@ SCRUBSCRIPT_GITLEAKS="$tmp/typing-gitleaks" "$here/scrubscript.py" --apply "$sid
 if ! leaks "$hist" && every_line_parses "$hist" \
     && [[ $(grep -c 'typed meanwhile' "$hist") -eq $(wc -l < "$tmp/typing.calls") ]]; then pass "a prompt appended during the scan is kept, and the history still redacted"
 else fail "a prompt appended during the scan is kept, and the history still redacted: $(cat "$tmp/hist-typing.out")"; fi
+
+# A prompt that lands while the redacted copy is being made, here just before the lock
+# is taken, is not in the copy: the history is left as it is, for a later scrub.
+plant_history
+python3 - "$here" "$hist" "$sid" "$gone" > "$tmp/hist-late.out" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+history, sid, gone = sys.argv[2:]
+take_lock = scrubscript.take_lock
+def typed_late(path):
+    with open(history, "a") as f:
+        f.write('{"display":"typed late","pastedContents":{},"timestamp":9,"project":"/home/someone","sessionId":"%s"}\n' % gone)
+    return take_lock(path)
+scrubscript.take_lock = typed_late
+sys.argv = ["scrubscript", "--apply", sid]
+scrubscript.main()
+EOF
+if grep -q 'SKIP .*history.jsonl: changed while redacting' "$tmp/hist-late.out" && grep -q 'typed late' "$hist" \
+    && grep -qF "$key1" "$hist" && [[ ! -e "$hist.lock" ]]; then pass "a history appended to while its copy was made is left alone, with the new prompt"
+else fail "a history appended to while its copy was made is left alone, with the new prompt: $(cat "$tmp/hist-late.out")"; fi
 
 plant_history
 "$here/scrubscript.py" --apply "$sid" > /dev/null
