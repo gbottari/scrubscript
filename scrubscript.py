@@ -4,6 +4,7 @@
     scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
     scrubscript [--apply] [--rules FILE] --all
     scrubscript --restore --identity FILE <path>...
+    scrubscript --filter < text
     scrubscript --status | --doctor
     scrubscript --session-end | --session-start | --sweep
 
@@ -300,25 +301,51 @@ def need_gitleaks():
     return binary
 
 
-def scan(targets, workdir):
+def scan(targets, workdir, text=None):
+    """gitleaks' findings for these files and folders, or for text given on its standard input."""
     binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
     config.write_text(gitleaks_config())
     findings = []
-    for i, target in enumerate(targets):
+    for i, target in enumerate(targets if text is None else ["standard input"]):
         report = workdir / f"report-{i}.json"
         proc = subprocess.run(
-            [binary, "dir", str(target), "--config", str(config),
+            [binary, *(["dir", str(target)] if text is None else ["stdin"]), "--config", str(config),
              "--gitleaks-ignore-path", str(workdir), "--no-banner", "--no-color",
              "--log-level", "error", "--exit-code", "0",
              "--report-format", "json", "--report-path", str(report)],
-            capture_output=True, text=True,
+            input=text, capture_output=True,
         )
         if proc.returncode != 0:
-            sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr}")
+            sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr.decode(errors='replace')}")
         findings += json.loads(report.read_text() or "[]")
         report.unlink()
     return findings
+
+
+def filter_text():
+    """--filter: standard input with its secrets redacted, on standard output.
+
+    For text on its way into a transcript, before it is stored. Text that cannot be
+    scanned or redacted cleanly is not printed at all, and the exit status says so:
+    whether it then goes on as it was is the caller's choice.
+    """
+    text = sys.stdin.buffer.read()
+    for _ in range(MAX_PASSES):
+        with tempfile.TemporaryDirectory(prefix="scrubscript-") as workdir:
+            findings = scan([], Path(workdir), text)
+        if not findings:
+            break
+        lines = text.split(b"\n")
+        lines = [line + b"\n" for line in lines[:-1]] + lines[-1:]
+        try:
+            new = b"".join(line for line, _, _ in redacted(lines, findings, None))
+        except Unclean:
+            sys.exit("scrubscript: a secret could not be redacted cleanly")
+        if new == text:
+            break
+        text = new
+    sys.stdout.buffer.write(text)
 
 
 def parses(line):
@@ -1293,6 +1320,8 @@ def main():
     parser.add_argument("--restore", action="store_true",
                         help="put back the lines encrypted backups hold for these files; needs --identity")
     parser.add_argument("--identity", metavar="FILE", help="with --restore, the age identity file that opens the backups")
+    parser.add_argument("--filter", action="store_true",
+                        help="print standard input with its secrets redacted, for text not yet in a transcript")
     parser.add_argument("--session-end", action="store_true",
                         help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
     parser.add_argument("--session-start", action="store_true",
@@ -1319,6 +1348,9 @@ def main():
         sys.exit(doctor())
     if args.sweep:
         sys.exit(sweep())
+    if args.filter:
+        filter_text()
+        return
     if args.restore:
         if not args.identity or not args.targets:
             parser.error("--restore takes files and --identity FILE")

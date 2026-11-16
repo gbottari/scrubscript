@@ -263,6 +263,24 @@ EOF
 then pass "lines that no longer hold a reported match are left alone"
 else fail "lines that no longer hold a reported match are left alone"; fi
 
+# --filter redacts text on its way into a transcript: standard input comes out with each
+# secret replaced and every other byte as it was, a line that is JSON stays JSON, a key
+# over several lines goes as one piece, and text with no secret comes out untouched.
+printf 'export GITHUB_TOKEN=%s\nnext line' "$key1" > "$tmp/filter1.in"
+printf '{"stdout":"token %s\\n","stderr":""}\n' "$key3" > "$tmp/filter2.in"
+printf 'nothing to see\r\n\n  here\n' > "$tmp/filter3.in"
+for n in 1 2 3; do "$here/scrubscript.py" --filter < "$tmp/filter$n.in" > "$tmp/filter$n.out"; done
+"$here/scrubscript.py" --filter < "$tmp/shapes/key.orig" > "$tmp/filter4.out"
+if [[ $(cat "$tmp/filter1.out") == $'export GITHUB_TOKEN=[redacted]\nnext line' && $(wc -l < "$tmp/filter1.out") -eq 1 ]] \
+    && [[ $(cat "$tmp/filter2.out") == '{"stdout":"token [redacted]\n","stderr":""}' ]] \
+    && cmp -s "$tmp/filter3.in" "$tmp/filter3.out" && [[ $(cat "$tmp/filter4.out") == $'$ cat deploy.key\n[redacted]\n$ echo done' ]]; then
+    pass "--filter redacts standard input and changes nothing else"
+else fail "--filter redacts standard input and changes nothing else: $(cat "$tmp"/filter?.out)"; fi
+nofilter=0
+printf 'token %s' "$key1" | SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --filter > "$tmp/filter5.out" 2> /dev/null || nofilter=$?
+if [[ $nofilter != 0 && ! -s "$tmp/filter5.out" ]]; then pass "--filter prints nothing when it cannot scan"
+else fail "--filter prints nothing when it cannot scan: exit $nofilter"; fi
+
 # The only backup is the encrypted one: nothing above asked for it, so none was made,
 # and a flag that asks for a readable copy is refused before any file is touched.
 if [[ ! -e "$tmp/state/backups" ]]; then pass "no backup is kept without --backup-to"; else fail "no backup is kept without --backup-to"; fi
