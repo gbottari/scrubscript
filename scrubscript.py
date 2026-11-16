@@ -8,10 +8,14 @@
 
 A session id covers every file Claude Code keeps for that session under
 ~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
-subagents). A path is scanned as given, file or folder. --all runs every session,
+subagents). It also covers what the session's prompts left beside that folder: its
+lines in history.jsonl, the prompt history, and the paste-cache files those lines
+name. A path is scanned as given, file or folder. --all runs every session,
 each in its own memory-capped scope, so one huge transcript cannot exhaust the
 machine. A finished --all --apply records when it ran, and the next --all skips
-every session untouched since then; --full scans them all regardless. --status
+every session untouched since then; --full scans them all regardless. Every --all
+also reads the whole prompt history and paste cache, for a prompt whose transcript
+is gone and a paste no prompt names. --status
 says when that was and how many sessions changed since, exiting 3 when there is no
 record under the current rules, so the next --all would scan everything. Without
 --apply it only reports what it would redact; secret values are never printed.
@@ -40,6 +44,11 @@ and a file that changed between scan and write is skipped. No one signal names
 every live session; the quiet period covers the ones none of them name. --ended
 drops the quiet period, for a caller that knows the session just ended: the other
 signals still apply.
+
+The prompt history is one file for every session, and live sessions append to it.
+Claude Code appends under a lock, a history.jsonl.lock folder, and the rewrite holds
+that same lock, so no prompt is lost. While Claude Code holds the lock the history is
+skipped, and the next sweep reaches it.
 
 --session-end is that caller: registered as a Claude Code SessionEnd hook, it reads
 the hook's payload on stdin and starts `--apply --ended` for that session a few
@@ -81,6 +90,13 @@ __version__ = "0.1.0"
 CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 PROJECTS = Path(os.environ.get("SCRUBSCRIPT_PROJECTS", CONFIG / "projects"))
 REGISTRY = Path(os.environ.get("SCRUBSCRIPT_REGISTRY", CONFIG / "sessions"))
+# What was typed and pasted, kept apart from the transcripts: a line per prompt, and
+# a file per large paste, named for the hash a prompt's line gives.
+HISTORY = PROJECTS.parent / "history.jsonl"
+PASTES = PROJECTS.parent / "paste-cache"
+# Claude Code holds <file>.lock, a folder, while it appends to its prompt history or
+# rewrites it, and takes a lock untouched for this long as abandoned.
+LOCK_STALE_SECONDS = 10
 PROC = Path(os.environ.get("SCRUBSCRIPT_PROC", "/proc"))
 QUIET_SECONDS = 60 * int(os.environ.get("SCRUBSCRIPT_QUIET_MINUTES", "60"))
 # Per-session cap under --all: a breach kills that one run, not the desktop.
@@ -423,6 +439,74 @@ def redact_base64(line, secrets):
     return BASE64_RUN.sub(recode, line), done
 
 
+def history_view(sessions, folder):
+    """(a copy of the prompt history holding only these sessions' prompts, the pastes they name).
+
+    Every other line is copied empty, so a finding's line number is its line in the
+    history itself. The copy holds what the prompts hold: the folder is the caller's
+    private one.
+    """
+    if not sessions or not HISTORY.is_file():
+        return None, []
+    marks = [sid.encode() for sid in sessions]
+    folder.mkdir()
+    view, pastes = folder / HISTORY.name, set()
+    with open(HISTORY, "rb") as src, open(view, "wb") as dst:
+        for line in src:
+            entry = None
+            if any(mark in line for mark in marks):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    pass
+            if not isinstance(entry, dict) or entry.get("sessionId") not in sessions:
+                dst.write(b"\n")
+                continue
+            dst.write(line)
+            pasted = entry.get("pastedContents")
+            for paste in pasted.values() if isinstance(pasted, dict) else ():
+                name = paste.get("contentHash") if isinstance(paste, dict) else None
+                if isinstance(name, str) and re.fullmatch(r"[0-9a-f]+", name):
+                    pastes.add(PASTES / f"{name}.txt")
+    return view, sorted(p for p in pastes if p.is_file())
+
+
+def take_lock(path):
+    """Take the lock Claude Code holds while it writes this file; the lock folder, or None.
+
+    Whoever makes the folder holds the lock and removes it when done. One left
+    untouched for LOCK_STALE_SECONDS was abandoned, and is taken over.
+    """
+    lock = Path(f"{path.resolve()}.lock")
+    for _ in range(40):
+        try:
+            os.mkdir(lock)
+            return lock
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS:
+                    os.rmdir(lock)
+                    continue
+            except OSError:
+                continue
+            time.sleep(0.05)
+    return None
+
+
+def touch_lock(lock):
+    """Mark the lock as held now; returns its time, which changes if another holder takes it."""
+    now = time.time_ns()
+    os.utime(lock, ns=(now, now))
+    return lock.stat().st_mtime_ns
+
+
+def holds_lock(lock, touched):
+    try:
+        return lock.stat().st_mtime_ns == touched
+    except OSError:
+        return False
+
+
 def stamp(path):
     st = path.stat()
     return st.st_size, st.st_mtime_ns
@@ -451,8 +535,13 @@ def keep_original(path, st):
     return copy
 
 
-def scrub_file(path, findings, apply, scanned_stamp):
-    """Redact one file, streaming it line by line; returns a one-line report."""
+def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
+    """Redact one file, streaming it line by line; returns a one-line report.
+
+    appended_to marks the prompt history, which live sessions add lines to at any
+    moment. It is rewritten under Claude Code's own lock on it instead of being
+    refused for having changed, and a line added since the scan is copied as it is.
+    """
     rules = Counter(f["RuleID"] for f in findings)
     candidates = {f["Secret"].encode() for f in findings}
     too_short = sum(1 for s in candidates if len(s) < MIN_SECRET_LEN)
@@ -462,15 +551,25 @@ def scrub_file(path, findings, apply, scanned_stamp):
         if len(f["Secret"]) >= MIN_SECRET_LEN:
             by_line[f["StartLine"]].add(f["Secret"].encode())
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
-    if stamp(path) != scanned_stamp:
+    if not appended_to and stamp(path) != scanned_stamp:
         return f"SKIP {path}: changed since the scan ({summary})"
+    lock = touched = None
+    if appended_to and apply:
+        lock = take_lock(path)
+        if not lock:
+            return f"SKIP {path}: Claude Code holds its lock ({summary})"
 
-    seen, kept = set(), None
+    seen, kept, out = set(), None, None
     check_json = path.suffix in (".jsonl", ".json")
-    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
+        if lock:
+            touched = touch_lock(lock)
+        if apply:
+            out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
         with open(path, "rb") as src:
             for number, line in enumerate(src, 1):
+                if lock and number % 4096 == 0:
+                    touched = touch_lock(lock)
                 new, present = redact_line(line, secrets, check_json)
                 encoded = [s for s in by_line.get(number, ()) if s not in present]
                 if new is not None and encoded:
@@ -487,7 +586,11 @@ def scrub_file(path, findings, apply, scanned_stamp):
                     out.write(new)
         if out:
             out.close()
-            if not seen or stamp(path) != scanned_stamp:
+            if lock:
+                changed = not holds_lock(lock, touched)
+            else:
+                changed = stamp(path) != scanned_stamp
+            if not seen or changed:
                 os.unlink(out.name)
                 if seen:
                     return f"SKIP {path}: changed while redacting ({summary})"
@@ -506,6 +609,9 @@ def scrub_file(path, findings, apply, scanned_stamp):
             out.close()
             os.unlink(out.name)
         raise
+    finally:
+        if lock and holds_lock(lock, touched):
+            os.rmdir(lock)
 
     notes = []
     if apply and seen and kept:
@@ -877,7 +983,7 @@ def scope_prefix():
 
 
 def scrub_each(sessions, apply, scope, show_skips=True, ended=False):
-    """Scrub each session in a run of its own; (ids left unfinished, ids skipped as in use, failures).
+    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, failures).
 
     ended says the sessions are known to be over, so their runs drop the quiet period.
     """
@@ -915,7 +1021,10 @@ def run_all(apply, full):
               file=sys.stderr)
     changed = [sid for sid in sessions
                if since is None or sid in pinned or newest.get(sid, 0) >= since]
-    unfinished, _, failed = scrub_each(changed, apply, scope)
+    # A session's scrub reads its own prompts in the history. The rest is reached only
+    # here: a prompt whose transcript is gone, a paste no prompt names.
+    rest = [str(p) for p in (HISTORY, PASTES) if p.exists()]
+    unfinished, _, failed = scrub_each(changed + rest, apply, scope)
     print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
           f"{len(unfinished)} left unfinished")
     if apply:
@@ -1033,7 +1142,7 @@ def main():
 
     quiet = 0 if args.ended else QUIET_SECONDS
     live = live_sessions()
-    targets = []
+    targets, sessions = [], []
     for arg in args.targets:
         t, is_session = resolve(arg)
         named = live & set(SESSION_ID.findall(arg if is_session else str(Path(arg).resolve())))
@@ -1046,22 +1155,30 @@ def main():
                 print(f"SKIP session {arg}: written or started in the last {quiet // 60} min; "
                       "add --ended if the session is over")
                 continue
+            sessions.append(arg)
         targets += t
     if not targets:
         return
+    if any(p.resolve() == HISTORY.resolve() for p in targets):
+        sessions = []  # the whole history is read, so no view of it is needed
 
     # Redacting one secret can expose another gitleaks did not report beside it, so
     # --apply rescans what it rewrote until a pass changes nothing.
     for attempt in range(MAX_PASSES if args.apply else 1):
-        stamps = {p.resolve(): stamp(p) for p in files_under(targets)}
         with tempfile.TemporaryDirectory(prefix="scrubscript-") as workdir:
-            findings = scan(targets, Path(workdir))
-        by_file = defaultdict(list)
-        for f in findings:
-            by_file[Path(f["File"])].append(f)
+            # Apart from the scan's own files: scan() has gitleaks ignore its work folder.
+            (Path(workdir) / "scan").mkdir()
+            view, pastes = history_view(sessions, Path(workdir) / "history")
+            stamps = {p.resolve(): stamp(p) for p in files_under(targets + pastes)}
+            findings = scan(targets + pastes + ([view] if view else []), Path(workdir) / "scan")
+            by_file = defaultdict(list)
+            for f in findings:
+                found = Path(f["File"])
+                by_file[HISTORY if view and found.resolve() == view.resolve() else found].append(f)
         rewritten = []
         for path in sorted(by_file):
-            report = scrub_file(path, by_file[path], args.apply, stamps[path.resolve()])
+            is_history = path.resolve() == HISTORY.resolve()
+            report = scrub_file(path, by_file[path], args.apply, stamps.get(path.resolve()), appended_to=is_history)
             print(report if attempt == 0 else f"pass {attempt + 1}: {report}")
             if report.startswith("redacted") and not report.startswith("redacted 0 "):
                 rewritten.append(path)
@@ -1069,7 +1186,8 @@ def main():
             print("no secrets found")
         if not rewritten:
             break
-        targets = rewritten
+        # After a view, the next pass reads the sessions' prompts through a new one.
+        targets = [p for p in rewritten if not view or p != HISTORY]
     if by_file and not args.apply:
         print("dry run: rerun with --apply to rewrite these files")
 

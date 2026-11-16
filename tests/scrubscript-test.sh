@@ -284,6 +284,95 @@ missing=0
 if [[ $missing != 0 ]] && grep -q 'no such file' "$tmp/rules3.out"; then pass "a named rules file that is missing stops the run"
 else fail "a named rules file that is missing stops the run: exit $missing"; fi
 
+# Claude Code keeps what was typed and pasted a second time, beside the projects folder:
+# a line per prompt in history.jsonl and a file per large paste in paste-cache. A
+# session's scrub redacts its own lines there and the pastes they name. Live sessions
+# append to the history, so it is rewritten only under Claude Code's own lock on it,
+# and a prompt appended while the scan ran is kept. --all reaches what no session's
+# scrub does, on a later run too: a prompt whose transcript is gone and a paste no
+# prompt names.
+hist="$tmp/history.jsonl"
+named_paste="$tmp/paste-cache/0123456789abcdef.txt"
+stray_paste="$tmp/paste-cache/fedcba9876543210.txt"
+gone=99999999-2222-4333-8444-555555555555
+key4="gh""p_Zt6YhN3mKq8WvB2xLc5RdF7gJs4PaU9eTo1i"
+plant_history() {
+    restore && rm -rf "$tmp/paste-cache" "$hist.lock" "$SCRUBSCRIPT_STATE" && mkdir -p "$tmp/paste-cache"
+    printf 'pasted\ntoken %s\n' "$key3" > "$named_paste"
+    printf 'stray\ntoken %s\n' "$key2" > "$stray_paste"
+    python3 - "$hist" "$sid" "$gone" "$key1" "$aws" "$key4" <<'EOF'
+import json, sys
+path, sid, gone, k1, aws, k4 = sys.argv[1:]
+def prompt(n, display, session, pasted=None):
+    return {"display": display, "pastedContents": {"1": dict(pasted, id=1, type="text")} if pasted else {},
+            "timestamp": n, "project": "/home/someone", "sessionId": session}
+lines = [
+    prompt(1, "deploy with GITHUB_TOKEN=" + k1, sid),
+    prompt(2, "[Pasted text #1 +1 lines]", sid, {"contentHash": "0123456789abcdef"}),
+    prompt(3, "[Pasted text #1]", sid, {"content": "export AWS_ACCESS_KEY_ID=" + aws}),
+    prompt(4, "GITHUB_TOKEN=" + k4, gone),
+]
+with open(path, "w") as f:
+    f.writelines(json.dumps(l) + "\n" for l in lines)
+EOF
+}
+every_line_parses() { python3 -c 'import json, sys
+for line in open(sys.argv[1]): json.loads(line)' "$1" 2> /dev/null; }
+
+plant_history
+cp "$hist" "$tmp/hist.orig"
+"$here/scrubscript.py" "$sid" > "$tmp/hist-dry.out"
+if cmp -s "$hist" "$tmp/hist.orig" && grep -qF "$key3" "$named_paste" \
+    && grep -q 'would redact 2 secret.*history.jsonl' "$tmp/hist-dry.out" && grep -q 'would redact 1 secret.*0123456789abcdef' "$tmp/hist-dry.out"; then
+    pass "dry run reports the session's prompts and paste, and changes neither"
+else fail "dry run reports the session's prompts and paste, and changes neither: $(cat "$tmp/hist-dry.out")"; fi
+
+"$here/scrubscript.py" --apply "$sid" > "$tmp/hist-apply.out"
+if ! leaks "$hist" && ! leaks "$named_paste" && grep -qF 'GITHUB_TOKEN=[redacted]' "$hist"; then pass "a session's prompts and the paste they name are redacted"
+else fail "a session's prompts and the paste they name are redacted: $(cat "$tmp/hist-apply.out")"; fi
+if every_line_parses "$hist" && [[ $(wc -l < "$hist") -eq 4 ]] && [[ ! -e "$hist.lock" ]]; then pass "the history keeps its lines, each still JSON, and its lock is released"
+else fail "the history keeps its lines, each still JSON, and its lock is released"; fi
+
+plant_history
+mkdir "$hist.lock"
+"$here/scrubscript.py" --apply "$sid" > "$tmp/hist-held.out"
+if grep -q 'SKIP .*history.jsonl' "$tmp/hist-held.out" && cmp -s "$hist" "$tmp/hist.orig" && [[ -d "$hist.lock" ]]; then pass "a history locked by Claude Code is left alone, with its lock"
+else fail "a history locked by Claude Code is left alone, with its lock: $(cat "$tmp/hist-held.out")"; fi
+aged 1 "$hist.lock"
+"$here/scrubscript.py" --apply "$sid" > "$tmp/hist-stale.out"
+if ! leaks "$hist" && [[ ! -e "$hist.lock" ]]; then pass "an abandoned lock is taken over"
+else fail "an abandoned lock is taken over: $(cat "$tmp/hist-stale.out")"; fi
+
+# A gitleaks that appends a prompt to the history each time it is run, the way a live
+# session would during the scan.
+plant_history
+cat > "$tmp/typing-gitleaks" <<EOF
+#!/bin/bash
+echo run >> "$tmp/typing.calls"
+echo '{"display":"typed meanwhile","pastedContents":{},"timestamp":9,"project":"/home/someone","sessionId":"$gone"}' >> "$hist"
+exec gitleaks "\$@"
+EOF
+chmod +x "$tmp/typing-gitleaks"
+SCRUBSCRIPT_GITLEAKS="$tmp/typing-gitleaks" "$here/scrubscript.py" --apply "$sid" > "$tmp/hist-typing.out"
+if ! leaks "$hist" && every_line_parses "$hist" \
+    && [[ $(grep -c 'typed meanwhile' "$hist") -eq $(wc -l < "$tmp/typing.calls") ]]; then pass "a prompt appended during the scan is kept, and the history still redacted"
+else fail "a prompt appended during the scan is kept, and the history still redacted: $(cat "$tmp/hist-typing.out")"; fi
+
+plant_history
+"$here/scrubscript.py" --apply "$sid" > /dev/null
+if grep -qF "$key4" "$hist" && leaks "$stray_paste"; then
+    "$here/scrubscript.py" --all --apply > "$tmp/hist-all.out"
+    if ! grep -qF "$key4" "$hist" && ! leaks "$stray_paste" && every_line_parses "$hist"; then pass "--all redacts a prompt with no transcript and a paste no prompt names"
+    else fail "--all redacts a prompt with no transcript and a paste no prompt names: $(cat "$tmp/hist-all.out")"; fi
+    printf '{"display":"GITHUB_TOKEN=%s","pastedContents":{},"timestamp":5,"project":"/home/someone","sessionId":"%s"}\n' "$key4" "$gone" >> "$hist"
+    "$here/scrubscript.py" --all --apply > "$tmp/hist-all2.out"
+    if grep -q '1 unchanged since the last full scrub' "$tmp/hist-all2.out" && ! grep -qF "$key4" "$hist"; then pass "a later --all reads the history again"
+    else fail "a later --all reads the history again: $(cat "$tmp/hist-all2.out")"; fi
+else fail "a session's scrub reads another session's prompt or a paste it does not name"; fi
+if leaks "$tmp/hist-dry.out" || leaks "$tmp/hist-apply.out" || leaks "$tmp/hist-all.out" || grep -qF "$key4" "$tmp/hist-all.out"; then fail "no key value printed for the history"
+else pass "no key value printed for the history"; fi
+rm -rf "$hist" "$tmp/paste-cache" "$SCRUBSCRIPT_STATE"
+
 # Without gitleaks there is no detection, so a run stops and says what to install.
 nogl=0
 SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" "$tmp/rules/t.jsonl" > "$tmp/nogl.out" 2>&1 || nogl=$?

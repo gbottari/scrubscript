@@ -15,7 +15,7 @@
 
 Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. They stay on disk after the session is over, where anything that reads your home folder reads them too: a backup, a sync client, a search index, the next tool you install.
 
-scrubscript is a pair of Claude Code hooks. A few seconds after a session ends it scans that session's transcript, tool results and subagents with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
+scrubscript is a pair of Claude Code hooks. A few seconds after a session ends it scans that session's transcript, tool results, subagents and prompt history with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
 
 ```diff
 - {"type":"user","message":{"content":"export GITHUB_TOKEN=ghp_8fK2mQx9Lr4T…"}}
@@ -26,6 +26,7 @@ scrubscript is a pair of Claude Code hooks. A few seconds after a session ends i
 - **The transcript still works.** Every edited line is still valid JSON, modification times are kept, and a session you reopen with `claude --resume` is not touched while it is open. It is scrubbed again when it ends.
 - **A killed session is covered too.** A crash or a closed terminal pane runs no hook, so the next session to start scrubs what that one left.
 - **It finds the awkward ones.** A key printed across two JSON fields, a token that ends on an escaped quote, a secret that only shows once a base64 blob is decoded.
+- **A pasted secret is cleaned in every copy.** Claude Code keeps what you type a second time, in `~/.claude/history.jsonl`, and a large paste a third time, in `~/.claude/paste-cache`. Both are scrubbed with the session.
 
 Redacting a transcript limits where a leaked key can be read. It does not make the key safe again: rotate any key that leaked.
 
@@ -83,10 +84,10 @@ Use something else when you want one tool for many agents. [agentsweep](https://
 
 ```bash
 scrubscript <session-id>             # dry run: what it would redact in one session
-scrubscript --apply <session-id>     # rewrite that session's transcript, tool results and subagents
+scrubscript --apply <session-id>     # rewrite that session's transcript, tool results, subagents and prompts
 scrubscript --apply --ended <id>     # the same for a session that ended in the last hour
 scrubscript --apply path/to/file     # or any file or folder
-scrubscript --all --apply            # every session; later runs skip sessions untouched since
+scrubscript --all --apply            # every session and the whole prompt history; later runs skip sessions untouched since
 scrubscript --status                 # when the last full scrub ran, how many sessions changed since
 scrubscript --doctor                 # check gitleaks, your rules, the folders and the hooks
 ```
@@ -116,7 +117,8 @@ No copy of a rewritten file is kept by default, because a copy is a second place
 - **A killed session waits for the next session to start.** A crash runs no `SessionEnd` hook, and neither did closing a pane in a terminal multiplexer in a test here, while `/exit`, `/clear` and a plain hang-up all ran it. The `SessionStart` hook covers those, so the secret stays until some session starts. `scrubscript --apply --ended <session-id>` scrubs one now.
 - **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
-- **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it. A change there needs a change here.
+- **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it, and `history.jsonl` and `paste-cache` next to `projects`. A change there needs a change here.
+- **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
 - **Whatever Claude Code sent to the model has already left your machine.**
 
@@ -142,11 +144,15 @@ The `SessionEnd` hook, `scrubscript --session-end`, reads the hook's JSON payloa
 
 1. **Wait.** The scrub starts after `SCRUBSCRIPT_DELAY_SECONDS`, 5 by default, so Claude Code can finish writing and exit. Where a systemd user manager runs, the scrub is a transient unit with a memory cap. Elsewhere it is a detached process, one per session.
 2. **Still in use?** A session is skipped while a process names it (an open file, a command line, Claude Code's session registry) which is how a session you resumed straight away shows up. A skipped session is picked up by the next sweep.
-3. **Scan.** gitleaks scans the session's `<id>.jsonl` and everything under its `<id>/` folder, with its default rules, your rules file, and one allowlist for API beta-flag names, which the stock rules read as keys.
+3. **Scan.** gitleaks scans the session's `<id>.jsonl` and everything under its `<id>/` folder, the session's lines in the prompt history, `history.jsonl`, and the `paste-cache` files those lines name. It uses its default rules, your rules file, and one allowlist for API beta-flag names, which the stock rules read as keys.
 4. **Redact.** Each secret is replaced everywhere it occurs in the file. In `.json` and `.jsonl` files an edited line must still parse: a match that would split an escape, or that runs from one string value into the next, is cut per string value instead. A secret found only inside base64 is redacted in the decoded blob, which is then encoded again. A file that cannot be redacted cleanly is left untouched and reported.
 5. **Scan again.** Removing one secret can expose another beside it, so the rewritten files are rescanned, up to three passes.
 
 A file that changes between the scan and the write is skipped, so a write from Claude Code is never lost. The rewrite goes through a temporary file and a rename, and the file's modification time is kept.
+
+The prompt history is the exception, because every live session appends to it. Claude Code appends under a lock, a `history.jsonl.lock` folder, and scrubscript rewrites the history while holding that same lock. A prompt typed during the scan is kept as it is. A history that Claude Code has locked is skipped, and the next sweep reaches it.
+
+A session's scrub reads only that session's prompts. `scrubscript --all` reads the whole history and paste cache every time, which reaches a prompt whose transcript is gone and a paste no prompt names.
 
 The `SessionStart` hook, `scrubscript --session-start`, is for the sessions that never reached their `SessionEnd`. It notes that the session started and which Claude Code process runs it, and at most every `SCRUBSCRIPT_SWEEP_MINUTES` it starts a sweep, in the background like a scrub. A sweep looks at the sessions written since the last sweep. One whose process is gone is over, and is scrubbed at once. One with no process on record is scrubbed once it has been quiet for `SCRUBSCRIPT_QUIET_MINUTES`. The hook prints nothing, so it adds nothing to the session's context.
 
