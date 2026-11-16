@@ -37,6 +37,12 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install gitleaks
       - run: gitleaks version
+      - name: Install age (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y age
+      - name: Install age (macOS)
+        if: runner.os == 'macOS'
+        run: brew install age
       - run: tests/scrubscript-test.sh
       - run: tests/session-end-test.sh
       - run: tests/session-start-test.sh

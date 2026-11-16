@@ -237,6 +237,7 @@ open(plain, "w").write("$ cat deploy.key\n" + "\n".join([begin, *body, end]) + "
 open(records, "w").writelines(json.dumps({"m": part}) + "\n" for part in ["before", begin, *body, end, "after"])
 json.dump(body, open(planted, "w"))
 EOF
+cp "$tmp/shapes/key.txt" "$tmp/shapes/key.orig" && cp "$tmp/shapes/records.jsonl" "$tmp/shapes/records.orig"
 "$here/scrubscript.py" --apply "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/lines.out" 2>&1
 "$here/scrubscript.py" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/lines2.out" 2>&1
 if grep -q 'no secrets found' "$tmp/lines2.out" && python3 - "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" "$tmp/shapes/planted-lines.json" <<'EOF'
@@ -286,6 +287,36 @@ else fail "--backup keeps each original once, owner-only: $(cat "$tmp/backup1.ou
 if grep -q "original kept in $tmp/backup" "$tmp/backup1.out" && ! leaks "$proj/$sid.jsonl" && ! leaks "$tmp/backup1.out"; then
     pass "--backup still redacts and says where the original is"
 else fail "--backup still redacts and says where the original is: $(cat "$tmp/backup1.out")"; fi
+
+# --backup-to keeps a backup this machine cannot read: only the lines a scrub changes,
+# encrypted by age to a public key. Nothing readable is left beside the redacted file,
+# the secret key puts every line back, another key does not, and a file whose backup
+# cannot be made is not redacted. The key pair is made here.
+enc="$tmp/enc"
+age-keygen -o "$tmp/backup.key" 2> /dev/null && to=$(age-keygen -y "$tmp/backup.key")
+age-keygen -o "$tmp/other.key" 2> /dev/null
+restore
+cp "$tmp/shapes/key.orig" "$tmp/shapes/key.txt" && cp "$tmp/shapes/records.orig" "$tmp/shapes/records.jsonl"
+"$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/enc.out"
+readable=0
+for f in "$enc"/*; do if leaks "$f" || grep -q 'redacted' "$f" || [[ $f != *.age ]]; then readable=1; fi; done
+if ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc" | wc -l) -ge 4 && $readable == 0 ]] \
+    && [[ $(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$(ls -d "$enc"/* | head -1)") == 0o600 ]]; then
+    pass "a backup to a recipient holds nothing readable"
+else fail "a backup to a recipient holds nothing readable: $(cat "$tmp/enc.out"; ls -l "$enc")"; fi
+files=("$proj/$sid.jsonl" "$proj/$sid/tool-results/out.txt" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl")
+wrong=0
+"$here/scrubscript.py" --restore --identity "$tmp/other.key" --backup "$enc" "${files[@]}" > "$tmp/enc-wrong.out" 2>&1 || wrong=$?
+if [[ $wrong != 0 ]] && ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc" | wc -l) -ge 4 ]]; then pass "another key restores nothing and keeps the backups"
+else fail "another key restores nothing and keeps the backups: exit $wrong $(cat "$tmp/enc-wrong.out")"; fi
+"$here/scrubscript.py" --restore --identity "$tmp/backup.key" --backup "$enc" "${files[@]}" > "$tmp/enc-restore.out" 2>&1
+if diff -r "$tmp/orig" "$tmp/projects" > /dev/null && cmp -s "$tmp/shapes/key.txt" "$tmp/shapes/key.orig" \
+    && cmp -s "$tmp/shapes/records.jsonl" "$tmp/shapes/records.orig" && [[ -z $(ls "$enc") ]]; then
+    pass "the secret key puts every line back, and the backups are used up"
+else fail "the secret key puts every line back, and the backups are used up: $(cat "$tmp/enc-restore.out")"; fi
+if leaks "$tmp/enc.out" || leaks "$tmp/enc-restore.out"; then fail "no key value printed by a backup or a restore"; else pass "no key value printed by a backup or a restore"; fi
+
+rm -rf "$enc"
 
 # A rules file adds a shape no stock rule knows: named by --rules or found at the
 # default path it is redacted, without one it is left, and it voids the recorded scrub.
@@ -483,6 +514,30 @@ else fail "a session's scrub reads another session's debug log, telemetry or cop
 if leaks "$tmp/beside.out" || leaks "$tmp/beside-all.out" || grep -qF "$key4" "$tmp/beside-all.out"; then fail "no key value printed for the debug log and telemetry"
 else pass "no key value printed for the debug log and telemetry"; fi
 rm -rf "$tmp/debug" "$tmp/telemetry" "$tmp/file-history" "$tmp/newest-log.txt" "$SCRUBSCRIPT_STATE"
+
+# The prompt history gets its lines back where they are now: a prompt typed since stays.
+plant_history
+"$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" > /dev/null
+echo '{"display":"typed since","pastedContents":{},"timestamp":9,"project":"/home/someone","sessionId":"'"$gone"'"}' >> "$hist"
+"$here/scrubscript.py" --restore --identity "$tmp/backup.key" --backup "$enc" "$hist" > "$tmp/enc-hist.out" 2>&1
+if grep -qF "GITHUB_TOKEN=$key1" "$hist" && grep -q 'typed since' "$hist" && every_line_parses "$hist" \
+    && [[ $(wc -l < "$hist") -eq 5 && ! -e "$hist.lock" ]]; then pass "the history is restored around a prompt typed since"
+else fail "the history is restored around a prompt typed since: $(cat "$tmp/enc-hist.out")"; fi
+rm -rf "$hist" "$tmp/paste-cache" "$enc"
+
+restore
+SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" > "$tmp/enc-noage.out" 2>&1
+if grep -q 'SKIP .*its original could not be kept' "$tmp/enc-noage.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "a file whose backup cannot be made is not redacted"
+else fail "a file whose backup cannot be made is not redacted: $(cat "$tmp/enc-noage.out")"; fi
+
+# The sweep removes a backup older than SCRUBSCRIPT_BACKUP_DAYS and keeps a newer one.
+"$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" > /dev/null
+old_backup=$(ls -d "$enc"/* | head -1)
+aged $((15 * 24 * 60)) "$old_backup"
+SCRUBSCRIPT_BACKUP="$enc" "$here/scrubscript.py" --sweep > /dev/null 2>&1
+if [[ ! -e $old_backup && -n $(ls "$enc") ]]; then pass "the sweep removes a backup past its days"
+else fail "the sweep removes a backup past its days: $(ls -l "$enc")"; fi
+rm -rf "$enc" "$tmp/state/sweep"*
 
 # Without gitleaks there is no detection, so a run stops and says what to install.
 nogl=0

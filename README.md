@@ -90,6 +90,7 @@ scrubscript --apply path/to/file     # or any file or folder
 scrubscript --all --apply            # every session and the whole prompt history; later runs skip sessions untouched since
 scrubscript --status                 # when the last full scrub ran, how many sessions changed since
 scrubscript --doctor                 # check gitleaks, your rules, the folders and the hooks
+scrubscript --restore --identity KEY path/to/file   # put back what an encrypted backup holds
 ```
 
 Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over and drops that wait, while a session a running process still names is skipped either way. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.
@@ -109,7 +110,19 @@ Changing the rules voids the record of the last full scrub, so the next `--all` 
 
 ### Backups
 
-No copy of a rewritten file is kept by default, because a copy is a second place the secret lives. `--backup DIR`, or `SCRUBSCRIPT_BACKUP=DIR` for the session-end scrub, copies each original there first, readable only by you. Delete the folder once the leaked keys are rotated.
+No copy of a rewritten file is kept by default, because a copy is a second place the secret lives. There are two ways to keep one.
+
+**A backup this machine cannot read.** Give scrubscript an [age](https://github.com/FiloSottile/age) public key and it keeps the lines each scrub changes, encrypted to that key:
+
+```bash
+age-keygen | age -p > ~/scrubscript-backup.key.age    # the secret key, behind a passphrase; prints the public key
+export SCRUBSCRIPT_BACKUP_TO=age1…                     # the public key, for every scrub
+scrubscript --restore --identity ~/scrubscript-backup.key.age path/to/file
+```
+
+A scrub holds only the public key, so nothing that reads your home folder can open a backup: opening one takes the secret key and its passphrase, which `age` asks for when you restore. The lines go to `age` on its standard input, and no readable copy touches the disk. `--restore` puts each line back where its redacted form is now, so a file that grew since is restored around the new lines, and a backup that was put back is removed. Backups live in `~/.local/state/scrubscript/backups`, or the folder `--backup` names, and the sweep removes them after 14 days. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted. Keep the secret key somewhere other than a plain file in your home folder, or the backup protects nothing.
+
+**A readable copy.** `--backup DIR` alone, or `SCRUBSCRIPT_BACKUP=DIR` for the session-end scrub, copies each original into that folder first, readable only by you. Delete the folder once the leaked keys are rotated.
 
 ## ⚠️ Limits
 
@@ -170,7 +183,10 @@ Each is an environment variable.
 | `SCRUBSCRIPT_SWEEP_MINUTES` | `10` | The least time between two sweeps started by sessions starting |
 | `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it, or for a sweep that does not know its process |
 | `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
-| `SCRUBSCRIPT_BACKUP` | unset | Folder that receives each original before a rewrite |
+| `SCRUBSCRIPT_BACKUP` | unset | Folder that receives each original before a rewrite, or the encrypted backups when a recipient is set |
+| `SCRUBSCRIPT_BACKUP_TO` | unset | An age or SSH public key, or a recipients file: each changed line is kept encrypted to it |
+| `SCRUBSCRIPT_BACKUP_DAYS` | `14` | How long an encrypted backup is kept |
+| `SCRUBSCRIPT_AGE` | `age` | The age binary |
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
 | `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
 | `SCRUBSCRIPT_PROJECTS` | `projects` under `~/.claude`, or under `CLAUDE_CONFIG_DIR` | Where the transcripts are |
@@ -184,6 +200,6 @@ tests/session-start-test.sh
 tests/real-session-test.sh   # runs a real Claude Code session; needs `claude`, and no login
 ```
 
-All four need gitleaks. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
+All four need gitleaks, and the first needs `age` too. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
 
 MIT licensed. See [LICENSE](LICENSE).
