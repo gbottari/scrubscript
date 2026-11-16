@@ -37,13 +37,10 @@ replaced as one piece in plain text and cut record by record in JSONL. --apply r
 what it rewrote, since removing one secret can expose another gitleaks did not
 report beside it. A file it still cannot redact cleanly is left untouched.
 
-No copy of a rewritten file is kept unless --backup DIR (or SCRUBSCRIPT_BACKUP) names
-a folder: each original is then copied there first, readable by its owner only. Those
-copies hold the secrets, so delete the folder once the leaked keys are rotated.
-
---backup-to RECIPIENT (or SCRUBSCRIPT_BACKUP_TO) keeps a backup nothing on this machine
-can read instead: the lines a rewrite changes, encrypted by age to that public key. A
-file whose backup cannot be made is not redacted. --restore puts the lines back, given
+No copy of a rewritten file is kept unless --backup-to RECIPIENT (or
+SCRUBSCRIPT_BACKUP_TO) names an age public key: the lines a rewrite changes are then
+kept encrypted to it, in the state folder, where nothing on this machine can read them.
+A file whose backup cannot be made is not redacted. --restore puts the lines back, given
 the identity file that holds the secret key; age asks for its passphrase. Backups are
 removed after SCRUBSCRIPT_BACKUP_DAYS (14), by the sweep.
 
@@ -550,31 +547,8 @@ def stamp(path):
     return st.st_size, st.st_mtime_ns
 
 
-def keep_original(path, st):
-    """Copy a file about to be rewritten into the backup folder; returns the copy, or None.
-
-    The copy holds the secrets, so only its owner can read it. Its name ends in the
-    file's modification time: a later pass over the same file, which keeps that time,
-    leaves the first copy in place, and a file written again since gets a new one.
-    """
-    root = os.environ.get("SCRUBSCRIPT_BACKUP")
-    if not root:
-        return None
-    resolved = path.resolve()
-    copy = Path(root) / resolved.relative_to(resolved.anchor)
-    copy = copy.with_name(f"{copy.name}.{st.st_mtime_ns}")
-    if copy.exists():
-        return copy
-    os.makedirs(root, mode=0o700, exist_ok=True)
-    copy.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "rb") as src, os.fdopen(
-            os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
-        shutil.copyfileobj(src, dst)
-    return copy
-
-
 def backup_folder():
-    return Path(os.environ.get("SCRUBSCRIPT_BACKUP") or STATE.parent / "backups")
+    return STATE.parent / "backups"
 
 
 def backups_of(path):
@@ -763,7 +737,7 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             else:
                 st = path.stat()
                 try:
-                    kept = keep_changes(path, changes) if encrypting else keep_original(path, st)
+                    kept = keep_changes(path, changes) if encrypting else None
                 except OSError as error:
                     os.unlink(out.name)
                     return f"SKIP {path}: its original could not be kept ({error.strerror or error})"
@@ -1281,7 +1255,8 @@ def sweep():
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="scrubscript", description=__doc__.split("\n\n")[0])
+    # No abbreviations: a flag this program does not have must not be read as one it has.
+    parser = argparse.ArgumentParser(prog="scrubscript", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"scrubscript {__version__}")
     parser.add_argument("targets", nargs="*", metavar="session-id|path")
     parser.add_argument("--all", action="store_true", help="every session, each in a memory-capped scope")
@@ -1291,11 +1266,9 @@ def main():
     parser.add_argument("--doctor", action="store_true", help="check gitleaks, the folders and the hooks")
     parser.add_argument("--ended", action="store_true", help="the sessions just ended: no quiet period")
     parser.add_argument("--rules", metavar="FILE", help="extra gitleaks rules; default ~/.config/scrubscript/rules.toml")
-    parser.add_argument("--backup", metavar="DIR",
-                        help="keep each file's original there before rewriting it; the copies hold the secrets")
     parser.add_argument("--backup-to", metavar="RECIPIENT",
                         help="keep each changed line encrypted to this age or SSH public key, or recipients "
-                             "file, instead of a readable copy; in --backup's folder, or the state folder")
+                             "file, in the state folder")
     parser.add_argument("--restore", action="store_true",
                         help="put back the lines encrypted backups hold for these files; needs --identity")
     parser.add_argument("--identity", metavar="FILE", help="with --restore, the age identity file that opens the backups")
@@ -1306,10 +1279,8 @@ def main():
     parser.add_argument("--sweep", action="store_true",
                         help="scrub the sessions written since the last sweep that are no longer in use")
     args = parser.parse_args()
-    if args.backup:
-        # In the environment, like --rules, and for the scrub --session-end starts.
-        os.environ["SCRUBSCRIPT_BACKUP"] = os.path.abspath(args.backup)
     if args.backup_to:
+        # In the environment, like --rules, and for the scrub --session-end starts.
         os.environ["SCRUBSCRIPT_BACKUP_TO"] = (os.path.abspath(args.backup_to) if os.path.isfile(args.backup_to)
                                                else args.backup_to)
     if args.session_end:

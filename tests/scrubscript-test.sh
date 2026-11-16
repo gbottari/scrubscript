@@ -263,41 +263,26 @@ EOF
 then pass "lines that no longer hold a reported match are left alone"
 else fail "lines that no longer hold a reported match are left alone"; fi
 
-# Nothing above asked for a backup, so none was made. --backup keeps each original,
-# secrets and all, where only its owner can read it, and a later pass keeps that copy.
-if [[ ! -e "$tmp/backup" ]]; then pass "no copy is kept without --backup"; else fail "no copy is kept without --backup"; fi
+# The only backup is the encrypted one: nothing above asked for it, so none was made,
+# and a flag that asks for a readable copy is refused before any file is touched.
+if [[ ! -e "$tmp/state/backups" ]]; then pass "no backup is kept without --backup-to"; else fail "no backup is kept without --backup-to"; fi
 restore
-"$here/scrubscript.py" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup1.out"
-"$here/scrubscript.py" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup2.out"
-if python3 - "$tmp/backup" "$tmp/orig" "$sid" <<'EOF'
-import os, stat, sys
-from pathlib import Path
-backup, orig, sid = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-copies = sorted(p for p in backup.rglob("*") if p.is_file())
-originals = {p.name: p.read_bytes() for p in orig.rglob("*") if p.is_file()}
-assert len(copies) == 2, copies
-for copy in copies:
-    name = copy.name.rsplit(".", 1)[0]
-    assert copy.read_bytes() == originals[name], f"{copy} is not the original"
-    assert stat.S_IMODE(copy.stat().st_mode) == 0o600, oct(copy.stat().st_mode)
-assert stat.S_IMODE(backup.stat().st_mode) == 0o700, oct(backup.stat().st_mode)
-EOF
-then pass "--backup keeps each original once, owner-only"
-else fail "--backup keeps each original once, owner-only: $(cat "$tmp/backup1.out")"; fi
-if grep -q "original kept in $tmp/backup" "$tmp/backup1.out" && ! leaks "$proj/$sid.jsonl" && ! leaks "$tmp/backup1.out"; then
-    pass "--backup still redacts and says where the original is"
-else fail "--backup still redacts and says where the original is: $(cat "$tmp/backup1.out")"; fi
+refused=0
+"$here/scrubscript.py" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup1.out" 2>&1 || refused=$?
+if [[ $refused == 2 && ! -e "$tmp/backup" ]] && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then
+    pass "a readable copy cannot be asked for"
+else fail "a readable copy cannot be asked for: exit $refused $(cat "$tmp/backup1.out")"; fi
 
 # --backup-to keeps a backup this machine cannot read: only the lines a scrub changes,
 # encrypted by age to a public key. Nothing readable is left beside the redacted file,
 # the secret key puts every line back, another key does not, and a file whose backup
 # cannot be made is not redacted. The key pair is made here.
-enc="$tmp/enc"
+enc="$tmp/state/backups"
 age-keygen -o "$tmp/backup.key" 2> /dev/null && to=$(age-keygen -y "$tmp/backup.key")
 age-keygen -o "$tmp/other.key" 2> /dev/null
 restore
 cp "$tmp/shapes/key.orig" "$tmp/shapes/key.txt" && cp "$tmp/shapes/records.orig" "$tmp/shapes/records.jsonl"
-"$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/enc.out"
+"$here/scrubscript.py" --apply --backup-to "$to" "$sid" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/enc.out"
 readable=0
 for f in "$enc"/*; do if leaks "$f" || grep -q 'redacted' "$f" || [[ $f != *.age ]]; then readable=1; fi; done
 if ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc" | wc -l) -ge 4 && $readable == 0 ]] \
@@ -306,10 +291,10 @@ if ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc" | wc -l) -ge 4 && $readable == 0
 else fail "a backup to a recipient holds nothing readable: $(cat "$tmp/enc.out"; ls -l "$enc")"; fi
 files=("$proj/$sid.jsonl" "$proj/$sid/tool-results/out.txt" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl")
 wrong=0
-"$here/scrubscript.py" --restore --identity "$tmp/other.key" --backup "$enc" "${files[@]}" > "$tmp/enc-wrong.out" 2>&1 || wrong=$?
+"$here/scrubscript.py" --restore --identity "$tmp/other.key" "${files[@]}" > "$tmp/enc-wrong.out" 2>&1 || wrong=$?
 if [[ $wrong != 0 ]] && ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc" | wc -l) -ge 4 ]]; then pass "another key restores nothing and keeps the backups"
 else fail "another key restores nothing and keeps the backups: exit $wrong $(cat "$tmp/enc-wrong.out")"; fi
-"$here/scrubscript.py" --restore --identity "$tmp/backup.key" --backup "$enc" "${files[@]}" > "$tmp/enc-restore.out" 2>&1
+"$here/scrubscript.py" --restore --identity "$tmp/backup.key" "${files[@]}" > "$tmp/enc-restore.out" 2>&1
 if diff -r "$tmp/orig" "$tmp/projects" > /dev/null && cmp -s "$tmp/shapes/key.txt" "$tmp/shapes/key.orig" \
     && cmp -s "$tmp/shapes/records.jsonl" "$tmp/shapes/records.orig" && [[ -z $(ls "$enc") ]]; then
     pass "the secret key puts every line back, and the backups are used up"
@@ -517,24 +502,24 @@ rm -rf "$tmp/debug" "$tmp/telemetry" "$tmp/file-history" "$tmp/newest-log.txt" "
 
 # The prompt history gets its lines back where they are now: a prompt typed since stays.
 plant_history
-"$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" > /dev/null
+"$here/scrubscript.py" --apply --backup-to "$to" "$sid" > /dev/null
 echo '{"display":"typed since","pastedContents":{},"timestamp":9,"project":"/home/someone","sessionId":"'"$gone"'"}' >> "$hist"
-"$here/scrubscript.py" --restore --identity "$tmp/backup.key" --backup "$enc" "$hist" > "$tmp/enc-hist.out" 2>&1
+"$here/scrubscript.py" --restore --identity "$tmp/backup.key" "$hist" > "$tmp/enc-hist.out" 2>&1
 if grep -qF "GITHUB_TOKEN=$key1" "$hist" && grep -q 'typed since' "$hist" && every_line_parses "$hist" \
     && [[ $(wc -l < "$hist") -eq 5 && ! -e "$hist.lock" ]]; then pass "the history is restored around a prompt typed since"
 else fail "the history is restored around a prompt typed since: $(cat "$tmp/enc-hist.out")"; fi
 rm -rf "$hist" "$tmp/paste-cache" "$enc"
 
 restore
-SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" > "$tmp/enc-noage.out" 2>&1
+SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup-to "$to" "$sid" > "$tmp/enc-noage.out" 2>&1
 if grep -q 'SKIP .*its original could not be kept' "$tmp/enc-noage.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "a file whose backup cannot be made is not redacted"
 else fail "a file whose backup cannot be made is not redacted: $(cat "$tmp/enc-noage.out")"; fi
 
 # The sweep removes a backup older than SCRUBSCRIPT_BACKUP_DAYS and keeps a newer one.
-"$here/scrubscript.py" --apply --backup "$enc" --backup-to "$to" "$sid" > /dev/null
+"$here/scrubscript.py" --apply --backup-to "$to" "$sid" > /dev/null
 old_backup=$(ls -d "$enc"/* | head -1)
 aged $((15 * 24 * 60)) "$old_backup"
-SCRUBSCRIPT_BACKUP="$enc" "$here/scrubscript.py" --sweep > /dev/null 2>&1
+"$here/scrubscript.py" --sweep > /dev/null 2>&1
 if [[ ! -e $old_backup && -n $(ls "$enc") ]]; then pass "the sweep removes a backup past its days"
 else fail "the sweep removes a backup past its days: $(ls -l "$enc")"; fi
 rm -rf "$enc" "$tmp/state/sweep"*

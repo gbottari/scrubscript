@@ -110,9 +110,7 @@ Changing the rules voids the record of the last full scrub, so the next `--all` 
 
 ### Backups
 
-No copy of a rewritten file is kept by default, because a copy is a second place the secret lives. There are two ways to keep one.
-
-**A backup this machine cannot read.** Give scrubscript an [age](https://github.com/FiloSottile/age) public key and it keeps the lines each scrub changes, encrypted to that key:
+No copy of a rewritten file is kept by default, because a copy is a second place the secret lives. The one backup scrubscript offers is a backup this machine cannot read. Give scrubscript an [age](https://github.com/FiloSottile/age) public key and it keeps the lines each scrub changes, encrypted to that key:
 
 ```bash
 age-keygen | age -p > ~/scrubscript-backup.key.age    # the secret key, behind a passphrase; prints the public key
@@ -120,9 +118,7 @@ export SCRUBSCRIPT_BACKUP_TO=age1…                     # the public key, for e
 scrubscript --restore --identity ~/scrubscript-backup.key.age path/to/file
 ```
 
-A scrub holds only the public key, so nothing that reads your home folder can open a backup: opening one takes the secret key and its passphrase, which `age` asks for when you restore. The lines go to `age` on its standard input, and no readable copy touches the disk. `--restore` puts each line back where its redacted form is now, so a file that grew since is restored around the new lines, and a backup that was put back is removed. Backups live in `~/.local/state/scrubscript/backups`, or the folder `--backup` names, and the sweep removes them after 14 days. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted. Keep the secret key somewhere other than a plain file in your home folder, or the backup protects nothing.
-
-**A readable copy.** `--backup DIR` alone, or `SCRUBSCRIPT_BACKUP=DIR` for the session-end scrub, copies each original into that folder first, readable only by you. Delete the folder once the leaked keys are rotated.
+A scrub holds only the public key, so nothing that reads your home folder can open a backup: opening one takes the secret key and its passphrase, which `age` asks for when you restore. The lines go to `age` on its standard input, and no readable copy touches the disk. `--restore` puts each line back where its redacted form is now, so a file that grew since is restored around the new lines, and a backup that was put back is removed. Backups live in `~/.local/state/scrubscript/backups`, and the sweep removes them after 14 days. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted. Keep the secret key somewhere other than a plain file in your home folder, or the backup protects nothing.
 
 ## ⚠️ Limits
 
@@ -183,7 +179,6 @@ Each is an environment variable.
 | `SCRUBSCRIPT_SWEEP_MINUTES` | `10` | The least time between two sweeps started by sessions starting |
 | `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it, or for a sweep that does not know its process |
 | `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
-| `SCRUBSCRIPT_BACKUP` | unset | Folder that receives each original before a rewrite, or the encrypted backups when a recipient is set |
 | `SCRUBSCRIPT_BACKUP_TO` | unset | An age or SSH public key, or a recipients file: each changed line is kept encrypted to it |
 | `SCRUBSCRIPT_BACKUP_DAYS` | `14` | How long an encrypted backup is kept |
 | `SCRUBSCRIPT_AGE` | `age` | The age binary |
