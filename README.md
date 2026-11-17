@@ -15,6 +15,8 @@
 
 Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. They stay on disk after the session is over, where anything that reads your home folder reads them too: a backup, a sync client, a search index, the next tool you install.
 
+**Every change scrubscript makes to a file can be undone** by whoever holds your recovery code. Before it rewrites a file it keeps what it is about to replace, encrypted to a key whose secret half is that code, and nothing on your machine can open it without the code. [What this does not cover](#what-cannot-be-undone), and [the test that holds it to the claim](tests/restore-test.sh).
+
 scrubscript is a pair of Claude Code hooks. A few seconds after a session ends it scans that session's transcript, tool results, subagents and prompt history with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
 
 ```diff
@@ -40,7 +42,15 @@ In a terminal:
 claude plugin install scrubscript --marketplace gbottari/scrubscript
 ```
 
-The plugin registers two hooks, `SessionEnd` and `SessionStart`, and that is the whole setup. To see it work, end a session, then read `~/.local/state/scrubscript/hooks.log` (under `$XDG_STATE_HOME` instead, when you set it):
+The plugin registers two hooks, `SessionEnd` and `SessionStart`. Then choose about backups, which needs [age](https://github.com/FiloSottile/age) (`brew install age`, or your package manager). Until you choose, scrubscript redacts nothing, and each session start says so with the command to run:
+
+```
+scrubscript is not redacting until you choose about backups. In a terminal, run `python3 …/scrubscript.py --setup` …
+```
+
+Run `--setup` in a terminal of your own, outside Claude Code. It makes a key pair, keeps the public half in `~/.config/scrubscript`, and shows the secret half once, as your recovery code. Save the code in a password manager, then press Enter: the code is cleared from the screen and kept nowhere on the machine. Run it in a terminal no agent can read: one that a terminal multiplexer lets agents read, for example, shows them the code while it is on the screen. To redact with no undo instead, run `--no-backups`. Either one then scrubs the sessions that ended while you had not chosen, however long ago.
+
+To see it work, end a session, then read `~/.local/state/scrubscript/hooks.log` (under `$XDG_STATE_HOME` instead, when you set it):
 
 ```
 2026-11-14T18:55:15-0300 SessionEnd reason=prompt_input_exit session=c25e2e65-…: scrub scheduled in 5 s
@@ -90,7 +100,9 @@ scrubscript --apply path/to/file     # or any file or folder
 scrubscript --all --apply            # every session and the whole prompt history; later runs skip sessions untouched since
 scrubscript --status                 # when the last full scrub ran, how many sessions changed since
 scrubscript --doctor                 # check gitleaks, your rules, the folders and the hooks
-scrubscript --restore --identity KEY path/to/file   # put back what an encrypted backup holds
+scrubscript --setup                  # turn backups on, and see the recovery code once
+scrubscript --no-backups             # redact with no backup from now on
+scrubscript --restore path/to/file   # put back what scrubscript redacted there; asks for the recovery code
 ```
 
 Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over and drops that wait, while a session a running process still names is skipped either way. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.
@@ -126,15 +138,28 @@ Changing the rules voids the record of the last full scrub, so the next `--all` 
 
 ### Backups
 
-No copy of a rewritten file is kept by default, because a copy is a second place the secret lives. The one backup scrubscript offers is a backup this machine cannot read. Give scrubscript an [age](https://github.com/FiloSottile/age) public key and it keeps the lines each scrub changes, encrypted to that key:
+With backups on, each scrub keeps, for every line it changes, the stretch it replaced and where that stretch sits, encrypted by `age` to the public key `--setup` made. A one-megabyte line with one token costs a backup of a few hundred bytes. The records reach `age` on its standard input, so no readable copy touches the disk. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted, and the next session start says why.
+
+To undo a redaction, run this in a terminal of your own:
 
 ```bash
-age-keygen | age -p > ~/scrubscript-backup.key.age    # the secret key, behind a passphrase; prints the public key
-export SCRUBSCRIPT_BACKUP_TO=age1…                     # the public key, for every scrub
-scrubscript --restore --identity ~/scrubscript-backup.key.age path/to/file
+scrubscript --restore path/to/file
 ```
 
-A scrub holds only the public key, so nothing that reads your home folder can open a backup: opening one takes the secret key and its passphrase, which `age` asks for when you restore. The lines go to `age` on its standard input, and no readable copy touches the disk. `--restore` puts each line back where its redacted form is now, so a file that grew since is restored around the new lines, and a backup that was put back is removed. Backups live in `~/.local/state/scrubscript/backups`, and the sweep removes them after 14 days. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted. Keep the secret key somewhere other than a plain file in your home folder, or the backup protects nothing.
+It asks for the recovery code and hands it to `age` on its standard input. It refuses to ask without a terminal or inside Claude Code. Each redacted stretch gets its original bytes back where its line is now, so a session you resumed and added turns to keeps the new turns. A backup that was put back is removed. `--identity FILE` opens the backups with an age identity file instead, when you gave scrubscript a key of your own in `SCRUBSCRIPT_BACKUP_TO`.
+
+**Keeping a restored value.** A restore lists each value it put back by its rule and first four characters, and asks which to keep. A value you keep is not redacted again, in any file, by any scrub or by live redaction. Every other restored value is redacted again by the next sweep, with a new backup. The kept values are listed in `~/.config/scrubscript/kept.jsonl` by rule, first four characters and SHA-256, never by value. Four characters and a digest together nearly give a short value away, so keep only values that are not secret, such as a hash read as a key. Delete a line to have that value redacted again; files already scrubbed are reached by the next `--all --full --apply`.
+
+Backups live in `~/.local/state/scrubscript/backups`. A backup lasts as long as its file: the sweep removes the backups of a file that is gone, and none expires by age. One recovery code opens every backup made since its setup, so a code that leaks exposes every redacted secret whose file still exists: rotate the keys that leaked anyway.
+
+A lost recovery code cannot be replaced, and the backups made for it stay closed. Running `--setup` again starts a new code for the backups made from then on. `--no-backups` turns backups off, and `--setup` turns them on again.
+
+#### What cannot be undone
+
+- **Live redaction.** It replaces text on its way in, and keeps no backup. A secret that a command prints once and nowhere else is replaced before anyone can read it. This includes the file Claude Code saves an over-long tool output in, which live redaction rewrites.
+- **A scrub made after `--no-backups`.**
+- **A lost recovery code.**
+- **A file deleted since.** Its backups go with it.
 
 ## ⚠️ Limits
 
@@ -143,7 +168,7 @@ A scrub holds only the public key, so nothing that reads your home folder can op
 - **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
 - **Detection is only as good as the rules.** A password in a sentence has no shape to match.
 - **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it, and `history.jsonl` and `paste-cache` next to `projects`. A change there needs a change here.
-- **A rewind brings back the redacted copy.** Claude Code keeps copies of the files it edited in `file-history`, and a rewind restores from them. A scrub redacts a secret in those copies too, so rewinding a scrubbed session writes `[redacted]` into the file where the secret was. Claude Code 2.1.325 did exactly that in a test: it restored the redacted copy without a warning.
+- **A rewind brings back the redacted copy.** Claude Code keeps copies of the files it edited in `file-history`, and a rewind restores from them. A scrub redacts a secret in those copies too, so rewinding a scrubbed session writes `[redacted]` into the file where the secret was. Claude Code 2.1.325 did exactly that in a test: it restored the redacted copy without a warning. To undo it, restore the copies with `scrubscript --restore ~/.claude/file-history/<session-id>/*` and rewind again: on Claude Code 2.1.326 that gave back the file byte for byte ([the test](tests/rewind-test.sh)).
 - **The prompt history's lock is not a documented interface.** In Claude Code 2.1.325 a session was seen to take the `history.jsonl.lock` folder to save a prompt, and to wait while another process held it. If a later version locks another way, a prompt typed in the instant a redacted history is put in place could be lost from the history. It would still be in the transcript.
 - **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
@@ -181,11 +206,11 @@ The prompt history is the exception, because every live session appends to it. A
 
 A session's scrub reads only that session's prompts. `scrubscript --all` reads the whole history and paste cache every time, which reaches a prompt whose transcript is gone and a paste no prompt names. It also reads each debug log, telemetry file and `file-history` folder whose session has no transcript, once, and again only after it is written.
 
-The `SessionStart` hook, `scrubscript --session-start`, is for the sessions that never reached their `SessionEnd`. It notes that the session started and which Claude Code process runs it, and at most every `SCRUBSCRIPT_SWEEP_MINUTES` it starts a sweep, in the background like a scrub. A sweep looks at the sessions written since the last sweep. One whose process is gone is over, and is scrubbed at once. One with no process on record is scrubbed once it has been quiet for `SCRUBSCRIPT_QUIET_MINUTES`. The hook prints nothing, so it adds nothing to the session's context.
+The `SessionStart` hook, `scrubscript --session-start`, is for the sessions that never reached their `SessionEnd`. It notes that the session started and which Claude Code process runs it, and at most every `SCRUBSCRIPT_SWEEP_MINUTES` it starts a sweep, in the background like a scrub. A sweep looks at the sessions written since the last sweep. One whose process is gone is over, and is scrubbed at once. One with no process on record is scrubbed once it has been quiet for `SCRUBSCRIPT_QUIET_MINUTES`. While scrubscript is not redacting, the hook prints one `systemMessage`, which Claude Code shows you and keeps out of the model's context; otherwise it prints nothing. A sweep also removes the backups of files that are gone, and scrubs again the files a restore put back.
 
-Live redaction is a third piece, a hooks module in `hooks/live.ts` that runs inside Claude Code when its option is on. It passes each prompt, each tool result and each row on its way into the conversation through `scrubscript --filter`, which prints its input with every secret replaced.
+Live redaction is a third piece, a hooks module in `hooks/live.ts` that runs inside Claude Code when its option is on. It passes each prompt, each tool result and each row on its way into the conversation through `scrubscript --filter`, which prints its input with every secret replaced. When a tool's output is too long for the transcript, Claude Code saves it in a file of its own, and live redaction rewrites that file. It works whether or not you have chosen about backups.
 
-scrubscript makes no network calls. Beside the hook log it keeps three kinds of record: when the last full `--all --apply` ran and which sessions it had to skip, the same for the last sweep of each projects folder, and one small file per session it saw start.
+scrubscript makes no network calls. Beside the hook log and the backups it keeps three kinds of record: when the last full `--all --apply` ran and which sessions it had to skip, the same for the last sweep of each projects folder, and one small file per session it saw start.
 
 ## 🔧 Settings
 
@@ -197,8 +222,7 @@ Each is an environment variable.
 | `SCRUBSCRIPT_SWEEP_MINUTES` | `10` | The least time between two sweeps started by sessions starting |
 | `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it, or for a sweep that does not know its process |
 | `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
-| `SCRUBSCRIPT_BACKUP_TO` | unset | An age or SSH public key, or a recipients file: each changed line is kept encrypted to it |
-| `SCRUBSCRIPT_BACKUP_DAYS` | `14` | How long an encrypted backup is kept |
+| `SCRUBSCRIPT_BACKUP_TO` | unset | An age or SSH public key of your own, or a recipients file, to encrypt the backups to in place of the key `--setup` made; restore with `--identity` |
 | `SCRUBSCRIPT_AGE` | `age` | The age binary |
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
 | `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
@@ -210,10 +234,14 @@ Each is an environment variable.
 tests/scrubscript-test.sh
 tests/session-end-test.sh
 tests/session-start-test.sh
+tests/backup-test.sh         # no scrub before a choice, --setup and --no-backups
+tests/restore-test.sh        # scrub then restore gives back every byte, for each kind of file and secret
+tests/keep-test.sh           # keeping a restored value
 tests/real-session-test.sh   # runs a real Claude Code session; needs `claude`, and no login
 tests/live-redaction-test.sh # two real sessions with live redaction on and off; needs a login, so CI does not run it
+tests/rewind-test.sh         # undoing a rewind of a scrubbed session; needs a login, so CI does not run it
 ```
 
-All five need gitleaks, and the first needs `age` too. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
+All of them need gitleaks. The first, the backup, restore and keep tests, and the rewind test need `age` too. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
 
 MIT licensed. See [LICENSE](LICENSE).

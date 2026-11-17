@@ -1,6 +1,6 @@
 # Installing without the plugin
 
-Requirements are the same as for the plugin: Linux or macOS, Python 3.9 or later and gitleaks 8.19 or later.
+Requirements are the same as for the plugin: Linux or macOS, Python 3.9 or later, gitleaks 8.19 or later, and age for the backups.
 
 Install the `scrubscript` command:
 
@@ -38,3 +38,12 @@ Then register the hooks yourself in `~/.claude/settings.json`:
   }
 }
 ```
+
+Last, choose about backups, in a terminal of your own and outside Claude Code. Until you do, scrubscript redacts nothing:
+
+```bash
+scrubscript --setup        # backups on: save the recovery code it shows once
+scrubscript --no-backups   # or: redact with no undo
+```
+
+Either one scrubs the sessions that ended before you chose. See [Backups](README.md#backups) for the recovery code and `--restore`.
