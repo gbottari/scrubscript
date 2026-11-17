@@ -111,7 +111,7 @@ for tree in claude orig; do
     printf '{"m":"an added turn"}\n{"m":"token %s"}\n' "$added" >> "$tmp/$tree/projects/-x/$sid.jsonl"
 done
 "$here/scrubscript.py" --apply --ended --rules "$tmp/acme.toml" "$sid" > "$tmp/scrub2.out" 2>&1
-[ "$(ls "$backups/$(basename "$(grep -l "$transcript" "$backups"/*.path)" .path)".*.age | wc -l)" = 2 ] && ! grep -qF "$added" "$transcript" \
+[ "$(ls "$backups/$(basename "$(grep -l "$transcript" "$backups"/*.path)" .path)".*.age | wc -l)" -eq 2 ] && ! grep -qF "$added" "$transcript" \
     && ! grep -q 'ACME-' "$transcript" \
     && ok "a second scrub of a grown file makes a second backup" || bad "a second scrub of a grown file makes a second backup: $(cat "$tmp/scrub2.out")"
 # And it grows again after its last scrub, with a line that must stay.
@@ -175,7 +175,7 @@ t = time.time() - 30 * 86400
 for path in sys.argv[1:]: os.utime(path, (t, t))' "$backups"/*.age
 rm "$tmp/files/long.txt"
 "$here/scrubscript.py" --sweep > /dev/null 2>&1
-if [ "$(ls "$backups"/*.age | wc -l)" = 1 ] && [ "$(cat "$backups"/*.path)" = "$tmp/files/kept.txt" ]; then
+if [ "$(ls "$backups"/*.age | wc -l)" -eq 1 ] && [ "$(cat "$backups"/*.path)" = "$tmp/files/kept.txt" ]; then
     ok "the sweep removes a deleted file's backups and keeps a month-old one of a file still there"
 else bad "the sweep removes a deleted file's backups and keeps a month-old one of a file still there: $(ls -l "$backups")"; fi
 

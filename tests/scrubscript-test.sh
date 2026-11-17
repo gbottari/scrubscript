@@ -320,7 +320,7 @@ readable=0
 # Beside each file's backups is a sidecar that names the file, and holds nothing else.
 for f in "$enc"/*; do
     if leaks "$f" || grep -q 'redacted' "$f"; then readable=1; fi
-    if [[ $f == *.path ]] && ! [[ $(wc -l < "$f") == 1 && -e $(cat "$f") ]]; then readable=1; fi
+    if [[ $f == *.path ]] && ! [[ $(wc -l < "$f") -eq 1 && -e $(cat "$f") ]]; then readable=1; fi
     if [[ $f != *.age && $f != *.path ]]; then readable=1; fi
 done
 if ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc"/*.age | wc -l) -ge 4 && $readable == 0 ]] \
