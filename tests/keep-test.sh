@@ -89,6 +89,22 @@ if grep -q 'redacted again at the next sweep' "$tmp/plain.out" && ! grep -v '^#'
     ok "a restore without a terminal keeps nothing, and says the values go at the next sweep"
 else bad "a restore without a terminal keeps nothing, and says the values go at the next sweep: $(cat "$tmp/plain.out")"; fi
 
+# A kept value is not cut into by another finding: here gitleaks also reports its first
+# 32 characters, found in another field, which is redacted there and only there.
+long=$(python3 -c 'import hashlib, os; print(hashlib.sha1(os.urandom(8)).hexdigest())')
+python3 -c 'import hashlib, json, sys
+open(sys.argv[1], "a").write(json.dumps({"rule": "generic-api-key", "starts": sys.argv[2][:4],
+                                         "sha256": hashlib.sha256(sys.argv[2].encode()).hexdigest()}) + "\n")' "$kept" "$long"
+line=$(printf '{"m":"build_hash_key = %s", "n":"api_key=%s"}' "$long" "${long:0:32}")
+want=$(printf '{"m":"build_hash_key = %s", "n":"api_key=[redacted]"}' "$long")
+out=$(printf '%s' "$line" | "$here/scrubscript.py" --filter)
+[ "$out" = "$want" ] && ok "--filter leaves a kept value whole when a shorter finding lies inside it" \
+    || bad "--filter leaves a kept value whole when a shorter finding lies inside it: $out"
+printf '%s\n' "$line" > "$tmp/inside.jsonl"
+"$here/scrubscript.py" --apply "$tmp/inside.jsonl" > "$tmp/inside.out" 2>&1
+[ "$(cat "$tmp/inside.jsonl")" = "$want" ] && ok "and so does a scrub of a file" \
+    || bad "and so does a scrub of a file: $(cat "$tmp/inside.jsonl" "$tmp/inside.out")"
+
 # A restore stopped at the keep prompt leaves no mark that would keep scrubs away, and
 # still queues the file for the next sweep.
 rm -rf "$tmp/state/restored"

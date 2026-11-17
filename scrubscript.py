@@ -346,8 +346,8 @@ def digest_of(value):
 def scan(targets, workdir, text=None):
     """gitleaks' findings for these files and folders, or for text given on its standard input.
 
-    A finding whose secret the user kept is dropped, so no scrub and no --filter
-    redacts it.
+    A finding whose secret the user kept is marked Kept: no scrub and no --filter
+    redacts it, and its occurrences are guarded from shorter findings inside them.
     """
     binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
@@ -367,7 +367,13 @@ def scan(targets, workdir, text=None):
         findings += json.loads(report.read_text() or "[]")
         report.unlink()
     kept = kept_digests()
-    return [f for f in findings if digest_of(f["Secret"].encode()) not in kept] if kept else findings
+    for f in findings:
+        f["Kept"] = bool(kept) and digest_of(f["Secret"].encode()) in kept
+    return findings
+
+
+def unkept(findings):
+    return [f for f in findings if not f.get("Kept")]
 
 
 def filter_text():
@@ -381,7 +387,7 @@ def filter_text():
     for _ in range(MAX_PASSES):
         with tempfile.TemporaryDirectory(prefix="scrubscript-") as workdir:
             findings = scan([], Path(workdir), text)
-        if not findings:
+        if not unkept(findings):
             break
         lines = text.split(b"\n")
         lines = [line + b"\n" for line in lines[:-1]] + lines[-1:]
@@ -467,24 +473,63 @@ def crosses_strings(secret):
     return False
 
 
-def redact_line(line, secrets, check_json):
-    """(new line, secrets found on it, or None when it cannot be redacted cleanly)."""
-    present = [s for s in secrets if trimmed(s) in line]
+def spans_of(line, value):
+    found, start = [], 0
+    while (k := line.find(value, start)) >= 0:
+        found.append((k, k + len(value)))
+        start = k + 1
+    return found
+
+
+def outside(spans, guarded):
+    return [(a, b) for a, b in spans if not any(a < y and x < b for x, y in guarded)]
+
+
+def replace_outside(line, secrets, guarded):
+    """The line with each secret replaced, longest first, except where it lies in a guarded span."""
+    taken = list(guarded)
+    cuts = []
+    for secret in secrets:
+        start = 0
+        while (k := line.find(secret, start)) >= 0:
+            span = (k, k + len(secret))
+            if outside([span], taken):
+                cuts.append(span)
+                taken.append(span)
+                start = span[1]
+            else:
+                start = k + 1
+    for a, b in sorted(cuts, reverse=True):
+        line = line[:a] + REDACTED + line[b:]
+    return line
+
+
+def left_in(line, secrets, kept):
+    """Whether a secret is still in the line anywhere but inside a kept value."""
+    guarded = [span for value in kept for span in spans_of(line, value)]
+    return any(outside(spans_of(line, trimmed(s)), guarded) for s in secrets)
+
+
+def redact_line(line, secrets, check_json, kept=()):
+    """(new line, secrets found on it, or None when it cannot be redacted cleanly).
+
+    A kept value's occurrences are guarded: a shorter secret inside one is not cut out of it.
+    """
+    guarded = [span for value in kept for span in spans_of(line, value)]
+    present = [s for s in secrets if outside(spans_of(line, trimmed(s)), guarded)]
     if not present:
         return line, present
-    new = line
-    for secret in present:
-        new = new.replace(trimmed(secret), REDACTED)
+    if guarded:
+        new = replace_outside(line, [trimmed(s) for s in present], guarded)
+    else:
+        new = line
+        for secret in present:
+            new = new.replace(trimmed(secret), REDACTED)
     # Replacing a match that crosses strings can still parse with a key cut out of it.
     straddles = check_json and any(crosses_strings(trimmed(s)) for s in present)
     if not check_json or not new.strip() or (parses(new) and not straddles):
         return new, present
-    spans = []
-    for secret in present:
-        t, start = trimmed(secret), 0
-        while (k := line.find(t, start)) >= 0:
-            spans.append((k, k + len(t)))
-            start = k + 1
+    spans = outside([span for secret in present for span in spans_of(line, trimmed(secret))], guarded)
     new = cut_spans(line, spans)
     return (new if parses(new) else None), present
 
@@ -632,6 +677,8 @@ def redacted(lines, findings, check_json):
     is JSON as it stands. A match that runs over lines comes back as one line in plain
     text. Raises Unclean for a line that cannot be redacted cleanly.
     """
+    kept = sorted({f["Secret"].encode() for f in findings if f.get("Kept")}, key=len, reverse=True)
+    findings = unkept(findings)
     secrets = sorted({s for f in findings if len(s := f["Secret"].encode()) >= MIN_SECRET_LEN}, key=len, reverse=True)
     by_line, spanning = defaultdict(set), {}
     for f in findings:
@@ -654,13 +701,12 @@ def redacted(lines, findings, check_json):
                                  [[b"\n".join(pieces)]] + [[]] * (len(cut) - 1)))
         for line, held, cut_out in block:
             as_json = parses(held) if check_json is None else check_json
-            new, present = redact_line(line, secrets, as_json)
+            new, present = redact_line(line, secrets, as_json, kept)
             encoded = [s for s in by_line.get(number, ()) if s not in present]
             if new is not None and encoded:
                 new, done = redact_base64(new, encoded)
                 present = present + sorted(done)
-            if new is None or any(trimmed(s) in new for s in present) or (
-                    as_json and new.strip() and not parses(new)):
+            if new is None or left_in(new, present, kept) or (as_json and new.strip() and not parses(new)):
                 raise Unclean
             yield new, held, present + cut_out
 
@@ -1150,8 +1196,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     be refused for having changed. The redacted copy replaces the history under Claude
     Code's own lock on it, and only if no line was added while the copy was made.
     """
-    rules = Counter(f["RuleID"] for f in findings)
-    candidates = {f["Secret"].encode() for f in findings}
+    rules = Counter(f["RuleID"] for f in unkept(findings))
+    candidates = {f["Secret"].encode() for f in unkept(findings)}
     too_short = sum(1 for s in candidates if len(s) < MIN_SECRET_LEN)
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
     if apply and restoring(path):
@@ -1872,6 +1918,8 @@ def main():
             for f in findings:
                 found = Path(f["File"])
                 by_file[HISTORY if view and found.resolve() == view.resolve() else found].append(f)
+            # A file whose only findings are kept values has nothing to redact.
+            by_file = {path: found for path, found in by_file.items() if unkept(found)}
         rewritten = []
         for path in sorted(by_file):
             is_history = path.resolve() == HISTORY.resolve()
