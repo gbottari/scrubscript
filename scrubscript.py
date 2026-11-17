@@ -788,14 +788,32 @@ def backup_target():
 
 
 # Why no scrub may rewrite a file.
-NO_CHOICE, NO_AGE = "no choice", "no age"
+NO_CHOICE, NO_AGE, BAD_KEY = "no choice", "no age", "bad key"
+
+
+def key_error():
+    """age's own one-line error when it cannot encrypt to the recipients file, else None.
+
+    Asking age is the only check that agrees with what a backup will do.
+    """
+    try:
+        probe = subprocess.run([age(), "-R", str(RECIPIENTS)], input=b"probe", stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=3)
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error)
+    if probe.returncode == 0:
+        return None
+    lines = probe.stderr.decode(errors="replace").strip().splitlines()
+    return lines[0] if lines else f"age exited {probe.returncode}"
 
 
 def not_redacting():
     """Why no scrub may rewrite a file, or None: no choice about backups, or a backup that cannot be made."""
     if backup_target() is None:
         return None if NO_BACKUPS.exists() else NO_CHOICE
-    return None if age() else NO_AGE
+    if not age():
+        return NO_AGE
+    return BAD_KEY if key_error() else None
 
 
 def own_command():
@@ -812,6 +830,10 @@ def not_redacting_message(reason):
         return (f"scrubscript is not redacting until you choose about backups. In a terminal, run "
                 f"`{cmd} --setup` to keep an undo for every redaction, opened by a recovery code, or "
                 f"`{cmd} --no-backups` to redact with no undo.")
+    if reason == BAD_KEY:
+        return (f"scrubscript is not redacting: backups are on, and the key in {RECIPIENTS} cannot be "
+                f"used ({key_error()}). Fix the key in that file, or run `{cmd} --setup` in a terminal "
+                f"for a new key, or `{cmd} --no-backups` in a terminal to redact with no undo.")
     return (f"scrubscript is not redacting: backups are on, and age, which encrypts them, is not "
             f"installed. Install it ({age_install_hint()}), or run `{cmd} --no-backups` in a terminal "
             "to redact with no undo.")
@@ -819,7 +841,8 @@ def not_redacting_message(reason):
 
 def not_redacting_short(reason):
     """The refusal in a few words, for the hook log."""
-    return "no choice about backups made" if reason == NO_CHOICE else "backups are on and age is not installed"
+    return {NO_CHOICE: "no choice about backups made", NO_AGE: "backups are on and age is not installed",
+            BAD_KEY: "backups are on and the key in the recipients file cannot be used"}[reason]
 
 
 def at_own_terminal():

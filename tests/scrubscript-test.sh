@@ -552,10 +552,12 @@ rm -rf "$hist" "$tmp/paste-cache" "$enc"
 
 restore
 backups_on "age1notakey"
-"$here/scrubscript.py" --apply "$sid" > "$tmp/enc-badkey.out" 2>&1
+badkey=0
+"$here/scrubscript.py" --apply "$sid" > "$tmp/enc-badkey.out" 2>&1 || badkey=$?
 backups_off
-if grep -q 'SKIP .*its original could not be kept' "$tmp/enc-badkey.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "a file whose backup cannot be made is not redacted"
-else fail "a file whose backup cannot be made is not redacted: $(cat "$tmp/enc-badkey.out")"; fi
+if [[ $badkey == 4 ]] && grep -q 'not redacting: backups are on, and the key' "$tmp/enc-badkey.out" && grep -q -- '--no-backups' "$tmp/enc-badkey.out" \
+    && diff -r "$tmp/orig" "$tmp/projects" > /dev/null && [[ -z $(ls "$enc" 2> /dev/null) ]]; then pass "a key that cannot encrypt: nothing is redacted, no backup is left, and the run says why"
+else fail "a key that cannot encrypt: nothing is redacted, no backup is left, and the run says why: exit $badkey $(cat "$tmp/enc-badkey.out")"; fi
 noage=0
 backups_on "$to"
 SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply "$sid" > "$tmp/enc-noage.out" 2>&1 || noage=$?

@@ -150,10 +150,40 @@ if [ ! -e "$tmp/args" ] && leaks 55555555 && grep -q 'not scheduled (backups are
     ok "age removed after setup: nothing is redacted, and the notice says why"
 else bad "age removed after setup: nothing is redacted, and the notice says why: $said"; fi
 
+# Set up, and then the key in the recipients file is not a key: --apply rewrites nothing
+# and says why, a session end schedules nothing, and a session start shows the reason.
+recipients="$choice/backup-recipients.txt"
+cp "$recipients" "$tmp/good-recipients"; printf 'age1notakey\n' > "$recipients"
+session 88888888 0; rm -f "$tmp/args"; cp "$(file 88888888)" "$tmp/orig88.jsonl"
+made=$(ls "$tmp/state/backups" 2> /dev/null | wc -l)
+rc=0; "$here/scrubscript.py" --apply --ended "$(sid 88888888)" > "$tmp/badkey.out" 2>&1 || rc=$?
+if [ $rc = 4 ] && cmp -s "$(file 88888888)" "$tmp/orig88.jsonl" && grep -qF "$recipients" "$tmp/badkey.out" \
+    && [ "$(ls "$tmp/state/backups" 2> /dev/null | wc -l)" = "$made" ]; then
+    ok "a key that is not a key: --apply rewrites nothing, and names the recipients file"
+else bad "a key that is not a key: --apply rewrites nothing, and names the recipients file: exit $rc $(cat "$tmp/badkey.out")"; fi
+printf '%s' "$(payload 88888888)" | "$here/scrubscript.py" --session-end
+said=$(printf '%s' "$(payload 66666666)" | SCRUBSCRIPT_SWEEP_MINUTES=0 "$here/scrubscript.py" --session-start)
+if [ ! -e "$tmp/args" ] && leaks 88888888 && grep -q 'not scheduled (backups are on and the key in the recipients file cannot be used)' "$tmp/log" \
+    && printf '%s' "$said" | python3 -c 'import json, sys
+text = json.load(sys.stdin)["systemMessage"]
+assert "not redacting" in text and "cannot be used" in text and "--setup" in text and "--no-backups" in text, text'; then
+    ok "a key that is not a key: a session end schedules nothing, and a session start says why"
+else bad "a key that is not a key: a session end schedules nothing, and a session start says why: $said"; fi
+# A sweep while the key is bad keeps its record; once the file is fixed, the next sweep
+# scrubs what ended meanwhile, with a backup.
+rc=0; SCRUBSCRIPT_QUIET_MINUTES=0 "$here/scrubscript.py" --sweep > "$tmp/badsweep.out" 2>&1 || rc=$?
+swept_early=$rc
+cp "$tmp/good-recipients" "$recipients"; made=$(ls "$tmp/state/backups" 2> /dev/null | wc -l)
+rc=0; SCRUBSCRIPT_QUIET_MINUTES=0 "$here/scrubscript.py" --sweep > "$tmp/fixed.out" 2>&1 || rc=$?
+if [ $swept_early = 4 ] && [ $rc = 0 ] && ! leaks 88888888 && [ "$(ls "$tmp/state/backups" 2> /dev/null | wc -l)" -gt "$made" ]; then
+    ok "once the key is fixed, the next sweep scrubs the session and backs it up"
+else bad "once the key is fixed, the next sweep scrubs the session and backs it up: exit $rc $(cat "$tmp/fixed.out")"; fi
+session 99999999 0
+
 # Opting out scrubs what is waiting, with no backup.
 rm -rf "$tmp/state/backups"
 SCRUBSCRIPT_QUIET_MINUTES=0 at_terminal "$here/scrubscript.py" --no-backups > "$tmp/optout.out" 2>&1; rc=$?
-if [ $rc = 0 ] && ! leaks 55555555 && [ -e "$choice/no-backups" ] && [ ! -e "$choice/backup-recipients.txt" ] \
+if [ $rc = 0 ] && ! leaks 99999999 && [ -e "$choice/no-backups" ] && [ ! -e "$choice/backup-recipients.txt" ] \
     && [ ! -e "$tmp/state/backups" ]; then ok "opting out scrubs what was waiting, and keeps no backup"
 else bad "opting out scrubs what was waiting, and keeps no backup: exit $rc $(cat "$tmp/optout.out")"; fi
 
