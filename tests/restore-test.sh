@@ -22,7 +22,8 @@ at_terminal() { python3 "$here/tests/at-terminal.py" "$@"; }
 # Runs --setup at a terminal and prints the recovery code it showed.
 setup() { at_terminal --answer 'Press Enter' '' -- "$here/scrubscript.py" --setup 2>&1 | grep -o 'AGE-SECRET-KEY-1[0-9A-Z]*' | head -1; }
 # Restores the given files with the given recovery code, at a terminal.
-restore_with() { local code=$1; shift; at_terminal --answer 'Recovery code: ' "$code" -- "$here/scrubscript.py" --restore "$@"; }
+# Keeps none of the restored values.
+restore_with() { local code=$1; shift; at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '' -- "$here/scrubscript.py" --restore "$@"; }
 # A fresh credential of a real shape, made at run time so this file holds none.
 fresh() { python3 -c 'import hashlib, os; print("gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36])'; }
 
@@ -151,6 +152,8 @@ if [ $rc = 0 ] && diff -r "$tmp/orig" "$tmp/claude" > "$tmp/diff.out" && [ -z "$
     ok "a restore gives back the original bytes of every file, around lines added since"
 else bad "a restore gives back the original bytes of every file, around lines added since: exit $rc $(cat "$tmp/restore.out" "$tmp/diff.out")"; fi
 grep -qF "$code1" "$tmp/restore.out" && bad "the restore does not echo the code" || ok "the restore does not echo the code"
+# What the sweep then does with the restored files is the keep suite's to test.
+rm -rf "$tmp/state/restored"
 
 # A one-megabyte line with one token gives a backup of a few kilobytes.
 mkdir -p "$tmp/files"

@@ -48,6 +48,7 @@ jobs:
       - run: tests/session-start-test.sh
       - run: tests/backup-test.sh
       - run: tests/restore-test.sh
+      - run: tests/keep-test.sh
 
   # One real Claude Code session with the plugin loaded. It needs no login.
   real-session:

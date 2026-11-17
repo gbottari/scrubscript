@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Tests keeping a restored value. A restore lists the restored values by rule and first
+# four characters and keeps only those picked. The next sweep redacts a restored value
+# that was not kept, with a new backup, and leaves a kept one; --filter passes a kept
+# value too. The kept list holds no value, and removing an entry has the value
+# redacted again.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd); fail=0
+tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/claude/projects/-x" "$tmp/registry"
+# No user manager, so each scrub runs in the foreground with no memory cap.
+printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/systemd-run" && chmod +x "$tmp/bin/systemd-run"
+export PATH="$tmp/bin:$PATH" CLAUDE_CONFIG_DIR="$tmp/claude" SCRUBSCRIPT_HOOK_LOG="$tmp/log"
+export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json" SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config"
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_QUIET_MINUTES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+kept="$tmp/config/scrubscript/kept.jsonl"
+
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+at_terminal() { python3 "$here/tests/at-terminal.py" "$@"; }
+code=$(at_terminal --answer 'Press Enter' '' -- "$here/scrubscript.py" --setup 2>&1 | grep -o 'AGE-SECRET-KEY-1[0-9A-Z]*' | head -1)
+[ -n "$code" ] || bad "setup shows a recovery code"
+
+# A transcript holding a token and a build hash that the generic rule reads as a key.
+# Both are made at run time, so this file holds no credential-shaped literal.
+sid=11111111-2222-4333-8444-555555555555
+transcript="$tmp/claude/projects/-x/$sid.jsonl"
+token=$(python3 -c 'import hashlib, os; print("gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36])')
+hash=$(python3 -c 'import hashlib, os; print(hashlib.sha1(os.urandom(8)).hexdigest())')
+printf '{"m":"token %s"}\n{"m":"build_hash_key = %s"}\n' "$token" "$hash" > "$transcript"
+"$here/scrubscript.py" --apply --ended "$sid" > "$tmp/scrub.out" 2>&1
+! grep -qF -e "$token" -e "$hash" "$transcript" && ok "the scrub redacts the token and the hash" \
+    || bad "the scrub redacts the token and the hash: $(cat "$tmp/scrub.out")"
+
+# The restore lists both values, the hash first by its rule's name, and the user keeps it.
+at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '1' -- "$here/scrubscript.py" --restore "$transcript" > "$tmp/restore.out" 2>&1
+if grep -qE "1  generic-api-key +${hash:0:4}\.\.\." "$tmp/restore.out" && grep -qE "2  github-pat +ghp_\.\.\." "$tmp/restore.out" \
+    && grep -qF "$token" "$transcript" && grep -qF "$hash" "$transcript"; then ok "a restore lists each value by rule and first four characters"
+else bad "a restore lists each value by rule and first four characters: $(cat "$tmp/restore.out")"; fi
+if python3 - "$kept" "$hash" <<'EOF'
+import hashlib, json, sys
+entries = [json.loads(l) for l in open(sys.argv[1]) if not l.startswith("#")]
+value = sys.argv[2]
+assert entries == [{"rule": "generic-api-key", "starts": value[:4], "sha256": hashlib.sha256(value.encode()).hexdigest()}], entries
+EOF
+then ok "the kept list holds the rule, four characters and a digest"; else bad "the kept list holds the rule, four characters and a digest: $(cat "$kept")"; fi
+grep -qF "$hash" "$kept" && bad "the kept list holds no value" || ok "the kept list holds no value"
+grep -qF "$token" "$tmp/restore.out" && bad "the restore prints no value" || ok "the restore prints no value"
+
+# The next sweep, with the session not resumed, redacts the token again with a new
+# backup and leaves the hash.
+"$here/scrubscript.py" --sweep > "$tmp/sweep.out" 2>&1
+if ! grep -qF "$token" "$transcript" && grep -qF "$hash" "$transcript" && [ -n "$(ls "$tmp/state/backups/"*.age 2> /dev/null)" ] \
+    && [ -z "$(ls "$tmp/state/restored" 2> /dev/null)" ]; then
+    ok "the next sweep redacts a restored token that was not kept, and leaves the kept hash"
+else bad "the next sweep redacts a restored token that was not kept, and leaves the kept hash: $(cat "$tmp/sweep.out")"; fi
+
+# Live redaction passes the kept value, and redacts it once its entry is removed.
+out=$(printf 'build_hash_key = %s' "$hash" | "$here/scrubscript.py" --filter)
+[ "$out" = "build_hash_key = $hash" ] && ok "--filter passes a kept value" || bad "--filter passes a kept value: $out"
+python3 -c 'import sys; lines = open(sys.argv[1]).readlines(); open(sys.argv[1], "w").writelines(l for l in lines if l.startswith("#"))' "$kept"
+out=$(printf 'build_hash_key = %s' "$hash" | "$here/scrubscript.py" --filter)
+[ "$out" = "build_hash_key = [redacted]" ] && ok "--filter redacts it once its entry is removed" || bad "--filter redacts it once its entry is removed: $out"
+"$here/scrubscript.py" --apply --ended "$sid" > /dev/null 2>&1
+! grep -qF "$hash" "$transcript" && ok "and so does the next scan of a file holding it" || bad "and so does the next scan of a file holding it"
+
+# Without a terminal nothing is asked, and nothing is kept.
+at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '' -- "$here/scrubscript.py" --restore "$transcript" > /dev/null 2>&1
+printf '{"m":"later"}\n' >> "$transcript"
+age-keygen -o "$tmp/own.key" 2> /dev/null
+printf 'build_hash_key = %s\n' "$hash" > "$tmp/own.txt"
+SCRUBSCRIPT_BACKUP_TO=$(age-keygen -y "$tmp/own.key") "$here/scrubscript.py" --apply "$tmp/own.txt" > /dev/null 2>&1
+"$here/scrubscript.py" --restore --identity "$tmp/own.key" "$tmp/own.txt" < /dev/null > "$tmp/plain.out" 2>&1
+if grep -q 'redacted again at the next sweep' "$tmp/plain.out" && ! grep -v '^#' "$kept" | grep -q .; then
+    ok "a restore without a terminal keeps nothing, and says the values go at the next sweep"
+else bad "a restore without a terminal keeps nothing, and says the values go at the next sweep: $(cat "$tmp/plain.out")"; fi
+
+[ $fail = 0 ] && echo "all passed" || exit 1

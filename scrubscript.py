@@ -167,10 +167,15 @@ DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 # neither, and no key in SCRUBSCRIPT_BACKUP_TO, no choice was made and nothing is rewritten.
 RECIPIENTS = DEFAULT_RULES.parent / "backup-recipients.txt"
 NO_BACKUPS = DEFAULT_RULES.parent / "no-backups"
+# The values the user kept at a restore, which no scrub redacts again: one JSON line
+# each, with the rule, the first four characters and the SHA-256, never the value.
+KEPT = DEFAULT_RULES.parent / "kept.jsonl"
 # When a hook first found no choice made: the catch-up sweep looks back from here.
 WAITING = STATE.parent / "waiting-since"
 # Exit status of a scrub refused because no choice was made, or no backup can be.
 NOT_REDACTING = 4
+# The files a restore put back, for the next sweep to redact what was not kept.
+RESTORED = STATE.parent / "restored"
 
 
 def gitleaks_config():
@@ -314,8 +319,33 @@ def need_gitleaks():
     return binary
 
 
+def kept_digests():
+    """The SHA-256 of each value the user kept; a line that is not a kept entry is passed over."""
+    digests = set()
+    try:
+        lines = KEPT.read_text().splitlines()
+    except OSError:
+        return digests
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("sha256"), str):
+            digests.add(entry["sha256"])
+    return digests
+
+
+def digest_of(value):
+    return hashlib.sha256(value).hexdigest()
+
+
 def scan(targets, workdir, text=None):
-    """gitleaks' findings for these files and folders, or for text given on its standard input."""
+    """gitleaks' findings for these files and folders, or for text given on its standard input.
+
+    A finding whose secret the user kept is dropped, so no scrub and no --filter
+    redacts it.
+    """
     binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
     config.write_text(gitleaks_config())
@@ -333,7 +363,8 @@ def scan(targets, workdir, text=None):
             sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr.decode(errors='replace')}")
         findings += json.loads(report.read_text() or "[]")
         report.unlink()
-    return findings
+    kept = kept_digests()
+    return [f for f in findings if digest_of(f["Secret"].encode()) not in kept] if kept else findings
 
 
 def filter_text():
@@ -930,7 +961,7 @@ def restore(paths, identity):
     binary = age()
     if not binary:
         sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({age_install_hint()}).")
-    live, failed, todo = live_sessions(), False, []
+    live, failed, todo, values = live_sessions(), False, [], {}
     for path in paths:
         backups, _ = backups_of(path)
         if not path.is_file() or not backups:
@@ -964,15 +995,62 @@ def restore(paths, identity):
                 print(f"SKIP {path}: {backup.name} was made by an older scrubscript, and is not read")
                 failed = True
                 break
-            report, _ = put_back(path, [json.loads(line) for line in lines[1:]])
+            report, put = put_back(path, [json.loads(line) for line in lines[1:]])
             print(report)
             if not report.startswith("restored"):
                 failed = True
                 break
             backup.unlink()
+            queue_restored(path)
+            for record in put:
+                for secret in record.get("secrets", []):
+                    values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
         if not backups_of(path)[0]:
             (backup_folder() / f"{backups_of(path)[1]}.path").unlink(missing_ok=True)
+    choose_kept(values)
     return 1 if failed else 0
+
+
+def queue_restored(path):
+    """Name a restored file for the next sweep, which redacts again what was not kept."""
+    RESTORED.mkdir(parents=True, exist_ok=True)
+    resolved = str(path.resolve())
+    (RESTORED / hashlib.sha256(resolved.encode()).hexdigest()[:16]).write_text(resolved + "\n")
+
+
+def choose_kept(values):
+    """Ask which restored values to keep; each kept one is never redacted again.
+
+    A value is shown by its rule and first four characters. Nothing is kept unless it
+    is picked, and without a terminal nothing is asked: the next sweep redacts every
+    restored value again, with a new backup.
+    """
+    if not values:
+        return
+    listed = sorted(values.items(), key=lambda item: (item[1], item[0]))
+    if os.environ.get("CLAUDECODE") or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"{len(listed)} restored value(s) are redacted again at the next sweep. To keep one, "
+              "restore at a terminal and pick it.")
+        return
+    print("\nThe next sweep redacts these restored values again, unless you keep them:")
+    for n, (value, rule) in enumerate(listed, 1):
+        print(f"  {n:>3}  {rule:<24} {value[:4].decode(errors='replace')}...")
+    answer = input("Keep which? Their numbers, separated by spaces; Enter keeps none: ").split()
+    picked = sorted({int(a) for a in answer if a.isdigit() and 1 <= int(a) <= len(listed)})
+    if not picked:
+        print("None kept.")
+        return
+    known = kept_digests()
+    KEPT.parent.mkdir(parents=True, exist_ok=True)
+    if not KEPT.exists():
+        KEPT.write_text("# Values scrubscript keeps, picked at a restore. Remove a line to have the value redacted again.\n")
+    with open(KEPT, "a") as kept:
+        for n in picked:
+            value, rule = listed[n - 1]
+            if digest_of(value) not in known:
+                kept.write(json.dumps({"rule": rule, "starts": value[:4].decode(errors="replace"),
+                                       "sha256": digest_of(value)}) + "\n")
+    print(f"Kept {len(picked)} value(s), in {KEPT}.")
 
 
 def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
@@ -1559,6 +1637,20 @@ def sweep():
     scope = scope_prefix()
     _, skipped, failed = scrub_each(over, True, scope, show_skips=False, ended=True)
     _, skipped_due, failed_due = scrub_each(due, True, scope, show_skips=False)
+    # A restore keeps a file's modification time, so a restored file is found by its
+    # name in the queue. One still in use waits for the next sweep.
+    queued = {}
+    for entry in RESTORED.glob("*"):
+        try:
+            queued[entry.read_text().strip()] = entry
+        except OSError:
+            continue
+    present = sorted(path for path in queued if os.path.isfile(path))
+    _, skipped_restored, failed_restored = scrub_each(present, True, scope, show_skips=False)
+    for path, entry in queued.items():
+        if path not in skipped_restored:
+            entry.unlink(missing_ok=True)
+    failed += failed_restored
     again = recent | skipped | skipped_due
     failed += failed_due
     partial = record.with_suffix(".tmp")
@@ -1572,8 +1664,9 @@ def sweep():
                 mark.unlink()
         except OSError:
             pass
-    if over or due:
-        print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(over) + len(due)} session(s) scanned, "
+    if over or due or present:
+        restored = f" and {len(present)} restored file(s)" if present else ""
+        print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(over) + len(due)} session(s){restored} scanned, "
               f"{failed} failed, {len(again)} to look at again", flush=True)
     return 0
 
