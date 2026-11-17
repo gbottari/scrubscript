@@ -674,7 +674,7 @@ def path_key(path):
 def backups_of(path):
     """The encrypted backups of one file, newest first: they are named for a hash of its path."""
     name = path_key(path)
-    return sorted(backup_folder().glob(f"{name}.*.age"), reverse=True), name
+    return sorted(backup_folder().glob(f"{name}.*.age"), reverse=True)
 
 
 def age():
@@ -912,17 +912,32 @@ def keep_changes(path, changes):
     return backup
 
 
+# Backups made before sidecars name nothing, cannot be read, and expired after this long.
+OLD_BACKUP_SECONDS = 14 * 86400
+
+
 def prune_backups():
-    """Remove the backups of each file that is gone: they can put nothing back."""
-    for sidecar in backup_folder().glob("*.path"):
+    """Remove the backups of each file that is gone: they can put nothing back.
+
+    A backup in the older format has no sidecar and is not read any more, so it is
+    removed once it is as old as that format kept a backup.
+    """
+    folder, now = backup_folder(), time.time()
+    for sidecar in folder.glob("*.path"):
         try:
             if Path(sidecar.read_text().strip()).exists():
                 continue
         except OSError:
             continue
-        for backup in backup_folder().glob(f"{sidecar.stem}.*.age"):
+        for backup in folder.glob(f"{sidecar.stem}.*"):
             backup.unlink(missing_ok=True)
-        sidecar.unlink(missing_ok=True)
+    for backup in folder.glob("*.age"):
+        try:
+            if not (folder / f"{backup.name.split('.')[0]}.path").exists() \
+                    and now - backup.stat().st_mtime > OLD_BACKUP_SECONDS:
+                backup.unlink()
+        except OSError:
+            pass
 
 
 def put_back(path, records):
@@ -987,7 +1002,7 @@ def restore(paths, identity):
         sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({age_install_hint()}).")
     live, failed, todo, values = live_sessions(), False, [], {}
     for path in paths:
-        backups, _ = backups_of(path)
+        backups = backups_of(path)
         if not path.is_file() or not backups:
             print(f"SKIP {path}: no backup of it in {backup_folder()}, so nothing to put back")
             failed = True
@@ -1037,17 +1052,25 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
                 print(f"SKIP {path}: {backup.name} was made by an older scrubscript, and is not read")
                 failed = True
                 break
-            report, put = put_back(path, [json.loads(line) for line in lines[1:]])
+            records = [json.loads(line) for line in lines[1:]]
+            report, put = put_back(path, records)
             print(report)
             if not report.startswith("restored"):
                 failed = True
                 break
-            backup.unlink()
+            if len(put) < len(records):
+                # What could not be placed is kept, encrypted as it was, for as long as
+                # the file exists; no restore reads it again.
+                kept = backup.with_name(backup.name + ".unplaced")
+                os.replace(backup, kept)
+                print(f"  kept the backup of the {len(records) - len(put)} stretch(es) not placed, in {kept}")
+            else:
+                backup.unlink()
             restored.add(path)
             for record in put:
                 for secret in record.get("secrets", []):
                     values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
-        if not backups_of(path)[0]:
+        if not any(p.suffix != ".path" for p in backup_folder().glob(f"{path_key(path)}.*")):
             (backup_folder() / f"{path_key(path)}.path").unlink(missing_ok=True)
     return failed
 

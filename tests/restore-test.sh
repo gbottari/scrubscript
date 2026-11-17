@@ -176,6 +176,30 @@ if [ "$(ls "$backups"/*.age | wc -l)" = 1 ] && [ "$(cat "$backups"/*.path)" = "$
     ok "the sweep removes a deleted file's backups and keeps a month-old one of a file still there"
 else bad "the sweep removes a deleted file's backups and keeps a month-old one of a file still there: $(ls -l "$backups")"; fi
 
+# A restore that cannot place every stretch, because a redacted line changed since,
+# puts back what it can and keeps the rest of the backup for as long as the file exists.
+printf 'GITHUB_TOKEN=%s\nGITHUB_TOKEN=%s\n' "$(fresh)" "$(fresh)" > "$tmp/files/edited.txt"
+first=$(head -1 "$tmp/files/edited.txt")
+"$here/scrubscript.py" --apply "$tmp/files/edited.txt" > /dev/null 2>&1
+printf 'GITHUB_TOKEN=[redacted]\nGITHUB_TOKEN=[redacted] edited\n' > "$tmp/files/edited.new" && mv "$tmp/files/edited.new" "$tmp/files/edited.txt"
+restore_with "$code1" "$tmp/files/edited.txt" > "$tmp/partial.out" 2>&1
+key=$(basename "$(grep -lx "$tmp/files/edited.txt" "$backups"/*.path)" .path)
+if [ "$(head -1 "$tmp/files/edited.txt")" = "$first" ] && grep -q '1 no longer there' "$tmp/partial.out" \
+    && [ -n "$(ls "$backups/$key".*.unplaced 2> /dev/null)" ]; then ok "a partial restore keeps what it could not place"
+else bad "a partial restore keeps what it could not place: $(cat "$tmp/partial.out"; ls "$backups")"; fi
+rm "$tmp/files/edited.txt"; rm -rf "$tmp/state/restored"
+"$here/scrubscript.py" --sweep > /dev/null 2>&1
+[ -z "$(ls "$backups/$key".* 2> /dev/null)" ] && ok "and the sweep removes it with the file" || bad "and the sweep removes it with the file: $(ls "$backups")"
+
+# A backup in the older format names no file and is not read: it goes once it is as
+# old as that format kept one, and a newer one stays.
+: > "$backups/00000000000000aa.1.age" && : > "$backups/00000000000000bb.2.age"
+python3 -c 'import os, sys, time; t = time.time() - 15 * 86400; os.utime(sys.argv[1], (t, t))' "$backups/00000000000000aa.1.age"
+"$here/scrubscript.py" --sweep > /dev/null 2>&1
+[ ! -e "$backups/00000000000000aa.1.age" ] && [ -e "$backups/00000000000000bb.2.age" ] \
+    && ok "an old-format backup goes after 14 days" || bad "an old-format backup goes after 14 days: $(ls "$backups")"
+rm -f "$backups/00000000000000bb.2.age"
+
 # A second setup starts a new code: it opens the backups made after it, and only the
 # first code opens those made before.
 printf 'GITHUB_TOKEN=%s\n' "$(fresh)" > "$tmp/files/later.txt" && cp "$tmp/files/later.txt" "$tmp/files/later.orig"

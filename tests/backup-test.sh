@@ -84,6 +84,14 @@ for flag in --setup --no-backups; do
         && ok "$flag refuses inside Claude Code" || bad "$flag refuses inside Claude Code: exit $rc $(cat "$tmp/refused.out")"
 done
 
+# Each of the two ends must be a terminal: setup refuses when only one is.
+rc=0; at_terminal sh -c "'$here/scrubscript.py' --setup > '$tmp/piped.out'" > /dev/null 2>&1 || rc=$?
+[ $rc != 0 ] && ! grep -q 'AGE-SECRET' "$tmp/piped.out" && [ ! -e "$choice/backup-recipients.txt" ] \
+    && ok "setup refuses when its output is not a terminal" || bad "setup refuses when its output is not a terminal: exit $rc"
+rc=0; at_terminal sh -c "'$here/scrubscript.py' --setup < /dev/null" > "$tmp/stdin.out" 2>&1 || rc=$?
+[ $rc != 0 ] && ! grep -q 'AGE-SECRET' "$tmp/stdin.out" && [ ! -e "$choice/backup-recipients.txt" ] \
+    && ok "setup refuses when its input is not a terminal" || bad "setup refuses when its input is not a terminal: exit $rc"
+
 # Without age, setup fails, names the install command and records no choice.
 rc=0; SCRUBSCRIPT_AGE="$tmp/no-age" PATH="$tmp/bin:/usr/bin:/bin" at_terminal "$here/scrubscript.py" --setup > "$tmp/noage.out" 2>&1 || rc=$?
 if [ $rc != 0 ] && grep -q 'age is not installed' "$tmp/noage.out" && grep -qE 'Install it \((sudo|brew|see)' "$tmp/noage.out" \
@@ -113,6 +121,8 @@ code=$(printf '%s' "$said" | grep -o 'AGE-SECRET-KEY-1[0-9A-Z]*' | head -1)
 if [ $rc = 0 ] && [ -n "$code" ] && grep -q '^age1' "$choice/backup-recipients.txt" \
     && ! grep -rqF "$code" "$tmp" && ! grep -q 'SECRET' "$choice/backup-recipients.txt"; then
     ok "setup keeps only the public key, and the recovery code is in no file"
+    printf '%s' "${said#*"$code"}" | grep -q $'\x1b\\[?1049l' && ok "the screen that showed the code is left after Enter" \
+        || bad "the screen that showed the code is left after Enter"
 else bad "setup keeps only the public key, and the recovery code is in no file: exit $rc $said"; fi
 if ! leaks 11111111 && ! leaks 33333333 && ! leaks 44444444 && [ ! -e "$tmp/state/waiting-since" ]; then
     ok "setup scrubs every session that ended while no choice was made"
