@@ -36,7 +36,7 @@ bad() { echo "FAIL $1"; fail=1; }
 p=$(payload prompt_input_exit)
 [ "$(run "$p")" = 0 ] && ok "exits 0" || bad "exits 0"
 if grep -qx -- '--on-active=5s' "$tmp/args" && grep -qx -- '--timer-property=AccuracySec=1s' "$tmp/args" && grep -qx -- 'MemoryMax=2G' "$tmp/args" \
-    && grep -qx -- '--setenv=HOME' "$tmp/args" \
+    && grep -qx -- '--setenv=HOME' "$tmp/args" && grep -qx -- '--setenv=XDG_CONFIG_HOME' "$tmp/args" \
     && grep -qx -- "--setenv=SCRUBSCRIPT_PROJECTS=$tmp/projects" "$tmp/args" \
     && grep -qx -- "--unit=scrubscript-$sid" "$tmp/args" \
     && [ "$(tail -4 "$tmp/args" | tr '\n' ' ')" = "$here/scrubscript.py --apply --ended $sid " ]; then

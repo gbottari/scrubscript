@@ -68,6 +68,12 @@ assert "not redacting" in text and "--setup" in text and "--no-backups" in text,
 else bad "no choice: a session start shows one notice naming both commands: exit $rc $said"; fi
 [ -e "$tmp/state/waiting-since" ] && ok "no choice: the first hook marks when the wait began" || bad "no choice: the first hook marks when the wait began"
 
+# No choice made: a sweep run by hand scrubs nothing and keeps its record for later.
+rc=0; SCRUBSCRIPT_QUIET_MINUTES=0 "$here/scrubscript.py" --sweep > "$tmp/sweep.out" 2>&1 || rc=$?
+if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && ! ls "$tmp/state"/sweep-*.json > /dev/null 2>&1 \
+    && [ -e "$tmp/state/waiting-since" ]; then ok "no choice: a sweep scrubs nothing and records nothing"
+else bad "no choice: a sweep scrubs nothing and records nothing: exit $rc $(cat "$tmp/sweep.out")"; fi
+
 # Both commands refuse to run without a terminal, and inside Claude Code.
 for flag in --setup --no-backups; do
     rc=0; "$here/scrubscript.py" $flag < /dev/null > "$tmp/refused.out" 2>&1 || rc=$?

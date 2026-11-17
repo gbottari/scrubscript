@@ -32,8 +32,11 @@ printf '{"m":"token %s"}\n{"m":"build_hash_key = %s"}\n' "$token" "$hash" > "$tr
 ! grep -qF -e "$token" -e "$hash" "$transcript" && ok "the scrub redacts the token and the hash" \
     || bad "the scrub redacts the token and the hash: $(cat "$tmp/scrub.out")"
 
-# The restore lists both values, the hash first by its rule's name, and the user keeps it.
-at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '1' -- "$here/scrubscript.py" --restore "$transcript" > "$tmp/restore.out" 2>&1
+# The restore lists both values, the hash first by its rule's name, and the user keeps
+# it. A sweep runs while the prompt waits, as one started by a session start could: it
+# must not redact the restored values before the choice is made.
+at_terminal --answer 'Recovery code: ' "$code" --run 'Keep which?' "$here/scrubscript.py --sweep" --answer 'Keep which?' '1' \
+    -- "$here/scrubscript.py" --restore "$transcript" > "$tmp/restore.out" 2>&1
 if grep -qE "1  generic-api-key +${hash:0:4}\.\.\." "$tmp/restore.out" && grep -qE "2  github-pat +ghp_\.\.\." "$tmp/restore.out" \
     && grep -qF "$token" "$transcript" && grep -qF "$hash" "$transcript"; then ok "a restore lists each value by rule and first four characters"
 else bad "a restore lists each value by rule and first four characters: $(cat "$tmp/restore.out")"; fi
@@ -46,6 +49,13 @@ EOF
 then ok "the kept list holds the rule, four characters and a digest"; else bad "the kept list holds the rule, four characters and a digest: $(cat "$kept")"; fi
 grep -qF "$hash" "$kept" && bad "the kept list holds no value" || ok "the kept list holds no value"
 grep -qF "$token" "$tmp/restore.out" && bad "the restore prints no value" || ok "the restore prints no value"
+[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$kept")" = 0o600 ] \
+    && ok "only the user can read the kept list" || bad "only the user can read the kept list"
+
+# A sweep whose scrub of the restored file fails keeps it queued for the next one.
+SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --sweep > "$tmp/failed-sweep.out" 2>&1
+grep -qF "$token" "$transcript" && [ -n "$(ls "$tmp/state/restored" 2> /dev/null)" ] \
+    && ok "a failed scrub of a restored file keeps it queued" || bad "a failed scrub of a restored file keeps it queued: $(cat "$tmp/failed-sweep.out")"
 
 # The next sweep, with the session not resumed, redacts the token again with a new
 # backup and leaves the hash.

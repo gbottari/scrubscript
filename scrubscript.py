@@ -1004,6 +1004,24 @@ def restore(paths, identity):
         refuse_outside_terminal("--restore without --identity", "the recovery code it asks for would otherwise "
                                 "be written to a session's transcript and sent to the model")
         opener, code = ["-i", "-"], getpass.getpass("Recovery code: ").strip().encode() + b"\n"
+    restored = set()
+    try:
+        failed = put_back_all(todo, binary, opener, code, identity, values, restored) or failed
+        choose_kept(values)
+    finally:
+        # Queued only once the keep choice is made, or given up: a sweep that ran while
+        # the user was choosing would redact again a value they were about to keep.
+        for path in sorted(restored):
+            queue_restored(path)
+    return 1 if failed else 0
+
+
+def put_back_all(todo, binary, opener, code, identity, values, restored):
+    """Put back each file's backups, newest first; True when one could not be.
+
+    The values put back are gathered in values, and the files restored in restored.
+    """
+    failed = False
     for path, backups in todo:
         for backup in backups:
             opened = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
@@ -1025,14 +1043,13 @@ def restore(paths, identity):
                 failed = True
                 break
             backup.unlink()
-            queue_restored(path)
+            restored.add(path)
             for record in put:
                 for secret in record.get("secrets", []):
                     values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
         if not backups_of(path)[0]:
             (backup_folder() / f"{path_key(path)}.path").unlink(missing_ok=True)
-    choose_kept(values)
-    return 1 if failed else 0
+    return failed
 
 
 def queue_restored(path):
@@ -1065,9 +1082,9 @@ def choose_kept(values):
         return
     known = kept_digests()
     KEPT.parent.mkdir(parents=True, exist_ok=True)
-    if not KEPT.exists():
-        KEPT.write_text("# Values scrubscript keeps, picked at a restore. Remove a line to have the value redacted again.\n")
-    with open(KEPT, "a") as kept:
+    with os.fdopen(os.open(KEPT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as kept:
+        if os.fstat(kept.fileno()).st_size == 0:
+            kept.write("# Values scrubscript keeps, picked at a restore. Remove a line to have the value redacted again.\n")
         for n in picked:
             value, rule = listed[n - 1]
             if digest_of(value) not in known:
@@ -1666,10 +1683,16 @@ def sweep():
             queued[entry.read_text().strip()] = entry
         except OSError:
             continue
-    present = sorted(path for path in queued if os.path.isfile(path))
-    _, skipped_restored, failed_restored = scrub_each(present, True, scope, show_skips=False)
+    # A file of a session started a moment ago also waits: the start may be the resume
+    # that rewinds from the copies just restored.
+    present = sorted(path for path in queued if os.path.isfile(path)
+                     and all(started - started_at(sid) >= QUIET_SECONDS for sid in SESSION_ID.findall(path)))
+    unfinished_restored, skipped_restored, failed_restored = scrub_each(present, True, scope, show_skips=False)
+    # One whose scrub failed stays queued too: nothing else would reach it again.
     for path, entry in queued.items():
-        if path not in skipped_restored:
+        if path in present and path not in skipped_restored and path not in unfinished_restored:
+            entry.unlink(missing_ok=True)
+        elif not os.path.isfile(path):
             entry.unlink(missing_ok=True)
     failed += failed_restored
     again = recent | skipped | skipped_due
