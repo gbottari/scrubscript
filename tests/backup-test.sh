@@ -89,6 +89,9 @@ for flag in --setup --no-backups; do
     rc=0; CLAUDECODE=1 at_terminal "$here/scrubscript.py" $flag > "$tmp/refused.out" 2>&1 || rc=$?
     [ $rc != 0 ] && grep -q 'outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
         && ok "$flag refuses inside Claude Code" || bad "$flag refuses inside Claude Code: exit $rc $(cat "$tmp/refused.out")"
+    # The refusal carries the whole command, so whoever asked an agent for it has one line to paste.
+    grep -qF "$here/scrubscript.py $flag" "$tmp/refused.out" \
+        && ok "a refused $flag prints the command to run in a terminal" || bad "a refused $flag prints the command to run in a terminal: $(cat "$tmp/refused.out")"
 done
 
 # Each of the two ends must be a terminal: setup refuses when only one is.

@@ -139,6 +139,8 @@ rc=0; "$here/scrubscript.py" --restore "${changed[@]}" < /dev/null > "$tmp/refus
 rc=0; CLAUDECODE=1 restore_with "$code1" "${changed[@]}" > "$tmp/refused.out" 2>&1 || rc=$?
 [ $rc != 0 ] && grep -q 'outside Claude Code' "$tmp/refused.out" && [ -z "$(leftover)" ] \
     && ok "a restore inside Claude Code refuses to ask for the code" || bad "a restore inside Claude Code refuses to ask for the code: $(cat "$tmp/refused.out")"
+grep -qF "$here/scrubscript.py --restore ${changed[0]}" "$tmp/refused.out" \
+    && ok "a refused restore prints the command to run in a terminal" || bad "a refused restore prints the command to run in a terminal: $(cat "$tmp/refused.out")"
 
 # A code from another setup restores nothing, and keeps the backups.
 wrong=$(age-keygen 2> /dev/null | grep '^AGE-SECRET-KEY')

@@ -42,11 +42,13 @@ In a terminal:
 claude plugin install scrubscript --marketplace gbottari/scrubscript
 ```
 
-The plugin registers two hooks, `SessionEnd` and `SessionStart`. Then choose about backups, which needs [age](https://github.com/FiloSottile/age) (`brew install age`, or your package manager). Until you choose, scrubscript redacts nothing, and each session start says so with the command to run:
+The plugin registers two hooks, `SessionEnd` and `SessionStart`. Then choose about backups, which needs [age](https://github.com/FiloSottile/age) (`brew install age`, or your package manager). Until you choose, scrubscript redacts nothing, and each session start says so with the whole command, ready to paste into a terminal:
 
 ```
-scrubscript is not redacting until you choose about backups. In a terminal, run `python3 …/scrubscript.py --setup` …
+scrubscript is not redacting until you choose about backups. In a terminal, run `python3 /…/plugins/…/scrubscript.py --setup` …
 ```
+
+There is no folder to find: the notice spells out the plugin's own path. Asking your agent to do it gets you the same line, because `--setup` refuses to run inside Claude Code and prints the command for you instead.
 
 Run `--setup` in a terminal of your own, outside Claude Code. It makes a key pair, keeps the public half in `~/.config/scrubscript`, and shows the secret half once, as your recovery code. Save the code in a password manager, then press Enter: the code is cleared from the screen and kept nowhere on the machine. Run it in a terminal no agent can read: one that a terminal multiplexer lets agents read, for example, shows them the code while it is on the screen. To redact with no undo instead, run `--no-backups`. Either one then scrubs the sessions that ended while you had not chosen, however long ago.
 

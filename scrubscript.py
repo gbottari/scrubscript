@@ -850,10 +850,16 @@ def at_own_terminal():
     return not os.environ.get("CLAUDECODE") and sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def refuse_outside_terminal(flag, why):
-    """Exit unless a person runs this at a terminal of their own, outside Claude Code."""
+def refuse_outside_terminal(flag, why, arguments=()):
+    """Exit unless a person runs this at a terminal of their own, outside Claude Code.
+
+    The refusal ends with the whole command, since the one who reads it is often an
+    agent that was asked to run it, and has to hand the person a line to paste.
+    """
     if not at_own_terminal():
-        sys.exit(f"scrubscript: run {flag} yourself, in a terminal and outside Claude Code: {why}.")
+        command = " ".join([own_command(), flag.split()[0], *map(shlex.quote, arguments)])
+        sys.exit(f"scrubscript: run {flag} yourself, in a terminal and outside Claude Code: {why}. "
+                 f"The command to run there:\n  {command}")
 
 
 def mark_waiting():
@@ -1113,7 +1119,8 @@ def restore(paths, identity):
         opener, code = ["-i", identity], None
     else:
         refuse_outside_terminal("--restore without --identity", "the recovery code it asks for would otherwise "
-                                "be written to a session's transcript and sent to the model")
+                                "be written to a session's transcript and sent to the model",
+                                [str(path) for path, _ in todo])
         opener, code = ["-i", "-"], getpass.getpass("Recovery code: ").strip().encode() + b"\n"
     restored = set()
     for path, _ in todo:
