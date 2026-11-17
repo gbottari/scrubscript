@@ -666,9 +666,14 @@ def backup_folder():
     return STATE.parent / "backups"
 
 
+def path_key(path):
+    """A short name for one file, from a hash of its full path."""
+    return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+
+
 def backups_of(path):
     """The encrypted backups of one file, newest first: they are named for a hash of its path."""
-    name = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+    name = path_key(path)
     return sorted(backup_folder().glob(f"{name}.*.age"), reverse=True), name
 
 
@@ -704,11 +709,15 @@ def backup_target():
     return str(RECIPIENTS) if RECIPIENTS.is_file() else None
 
 
+# Why no scrub may rewrite a file.
+NO_CHOICE, NO_AGE = "no choice", "no age"
+
+
 def not_redacting():
     """Why no scrub may rewrite a file, or None: no choice about backups, or a backup that cannot be made."""
     if backup_target() is None:
-        return None if NO_BACKUPS.exists() else "no choice"
-    return None if age() else "no age"
+        return None if NO_BACKUPS.exists() else NO_CHOICE
+    return None if age() else NO_AGE
 
 
 def own_command():
@@ -721,7 +730,7 @@ def own_command():
 def not_redacting_message(reason):
     """What to tell the user about a refusal, with the command for each way out."""
     cmd = own_command()
-    if reason == "no choice":
+    if reason == NO_CHOICE:
         return (f"scrubscript is not redacting until you choose about backups. In a terminal, run "
                 f"`{cmd} --setup` to keep an undo for every redaction, opened by a recovery code, or "
                 f"`{cmd} --no-backups` to redact with no undo.")
@@ -730,9 +739,19 @@ def not_redacting_message(reason):
             "to redact with no undo.")
 
 
+def not_redacting_short(reason):
+    """The refusal in a few words, for the hook log."""
+    return "no choice about backups made" if reason == NO_CHOICE else "backups are on and age is not installed"
+
+
+def at_own_terminal():
+    """Whether a person runs this at a terminal, outside Claude Code."""
+    return not os.environ.get("CLAUDECODE") and sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def refuse_outside_terminal(flag, why):
     """Exit unless a person runs this at a terminal of their own, outside Claude Code."""
-    if os.environ.get("CLAUDECODE") or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not at_own_terminal():
         sys.exit(f"scrubscript: run {flag} yourself, in a terminal and outside Claude Code: {why}.")
 
 
@@ -843,7 +862,7 @@ def common_prefix(a, b):
     return low
 
 
-def stretch(was, now, occurrence, secrets):
+def stretch(was, now, line, occurrence, secrets):
     """What puts one redacted line back: where it is, and the stretch of it that differs.
 
     The line is found by the SHA-256 of its redacted form and which occurrence of that
@@ -854,7 +873,7 @@ def stretch(was, now, occurrence, secrets):
     """
     start = common_prefix(was, now)
     tail = common_prefix(was[start:][::-1], now[start:][::-1])
-    return {"line": hashlib.sha256(now).hexdigest(), "occurrence": occurrence, "start": start,
+    return {"line": line, "occurrence": occurrence, "start": start,
             "end": len(now) - tail, "was": base64.b64encode(was[start:len(was) - tail]).decode(),
             "secrets": [{"rule": rule, "value": base64.b64encode(value).decode()} for rule, value in secrets]}
 
@@ -873,7 +892,7 @@ def keep_changes(path, changes):
         raise OSError("age is not installed, and it encrypts the backup")
     folder = backup_folder()
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    name = backups_of(path)[1]
+    name = path_key(path)
     backup = folder / f"{name}.{time.time_ns()}.age"
     records = [{"path": str(path.resolve()), "format": BACKUP_FORMAT}] + changes
     to = ["-R", recipient] if os.path.isfile(recipient) else ["-r", recipient]
@@ -885,9 +904,11 @@ def keep_changes(path, changes):
         backup.unlink()
         raise OSError(f"age: {run.stderr.decode(errors='replace').strip()}")
     sidecar = folder / f"{name}.path"
-    if not sidecar.exists():
-        with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as named:
+    try:
+        with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as named:
             named.write(str(path.resolve()) + "\n")
+    except FileExistsError:
+        pass
     return backup
 
 
@@ -922,8 +943,11 @@ def put_back(path, records):
         with out, open(path, "rb") as src:
             for line in src:
                 digest = hashlib.sha256(line).hexdigest()
-                record = wanted.get(digest, {}).pop(seen[digest], None)
-                seen[digest] += 1
+                # Only the texts a record names are counted: no other line's occurrence matters.
+                bucket = wanted.get(digest)
+                record = bucket.pop(seen[digest], None) if bucket is not None else None
+                if bucket is not None:
+                    seen[digest] += 1
                 if record:
                     line = line[:record["start"]] + base64.b64decode(record["was"]) + line[record["end"]:]
                     restored.append(record)
@@ -1006,7 +1030,7 @@ def restore(paths, identity):
                 for secret in record.get("secrets", []):
                     values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
         if not backups_of(path)[0]:
-            (backup_folder() / f"{backups_of(path)[1]}.path").unlink(missing_ok=True)
+            (backup_folder() / f"{path_key(path)}.path").unlink(missing_ok=True)
     choose_kept(values)
     return 1 if failed else 0
 
@@ -1014,8 +1038,7 @@ def restore(paths, identity):
 def queue_restored(path):
     """Name a restored file for the next sweep, which redacts again what was not kept."""
     RESTORED.mkdir(parents=True, exist_ok=True)
-    resolved = str(path.resolve())
-    (RESTORED / hashlib.sha256(resolved.encode()).hexdigest()[:16]).write_text(resolved + "\n")
+    (RESTORED / path_key(path)).write_text(str(path.resolve()) + "\n")
 
 
 def choose_kept(values):
@@ -1028,7 +1051,7 @@ def choose_kept(values):
     if not values:
         return
     listed = sorted(values.items(), key=lambda item: (item[1], item[0]))
-    if os.environ.get("CLAUDECODE") or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not at_own_terminal():
         print(f"{len(listed)} restored value(s) are redacted again at the next sweep. To keep one, "
               "restore at a terminal and pick it.")
         return
@@ -1083,9 +1106,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
                     if out:
                         out.write(new)
                         if encrypting:
-                            digest = hashlib.sha256(new).digest()
+                            digest = hashlib.sha256(new).hexdigest()
                             if new != held:
-                                changes.append(stretch(held, new, occurrences[digest],
+                                changes.append(stretch(held, new, digest, occurrences[digest],
                                                        [(rule_of.get(s, "?"), s) for s in present]))
                             occurrences[digest] += 1
             except Unclean:
@@ -1366,8 +1389,7 @@ def schedule(sid, projects):
         return "not scheduled (gitleaks is not installed)"
     reason = not_redacting()
     if reason:
-        return "not scheduled (" + ("no choice about backups made" if reason == "no choice"
-                                    else "backups are on and age is not installed") + ")"
+        return f"not scheduled ({not_redacting_short(reason)})"
     started, note = start_apart(sid, ["--apply", "--ended", sid], projects, DELAY_SECONDS)
     if not started:
         return f"not scheduled ({note})"
@@ -1412,7 +1434,7 @@ def session_end():
             sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
         else:
             sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
-        if not_redacting() == "no choice":
+        if not_redacting() == NO_CHOICE:
             mark_waiting()
     except Exception as error:  # noqa: BLE001 - see the docstring
         result = f"failed: {error}"
@@ -1494,11 +1516,10 @@ def session_start():
         projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
         reason = not_redacting()
         if reason:
-            if reason == "no choice":
+            if reason == NO_CHOICE:
                 mark_waiting()
             notice = not_redacting_message(reason)
-            result = "not redacting (" + ("no choice about backups made" if reason == "no choice"
-                                          else "backups are on and age is not installed") + ")"
+            result = f"not redacting ({not_redacting_short(reason)})"
         # Without gitleaks there is nothing to start; --session-end logs that.
         elif projects.is_dir() and gitleaks() and sweep_is_due():
             started, note = start_apart("sweep", ["--sweep"], projects, 0)
