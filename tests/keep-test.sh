@@ -12,8 +12,9 @@ mkdir -p "$tmp/bin" "$tmp/claude/projects/-x" "$tmp/registry"
 printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/systemd-run" && chmod +x "$tmp/bin/systemd-run"
 export PATH="$tmp/bin:$PATH" CLAUDE_CONFIG_DIR="$tmp/claude" SCRUBSCRIPT_HOOK_LOG="$tmp/log"
 export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json" SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config"
-unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_QUIET_MINUTES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_QUIET_MINUTES CLAUDECODE
 kept="$tmp/config/scrubscript/kept.jsonl"
+choice="$tmp/config/scrubscript"
 
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
@@ -91,8 +92,11 @@ at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '' -- "$he
 printf '{"m":"later"}\n' >> "$transcript"
 age-keygen -o "$tmp/own.key" 2> /dev/null
 printf 'build_hash_key = %s\n' "$hash" > "$tmp/own.txt"
-SCRUBSCRIPT_BACKUP_TO=$(age-keygen -y "$tmp/own.key") "$here/scrubscript.py" --apply "$tmp/own.txt" > /dev/null 2>&1
+cp "$choice/backup-recipients.txt" "$tmp/setup-recipients.txt"
+age-keygen -y "$tmp/own.key" > "$choice/backup-recipients.txt"
+"$here/scrubscript.py" --apply "$tmp/own.txt" > /dev/null 2>&1
 "$here/scrubscript.py" --restore --identity "$tmp/own.key" "$tmp/own.txt" < /dev/null > "$tmp/plain.out" 2>&1
+cp "$tmp/setup-recipients.txt" "$choice/backup-recipients.txt"
 if grep -q 'redacted again at the next sweep' "$tmp/plain.out" && ! grep -v '^#' "$kept" | grep -q .; then
     ok "a restore without a terminal keeps nothing, and says the values go at the next sweep"
 else bad "a restore without a terminal keeps nothing, and says the values go at the next sweep: $(cat "$tmp/plain.out")"; fi

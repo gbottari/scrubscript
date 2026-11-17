@@ -14,7 +14,7 @@ export SCRUBSCRIPT_HOOK_LOG="$tmp/state/hooks.log" SCRUBSCRIPT_DELAY_SECONDS=2 X
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_REGISTRY
 # A session started from inside another one saves no transcript, so its marks are dropped.
 # shellcheck disable=SC2046  # one name per word, by construction
-unset CLAUDECODE SCRUBSCRIPT_BACKUP_TO $(env | sed -n 's/^\(CLAUDE_CODE_[A-Z_]*\)=.*/\1/p')
+unset CLAUDECODE $(env | sed -n 's/^\(CLAUDE_CODE_[A-Z_]*\)=.*/\1/p')
 
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }

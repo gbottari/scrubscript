@@ -146,7 +146,7 @@ To undo a redaction, run this in a terminal of your own:
 scrubscript --restore path/to/file
 ```
 
-It asks for the recovery code and hands it to `age` on its standard input. It refuses to ask without a terminal or inside Claude Code. Each redacted stretch gets its original bytes back where its line is now, so a session you resumed and added turns to keeps the new turns. A backup that was put back is removed. When a redacted line has changed since, its stretch cannot be placed: the restore says so, and that part of the backup is kept until the file is gone. `--identity FILE` opens the backups with an age identity file instead, when you gave scrubscript a key of your own in `SCRUBSCRIPT_BACKUP_TO`.
+It asks for the recovery code and hands it to `age` on its standard input. It refuses to ask without a terminal or inside Claude Code. Each redacted stretch gets its original bytes back where its line is now, so a session you resumed and added turns to keeps the new turns. A backup that was put back is removed. When a redacted line has changed since, its stretch cannot be placed: the restore says so, and that part of the backup is kept until the file is gone. `--identity FILE` opens the backups with an age identity file instead. A public key of your own, age or SSH, goes in the recipients file (`~/.config/scrubscript/backup-recipients.txt`), and `--restore --identity FILE` opens its backups.
 
 **Keeping a restored value.** A restore lists each value it put back by its rule and first four characters, and asks which to keep. A value you keep is not redacted again, in any file, by any scrub or by live redaction. Every other restored value is redacted again by the next sweep, with a new backup. The kept values are listed in `~/.config/scrubscript/kept.jsonl` by rule, first four characters and SHA-256, never by value. Four characters and a digest together nearly give a short value away, so keep only values that are not secret, such as a hash read as a key. Delete a line to have that value redacted again; files already scrubbed are reached by the next `--all --full --apply`.
 
@@ -222,7 +222,6 @@ Each is an environment variable.
 | `SCRUBSCRIPT_SWEEP_MINUTES` | `10` | The least time between two sweeps started by sessions starting |
 | `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it, or for a sweep that does not know its process |
 | `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
-| `SCRUBSCRIPT_BACKUP_TO` | unset | An age or SSH public key of your own, or a recipients file, to encrypt the backups to in place of the key `--setup` made; restore with `--identity` |
 | `SCRUBSCRIPT_AGE` | `age` | The age binary |
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
 | `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |

@@ -19,7 +19,7 @@ chmod +x "$tmp/bin/systemd-run"
 export PATH="$tmp/bin:$PATH" SCRUBSCRIPT_HOOK_LOG="$tmp/log" SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
 export SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config" SCRUBSCRIPT_PROJECTS="$tmp/projects"
 export SCRUBSCRIPT_DELAY_SECONDS=600
-unset SCRUBSCRIPT_RULES SCRUBSCRIPT_QUIET_MINUTES SCRUBSCRIPT_SWEEP_MINUTES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_QUIET_MINUTES SCRUBSCRIPT_SWEEP_MINUTES CLAUDECODE
 choice="$tmp/config/scrubscript"
 
 ok() { echo "ok   $1"; }
@@ -52,6 +52,13 @@ rc=0; "$here/scrubscript.py" --all --apply > "$tmp/all.out" 2>&1 || rc=$?
 grep -q 'would redact 1 secret' "$tmp/dry.out" && ok "no choice: a dry run still reports" || bad "no choice: a dry run still reports: $(cat "$tmp/dry.out")"
 filtered=$(printf 'token %s' "$token" | "$here/scrubscript.py" --filter)
 [ "$filtered" = "token [redacted]" ] && ok "no choice: --filter still redacts" || bad "no choice: --filter still redacts: $filtered"
+
+# A key in the environment is not a choice: only the recipients file says where backups go.
+age-keygen -o "$tmp/env.key" 2> /dev/null
+rc=0; SCRUBSCRIPT_BACKUP_TO=$(age-keygen -y "$tmp/env.key") "$here/scrubscript.py" --apply --ended "$(sid 11111111)" > "$tmp/envkey.out" 2>&1 || rc=$?
+if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && [ ! -e "$tmp/state/backups" ]; then
+    ok "no choice: a key in SCRUBSCRIPT_BACKUP_TO does not count as one"
+else bad "no choice: a key in SCRUBSCRIPT_BACKUP_TO does not count as one: exit $rc $(cat "$tmp/envkey.out")"; fi
 
 # No choice made: a session end schedules nothing, and a session start says why, once.
 printf '%s' "$(payload 11111111)" | "$here/scrubscript.py" --session-end

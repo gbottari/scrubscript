@@ -18,7 +18,7 @@ export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
 export SCRUBSCRIPT_REGISTRY="$tmp/registry"
 # Away from the rules file of whoever runs the test.
 export XDG_CONFIG_HOME="$tmp/config"
-unset SCRUBSCRIPT_RULES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+unset SCRUBSCRIPT_RULES CLAUDECODE
 # As a user who opted out of backups: until a choice is made, no scrub rewrites a file.
 mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
 mkdir -p "$tmp/registry"
@@ -285,7 +285,7 @@ else fail "--filter prints nothing when it cannot scan: exit $nofilter"; fi
 
 # The only backup is the encrypted one: nothing above asked for it, so none was made,
 # and a flag that asks for a readable copy is refused before any file is touched.
-if [[ ! -e "$tmp/state/backups" ]]; then pass "no backup is kept without --backup-to"; else fail "no backup is kept without --backup-to"; fi
+if [[ ! -e "$tmp/state/backups" ]]; then pass "no backup is kept without a recipients file"; else fail "no backup is kept without a recipients file"; fi
 restore
 refused=0
 "$here/scrubscript.py" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup1.out" 2>&1 || refused=$?
@@ -293,16 +293,29 @@ if [[ $refused == 2 && ! -e "$tmp/backup" ]] && diff -r "$tmp/orig" "$tmp/projec
     pass "a readable copy cannot be asked for"
 else fail "a readable copy cannot be asked for: exit $refused $(cat "$tmp/backup1.out")"; fi
 
-# --backup-to keeps a backup this machine cannot read: only the lines a scrub changes,
+# The flag that named a key is not an argument, and no key is taken from it.
+refused=0
+"$here/scrubscript.py" --apply --backup-to "age1notakey" "$sid" > "$tmp/backupto.out" 2>&1 || refused=$?
+if [[ $refused == 2 ]] && grep -q 'unrecognized arguments: --backup-to' "$tmp/backupto.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then
+    pass "--backup-to is refused as an unknown argument"
+else fail "--backup-to is refused as an unknown argument: exit $refused $(cat "$tmp/backupto.out")"; fi
+
+# A recipients file keeps a backup this machine cannot read: only the lines a scrub changes,
 # encrypted by age to a public key. Nothing readable is left beside the redacted file,
 # the secret key puts every line back, another key does not, and a file whose backup
-# cannot be made is not redacted. The key pair is made here.
+# cannot be made is not redacted. The key pair is made here. This suite runs as a user
+# who opted out, so each check that needs backups turns them on for its own run only.
+choice="$tmp/config/scrubscript"
+backups_on() { printf '%s\n' "$1" > "$choice/backup-recipients.txt"; rm -f "$choice/no-backups"; }
+backups_off() { rm -f "$choice/backup-recipients.txt"; : > "$choice/no-backups"; }
 enc="$tmp/state/backups"
 age-keygen -o "$tmp/backup.key" 2> /dev/null && to=$(age-keygen -y "$tmp/backup.key")
 age-keygen -o "$tmp/other.key" 2> /dev/null
 restore
 cp "$tmp/shapes/key.orig" "$tmp/shapes/key.txt" && cp "$tmp/shapes/records.orig" "$tmp/shapes/records.jsonl"
-"$here/scrubscript.py" --apply --backup-to "$to" "$sid" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/enc.out"
+backups_on "$to"
+"$here/scrubscript.py" --apply "$sid" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/enc.out"
+backups_off
 readable=0
 # Beside each file's backups is a sidecar that names the file, and holds nothing else.
 for f in "$enc"/*; do
@@ -527,7 +540,9 @@ rm -rf "$tmp/debug" "$tmp/telemetry" "$tmp/file-history" "$tmp/newest-log.txt" "
 
 # The prompt history gets its lines back where they are now: a prompt typed since stays.
 plant_history
-"$here/scrubscript.py" --apply --backup-to "$to" "$sid" > /dev/null
+backups_on "$to"
+"$here/scrubscript.py" --apply "$sid" > /dev/null
+backups_off
 echo '{"display":"typed since","pastedContents":{},"timestamp":9,"project":"/home/someone","sessionId":"'"$gone"'"}' >> "$hist"
 "$here/scrubscript.py" --restore --identity "$tmp/backup.key" "$hist" > "$tmp/enc-hist.out" 2>&1
 if grep -qF "GITHUB_TOKEN=$key1" "$hist" && grep -q 'typed since' "$hist" && every_line_parses "$hist" \
@@ -536,11 +551,15 @@ else fail "the history is restored around a prompt typed since: $(cat "$tmp/enc-
 rm -rf "$hist" "$tmp/paste-cache" "$enc"
 
 restore
-"$here/scrubscript.py" --apply --backup-to "age1notakey" "$sid" > "$tmp/enc-badkey.out" 2>&1
+backups_on "age1notakey"
+"$here/scrubscript.py" --apply "$sid" > "$tmp/enc-badkey.out" 2>&1
+backups_off
 if grep -q 'SKIP .*its original could not be kept' "$tmp/enc-badkey.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "a file whose backup cannot be made is not redacted"
 else fail "a file whose backup cannot be made is not redacted: $(cat "$tmp/enc-badkey.out")"; fi
 noage=0
-SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup-to "$to" "$sid" > "$tmp/enc-noage.out" 2>&1 || noage=$?
+backups_on "$to"
+SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply "$sid" > "$tmp/enc-noage.out" 2>&1 || noage=$?
+backups_off
 if [[ $noage == 4 ]] && grep -q 'not redacting: backups are on, and age' "$tmp/enc-noage.out" && grep -q -- '--no-backups' "$tmp/enc-noage.out" \
     && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "backups on and age missing: nothing is redacted, and the run says why"
 else fail "backups on and age missing: nothing is redacted, and the run says why: exit $noage $(cat "$tmp/enc-noage.out")"; fi

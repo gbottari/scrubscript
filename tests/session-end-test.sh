@@ -19,7 +19,7 @@ EOF
 chmod +x "$tmp/bin/systemd-run"
 export PATH="$tmp/bin:$PATH" SCRUBSCRIPT_HOOK_LOG="$tmp/log" SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
 export SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config"
-unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS CLAUDECODE
 # As a user who opted out of backups: until a choice is made, no scrub rewrites a file.
 mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
 sid=11111111-2222-4333-8444-555555555555

@@ -41,8 +41,9 @@ report beside it. A file it still cannot redact cleanly is left untouched.
 
 Nothing is rewritten until the user chooses about backups, at a terminal: --setup
 makes an age key pair, keeps its public half beside the rules file and shows the
-secret half once, as the recovery code; --no-backups redacts with no undo. A key in
-SCRUBSCRIPT_BACKUP_TO, or --backup-to, counts as a choice too. With backups on, each
+secret half once, as the recovery code; --no-backups redacts with no undo. The
+recipients file is an ordinary age recipients file: a public key of your own, age or SSH,
+put in it by hand takes the place of the one --setup made. With backups on, each
 redacted stretch of a line is kept encrypted to that key, in the state folder, before
 the file is rewritten, and a file whose backup cannot be made is not redacted. Nothing
 on this machine can read a backup. --restore puts each stretch back where its line is
@@ -164,7 +165,7 @@ regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
 DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
 # The choice about backups sits beside the rules file. The public half of the key the
 # backups are encrypted to, written by --setup; or the mark --no-backups leaves. With
-# neither, and no key in SCRUBSCRIPT_BACKUP_TO, no choice was made and nothing is rewritten.
+# neither, no choice was made and nothing is rewritten.
 RECIPIENTS = DEFAULT_RULES.parent / "backup-recipients.txt"
 NO_BACKUPS = DEFAULT_RULES.parent / "no-backups"
 # The values the user kept at a restore, which no scrub redacts again: one JSON line
@@ -782,10 +783,7 @@ def age_install_hint():
 
 
 def backup_target():
-    """What each backup is encrypted to: a key in SCRUBSCRIPT_BACKUP_TO, the file --setup wrote, or None."""
-    named = os.environ.get("SCRUBSCRIPT_BACKUP_TO")
-    if named:
-        return named
+    """The recipients file each backup is encrypted to, or None when there is none."""
     return str(RECIPIENTS) if RECIPIENTS.is_file() else None
 
 
@@ -903,8 +901,6 @@ def setup():
     if again:
         print("Backups made before this keep needing the recovery code you had then; the new one opens "
               "the backups made from now on.")
-    if os.environ.get("SCRUBSCRIPT_BACKUP_TO"):
-        print("SCRUBSCRIPT_BACKUP_TO is set, and backups go to the key it names until you unset it.")
     return catch_up()
 
 
@@ -915,8 +911,6 @@ def no_backups():
                  "Run scrubscript --setup to keep an undo for each one again.\n")
     RECIPIENTS.unlink(missing_ok=True)
     print("Backups are off: scrubscript redacts with no undo from now on. Run --setup to turn them on.")
-    if os.environ.get("SCRUBSCRIPT_BACKUP_TO"):
-        print("SCRUBSCRIPT_BACKUP_TO is set, and backups still go to the key it names until you unset it.")
     return catch_up()
 
 
@@ -975,10 +969,9 @@ def keep_changes(path, changes):
     name = path_key(path)
     backup = folder / f"{name}.{time.time_ns()}.age"
     records = [{"path": str(path.resolve()), "format": BACKUP_FORMAT}] + changes
-    to = ["-R", recipient] if os.path.isfile(recipient) else ["-r", recipient]
     fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as dst:
-        run = subprocess.run([binary, *to], input="".join(json.dumps(r) + "\n" for r in records).encode(),
+        run = subprocess.run([binary, "-R", recipient], input="".join(json.dumps(r) + "\n" for r in records).encode(),
                              stdout=dst, stderr=subprocess.PIPE)
     if run.returncode != 0:
         backup.unlink()
@@ -1398,8 +1391,7 @@ def doctor():
     if reason:
         report("FAIL", not_redacting_message(reason))
     elif target:
-        report("ok", f"each redaction is kept encrypted to {target if target == str(RECIPIENTS) else target[:16] + '…'}, "
-               f"in {backup_folder()}")
+        report("ok", f"each redaction is kept encrypted to {target}, in {backup_folder()}")
     else:
         report("ok", f"backups are off ({NO_BACKUPS}): redactions cannot be undone")
 
@@ -1855,9 +1847,6 @@ def main():
     parser.add_argument("--doctor", action="store_true", help="check gitleaks, the folders and the hooks")
     parser.add_argument("--ended", action="store_true", help="the sessions just ended: no quiet period")
     parser.add_argument("--rules", metavar="FILE", help="extra gitleaks rules; default ~/.config/scrubscript/rules.toml")
-    parser.add_argument("--backup-to", metavar="RECIPIENT",
-                        help="keep each changed line encrypted to this age or SSH public key, or recipients "
-                             "file, in the state folder")
     parser.add_argument("--restore", action="store_true",
                         help="put back what the encrypted backups of these files hold; asks for the recovery code")
     parser.add_argument("--identity", metavar="FILE",
@@ -1874,10 +1863,6 @@ def main():
     parser.add_argument("--sweep", action="store_true",
                         help="scrub the sessions written since the last sweep that are no longer in use")
     args = parser.parse_args()
-    if args.backup_to:
-        # In the environment, like --rules, and for the scrub --session-end starts.
-        os.environ["SCRUBSCRIPT_BACKUP_TO"] = (os.path.abspath(args.backup_to) if os.path.isfile(args.backup_to)
-                                               else args.backup_to)
     if args.session_end:
         session_end()
         return

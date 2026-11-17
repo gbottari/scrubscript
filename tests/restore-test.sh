@@ -13,8 +13,9 @@ mkdir -p "$tmp/bin" "$tmp/claude/projects" "$tmp/registry"
 printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/systemd-run" && chmod +x "$tmp/bin/systemd-run"
 export PATH="$tmp/bin:$PATH" CLAUDE_CONFIG_DIR="$tmp/claude" SCRUBSCRIPT_HOOK_LOG="$tmp/log"
 export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json" SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config"
-unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_QUIET_MINUTES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_QUIET_MINUTES CLAUDECODE
 backups="$tmp/state/backups"
+choice="$tmp/config/scrubscript"
 
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
@@ -225,10 +226,11 @@ if ! grep -qx "$transcript" "$backups"/*.path && grep -qx "$tmp/claude/history.j
 else bad "a deleted transcript's backups go, and the prompt history's stay: $(cat "$backups"/*.path)"; fi
 [ -n "$code3" ] || bad "a third setup shows a code"
 
-# A key of the user's own still backs up, and restores with --identity.
+# A key of the user's own, put in the recipients file by hand, backs up and restores with --identity.
 age-keygen -o "$tmp/own.key" 2> /dev/null
 printf 'GITHUB_TOKEN=%s\n' "$(fresh)" > "$tmp/files/own.txt" && cp "$tmp/files/own.txt" "$tmp/files/own.orig"
-SCRUBSCRIPT_BACKUP_TO=$(age-keygen -y "$tmp/own.key") "$here/scrubscript.py" --apply "$tmp/files/own.txt" > /dev/null 2>&1
+age-keygen -y "$tmp/own.key" > "$choice/backup-recipients.txt"
+"$here/scrubscript.py" --apply "$tmp/files/own.txt" > /dev/null 2>&1
 grep -qF '[redacted]' "$tmp/files/own.txt" && "$here/scrubscript.py" --restore --identity "$tmp/own.key" "$tmp/files/own.txt" < /dev/null > "$tmp/own.out" 2>&1 \
     && cmp -s "$tmp/files/own.txt" "$tmp/files/own.orig" && ok "a key of the user's own backs up, and restores with --identity" \
     || bad "a key of the user's own backs up, and restores with --identity: $(cat "$tmp/own.out")"
