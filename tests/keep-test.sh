@@ -33,13 +33,17 @@ printf '{"m":"token %s"}\n{"m":"build_hash_key = %s"}\n' "$token" "$hash" > "$tr
     || bad "the scrub redacts the token and the hash: $(cat "$tmp/scrub.out")"
 
 # The restore lists both values, the hash first by its rule's name, and the user keeps
-# it. A sweep runs while the prompt waits, as one started by a session start could: it
-# must not redact the restored values before the choice is made.
-at_terminal --answer 'Recovery code: ' "$code" --run 'Keep which?' "$here/scrubscript.py --sweep" --answer 'Keep which?' '1' \
+# it. While the prompt waits, a sweep runs, as one started by a session start could,
+# and so does a scrub of the session by its id, the way a sweep reaches a session that
+# just ended: neither may redact the restored values before the choice is made.
+at_terminal --answer 'Recovery code: ' "$code" --run 'Keep which?' "$here/scrubscript.py --sweep" \
+    --run 'Keep which?' "$here/scrubscript.py --apply --ended $sid > $tmp/during.out 2>&1" --answer 'Keep which?' '1' \
     -- "$here/scrubscript.py" --restore "$transcript" > "$tmp/restore.out" 2>&1
 if grep -qE "1  generic-api-key +${hash:0:4}\.\.\." "$tmp/restore.out" && grep -qE "2  github-pat +ghp_\.\.\." "$tmp/restore.out" \
     && grep -qF "$token" "$transcript" && grep -qF "$hash" "$transcript"; then ok "a restore lists each value by rule and first four characters"
 else bad "a restore lists each value by rule and first four characters: $(cat "$tmp/restore.out")"; fi
+grep -q "SKIP .*a restore of it is in progress" "$tmp/during.out" && ok "a scrub during the keep prompt leaves the file alone" \
+    || bad "a scrub during the keep prompt leaves the file alone: $(cat "$tmp/during.out")"
 if python3 - "$kept" "$hash" <<'EOF'
 import hashlib, json, sys
 entries = [json.loads(l) for l in open(sys.argv[1]) if not l.startswith("#")]
@@ -84,5 +88,15 @@ SCRUBSCRIPT_BACKUP_TO=$(age-keygen -y "$tmp/own.key") "$here/scrubscript.py" --a
 if grep -q 'redacted again at the next sweep' "$tmp/plain.out" && ! grep -v '^#' "$kept" | grep -q .; then
     ok "a restore without a terminal keeps nothing, and says the values go at the next sweep"
 else bad "a restore without a terminal keeps nothing, and says the values go at the next sweep: $(cat "$tmp/plain.out")"; fi
+
+# A restore stopped at the keep prompt leaves no mark that would keep scrubs away, and
+# still queues the file for the next sweep.
+rm -rf "$tmp/state/restored"
+printf '{"m":"token %s"}\n' "$token" > "$tmp/stopped.jsonl"
+"$here/scrubscript.py" --apply "$tmp/stopped.jsonl" > /dev/null 2>&1
+at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' $'\x03' -- "$here/scrubscript.py" --restore "$tmp/stopped.jsonl" > /dev/null 2>&1
+if grep -qF "$token" "$tmp/stopped.jsonl" && [ -z "$(ls "$tmp/state/restoring" 2> /dev/null)" ] \
+    && [ -n "$(ls "$tmp/state/restored" 2> /dev/null)" ]; then ok "a restore stopped at the keep prompt clears its mark and queues the file"
+else bad "a restore stopped at the keep prompt clears its mark and queues the file: $(ls "$tmp/state")"; fi
 
 [ $fail = 0 ] && echo "all passed" || exit 1

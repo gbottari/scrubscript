@@ -176,6 +176,9 @@ WAITING = STATE.parent / "waiting-since"
 NOT_REDACTING = 4
 # The files a restore put back, for the next sweep to redact what was not kept.
 RESTORED = STATE.parent / "restored"
+# The files a restore is working on, each holding the restore's pid: no scrub touches
+# one until the keep choice is saved or given up.
+RESTORING = STATE.parent / "restoring"
 
 
 def gitleaks_config():
@@ -1020,14 +1023,19 @@ def restore(paths, identity):
                                 "be written to a session's transcript and sent to the model")
         opener, code = ["-i", "-"], getpass.getpass("Recovery code: ").strip().encode() + b"\n"
     restored = set()
+    for path, _ in todo:
+        mark_restoring(path)
     try:
         failed = put_back_all(todo, binary, opener, code, identity, values, restored) or failed
         choose_kept(values)
     finally:
-        # Queued only once the keep choice is made, or given up: a sweep that ran while
-        # the user was choosing would redact again a value they were about to keep.
+        # Until the keep choice is made, or given up, every scrub leaves these files
+        # alone, and only then are they queued for the next sweep: a scrub meanwhile
+        # would redact again a value the user was about to keep.
         for path in sorted(restored):
             queue_restored(path)
+        for path, _ in todo:
+            (RESTORING / path_key(path)).unlink(missing_ok=True)
     return 1 if failed else 0
 
 
@@ -1073,6 +1081,24 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
         if not any(p.suffix != ".path" for p in backup_folder().glob(f"{path_key(path)}.*")):
             (backup_folder() / f"{path_key(path)}.path").unlink(missing_ok=True)
     return failed
+
+
+def mark_restoring(path):
+    RESTORING.mkdir(parents=True, exist_ok=True)
+    (RESTORING / path_key(path)).write_text(str(os.getpid()))
+
+
+def restoring(path):
+    """Whether a restore that is still running is working on this file.
+
+    A mark left by a restore that was killed names a process that is gone, and counts
+    for nothing.
+    """
+    try:
+        pid = int((RESTORING / path_key(path)).read_text())
+    except (OSError, ValueError):
+        return False
+    return pid != os.getpid() and not gone(pid)
 
 
 def queue_restored(path):
@@ -1128,6 +1154,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     candidates = {f["Secret"].encode() for f in findings}
     too_short = sum(1 for s in candidates if len(s) < MIN_SECRET_LEN)
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
+    if apply and restoring(path):
+        return f"SKIP {path}: a restore of it is in progress ({summary})"
     if appended_to:
         scanned_stamp = stamp(path)
     elif stamp(path) != scanned_stamp:
