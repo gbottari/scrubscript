@@ -751,20 +751,30 @@ def setup():
     if public.returncode != 0 or made.returncode != 0 or opened.stdout != b"probe":
         sys.exit("scrubscript: age could not make and open a test backup, so backups were not set up: "
                  f"{(made.stderr or opened.stderr).decode(errors='replace').strip()}")
+    # The code is shown on the terminal's alternate screen, which most terminals clear
+    # on leaving it, so it stays out of the scrollback and of a scrollback saved to disk.
+    sys.stdout.write("\033[?1049h\033[H")
+    print("This is your scrubscript recovery code. It is shown this once and kept nowhere on this machine:\n")
+    print(f"    {secret}\n")
+    print("Save it now, in a password manager. It is the only way to open a backup: --restore asks for it.\n"
+          "Never paste it into a Claude Code session, where it would be written to the transcript.\n"
+          "This screen is cleared when you press Enter.")
+    try:
+        input("\nPress Enter once the code is saved. ")
+    finally:
+        sys.stdout.write("\033[?1049l")
+        sys.stdout.flush()
+    # Recorded only now: a setup stopped before Enter leaves no key whose code was not saved.
     again = RECIPIENTS.is_file()
     write_choice(RECIPIENTS, "# The public key scrubscript encrypts its backups to. Its secret half is the\n"
                  "# recovery code --setup showed once; it is kept nowhere on this machine.\n" + recipient + "\n")
     NO_BACKUPS.unlink(missing_ok=True)
-    print("Backups are on. This is your recovery code. It is shown this once and kept nowhere on this machine:\n")
-    print(f"    {secret}\n")
-    print("Save it now, in a password manager. It is the only way to open a backup: --restore asks for it.\n"
-          "Never paste it into a Claude Code session, where it would be written to the transcript.")
+    print("Backups are on: every redaction can be undone with the recovery code you saved.")
     if again:
-        print("Backups made before this keep needing the recovery code you had then; this one opens the "
-              "backups made from now on.")
+        print("Backups made before this keep needing the recovery code you had then; the new one opens "
+              "the backups made from now on.")
     if os.environ.get("SCRUBSCRIPT_BACKUP_TO"):
         print("SCRUBSCRIPT_BACKUP_TO is set, and backups go to the key it names until you unset it.")
-    input("\nPress Enter once the code is saved. ")
     return catch_up()
 
 

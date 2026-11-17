@@ -90,6 +90,12 @@ rc=0; SCRUBSCRIPT_AGE="$tmp/broken-age" at_terminal "$here/scrubscript.py" --set
 if [ $rc != 0 ] && grep -q 'could not make and open a test backup' "$tmp/broken.out" && ! grep -q 'AGE-SECRET-KEY' "$tmp/broken.out" \
     && [ ! -e "$choice/backup-recipients.txt" ]; then ok "setup whose test backup cannot be opened records no choice"
 else bad "setup whose test backup cannot be opened records no choice: exit $rc $(cat "$tmp/broken.out")"; fi
+# The code is shown on the alternate screen, and a setup stopped before the code is
+# saved records no choice.
+rc=0; at_terminal --answer 'Press Enter' $'\x03' -- "$here/scrubscript.py" --setup > "$tmp/stopped.out" 2>&1 || rc=$?
+if [ $rc != 0 ] && grep -q $'\x1b\\[?1049h' "$tmp/stopped.out" && [ ! -e "$choice/backup-recipients.txt" ]; then
+    ok "the code is shown on the alternate screen, and a setup stopped there records no choice"
+else bad "the code is shown on the alternate screen, and a setup stopped there records no choice: exit $rc"; fi
 
 # Setup catches up: a session that ended four days ago, after the wait began five days
 # ago, and one last written half a day before the wait began.
