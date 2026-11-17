@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs one real Claude Code session with the plugin loaded and checks what the two
-# hooks did to it. It needs `claude` on PATH and no login: the hooks run, and the
+# hooks did to it. With no choice made about backups the session is left as it is;
+# opting out then scrubs it. It needs `claude` on PATH and no login: the hooks run, and the
 # prompt reaches the transcript, before the session finds out it has none. The config
 # folder and scrubscript's state are temporary, so nothing of yours is touched.
 set -u
@@ -11,6 +12,9 @@ export CLAUDE_CONFIG_DIR="$tmp/config" SCRUBSCRIPT_STATE="$tmp/state/last-full-s
 export SCRUBSCRIPT_HOOK_LOG="$tmp/state/hooks.log" SCRUBSCRIPT_DELAY_SECONDS=2 XDG_CONFIG_HOME="$tmp/xdg"
 # With a credential in the environment the session would log in and spend money.
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS SCRUBSCRIPT_REGISTRY
+# A session started from inside another one saves no transcript, so its marks are dropped.
+# shellcheck disable=SC2046  # one name per word, by construction
+unset CLAUDECODE SCRUBSCRIPT_BACKUP_TO $(env | sed -n 's/^\(CLAUDE_CODE_[A-Z_]*\)=.*/\1/p')
 
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
@@ -29,12 +33,16 @@ case "$(cat "$tmp/state/started/$sid" 2> /dev/null)" in
     ''|*[!0-9]*) bad "the SessionStart hook recorded the session's process: $(ls "$tmp/state/started" 2>&1)" ;;
     *) ok "the SessionStart hook recorded the session's process" ;;
 esac
-grep -q "SessionEnd reason=.* session=$sid: scrub scheduled" "$tmp/state/hooks.log" 2> /dev/null \
-    && ok "the SessionEnd hook scheduled a scrub" || bad "the SessionEnd hook scheduled a scrub: $(cat "$tmp/state/hooks.log" 2>&1)"
+grep -q "SessionEnd reason=.* session=$sid: not scheduled (no choice about backups made)" "$tmp/state/hooks.log" 2> /dev/null \
+    && ok "with no choice made, the SessionEnd hook scheduled nothing" \
+    || bad "with no choice made, the SessionEnd hook scheduled nothing: $(cat "$tmp/state/hooks.log" 2>&1)"
+sleep 4
+grep -qF "$token" "$transcript" && ok "and the transcript is left as it was" || bad "and the transcript is left as it was"
 
-for _ in $(seq 60); do grep -qF "$token" "$transcript" || break; sleep 0.5; done
-if ! grep -qF "$token" "$transcript" && grep -qF '[redacted]' "$transcript"; then ok "the token is redacted from the transcript"
-else bad "the token is redacted from the transcript: $(cat "$tmp/state/hooks.log" 2>&1)"; fi
+# Opting out, at a terminal, scrubs the session that ended while no choice was made.
+python3 "$here/tests/at-terminal.py" "$here/scrubscript.py" --no-backups > "$tmp/optout.out" 2>&1
+if ! grep -qF "$token" "$transcript" && grep -qF '[redacted]' "$transcript"; then ok "opting out redacts the token from the transcript"
+else bad "opting out redacts the token from the transcript: $(cat "$tmp/optout.out" "$tmp/state/hooks.log" 2>&1)"; fi
 python3 -c 'import json, sys
 for line in open(sys.argv[1]): json.loads(line)' "$transcript" && ok "every line still parses" || bad "every line still parses"
 
