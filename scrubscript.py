@@ -3,7 +3,8 @@
 
     scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
     scrubscript [--apply] [--rules FILE] --all
-    scrubscript --restore --identity FILE <path>...
+    scrubscript --setup | --no-backups
+    scrubscript --restore [--identity FILE] <path>...
     scrubscript --filter < text
     scrubscript --status | --doctor
     scrubscript --session-end | --session-start | --sweep
@@ -38,12 +39,15 @@ replaced as one piece in plain text and cut record by record in JSONL. --apply r
 what it rewrote, since removing one secret can expose another gitleaks did not
 report beside it. A file it still cannot redact cleanly is left untouched.
 
-No copy of a rewritten file is kept unless --backup-to RECIPIENT (or
-SCRUBSCRIPT_BACKUP_TO) names an age public key: the lines a rewrite changes are then
-kept encrypted to it, in the state folder, where nothing on this machine can read them.
-A file whose backup cannot be made is not redacted. --restore puts the lines back, given
-the identity file that holds the secret key; age asks for its passphrase. Backups are
-removed after SCRUBSCRIPT_BACKUP_DAYS (14), by the sweep.
+Nothing is rewritten until the user chooses about backups, at a terminal: --setup
+makes an age key pair, keeps its public half beside the rules file and shows the
+secret half once, as the recovery code; --no-backups redacts with no undo. A key in
+SCRUBSCRIPT_BACKUP_TO, or --backup-to, counts as a choice too. With backups on, each
+redacted stretch of a line is kept encrypted to that key, in the state folder, before
+the file is rewritten, and a file whose backup cannot be made is not redacted. Nothing
+on this machine can read a backup. --restore puts each stretch back where its line is
+now, given the recovery code at the terminal or --identity FILE. A backup is kept as
+long as its file exists, and the sweep removes it once the file is gone.
 
 A session still in use is skipped, and --all pins it for the next pass. Claude
 Code opens a transcript only to append and closes it again, so replacing the file
@@ -83,6 +87,7 @@ import argparse
 import base64
 import binascii
 import fcntl
+import getpass
 import hashlib
 import itertools
 import json
@@ -136,8 +141,6 @@ FIRST_SWEEP_SECONDS = 24 * 3600
 # Sessions whose --apply left a secret behind or skipped them, so the next --all
 # rescans them however old their files are.
 UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
-# How long an encrypted backup is kept: time enough to notice a redaction that was wrong.
-BACKUP_DAYS = float(os.environ.get("SCRUBSCRIPT_BACKUP_DAYS", "14"))
 REDACTED = b"[redacted]"
 # Shorter values are left alone: replacing every occurrence of a short string
 # would hit ordinary text.
@@ -783,12 +786,45 @@ def catch_up():
     return sweep()
 
 
-def keep_changes(path, changes):
-    """Encrypt the lines a rewrite is about to change, each beside what replaces it; returns the backup.
+# A backup's first line names its format: older backups held whole lines, and are not read.
+BACKUP_FORMAT = 2
 
-    The backup is encrypted to the recipient in SCRUBSCRIPT_BACKUP_TO, a public key, so
-    this machine can write it and only the holder of the secret key can read it. The
-    lines reach age on its standard input: no readable copy of them touches the disk.
+
+def common_prefix(a, b):
+    """The length of the start a and b share, found by comparing halves rather than bytes."""
+    low, high = 0, min(len(a), len(b))
+    while low < high:
+        mid = (low + high + 1) // 2
+        if a[low:mid] == b[low:mid]:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def stretch(was, now, occurrence, secrets):
+    """What puts one redacted line back: where it is, and the stretch of it that differs.
+
+    The line is found by the SHA-256 of its redacted form and which occurrence of that
+    text in the file it is. Only the bytes between the first and the last that differ
+    are kept, so a long line costs what its secrets cost and two distant secrets on it
+    keep the text between them. The secrets found there are kept by rule and value, for
+    the choice of which restored values to keep.
+    """
+    start = common_prefix(was, now)
+    tail = common_prefix(was[start:][::-1], now[start:][::-1])
+    return {"line": hashlib.sha256(now).hexdigest(), "occurrence": occurrence, "start": start,
+            "end": len(now) - tail, "was": base64.b64encode(was[start:len(was) - tail]).decode(),
+            "secrets": [{"rule": rule, "value": base64.b64encode(value).decode()} for rule, value in secrets]}
+
+
+def keep_changes(path, changes):
+    """Encrypt what puts each changed line back, before the rewrite; returns the backup.
+
+    The backup is encrypted to the public key the choice names, so this machine can
+    write it and only the holder of the secret key can read it. The records reach age on
+    its standard input: no readable copy of them touches the disk. A sidecar beside the
+    backups names the file, so the sweep can tell when it is gone without opening one.
     """
     recipient = backup_target()
     binary = age()
@@ -796,9 +832,9 @@ def keep_changes(path, changes):
         raise OSError("age is not installed, and it encrypts the backup")
     folder = backup_folder()
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    backup = folder / f"{backups_of(path)[1]}.{time.time_ns()}.age"
-    records = [{"path": str(path.resolve())}] + [
-        {"was": base64.b64encode(was).decode(), "now": base64.b64encode(now).decode()} for was, now in changes]
+    name = backups_of(path)[1]
+    backup = folder / f"{name}.{time.time_ns()}.age"
+    records = [{"path": str(path.resolve()), "format": BACKUP_FORMAT}] + changes
     to = ["-R", recipient] if os.path.isfile(recipient) else ["-r", recipient]
     fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as dst:
@@ -807,36 +843,58 @@ def keep_changes(path, changes):
     if run.returncode != 0:
         backup.unlink()
         raise OSError(f"age: {run.stderr.decode(errors='replace').strip()}")
+    sidecar = folder / f"{name}.path"
+    if not sidecar.exists():
+        with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as named:
+            named.write(str(path.resolve()) + "\n")
     return backup
 
 
-def put_back(path, pairs):
-    """Replace each redacted line with the line a backup holds for it; returns a one-line report.
+def prune_backups():
+    """Remove the backups of each file that is gone: they can put nothing back."""
+    for sidecar in backup_folder().glob("*.path"):
+        try:
+            if Path(sidecar.read_text().strip()).exists():
+                continue
+        except OSError:
+            continue
+        for backup in backup_folder().glob(f"{sidecar.stem}.*.age"):
+            backup.unlink(missing_ok=True)
+        sidecar.unlink(missing_ok=True)
 
-    A line is found by what it holds now, not by its number, so lines added or removed
-    since the redaction do not matter. The file is replaced the way a scrub replaces
-    it: not if it changed meanwhile, and the prompt history only under its lock.
+
+def put_back(path, records):
+    """Put each redacted stretch back where its line is now; (a one-line report, the records put back).
+
+    A line is found by the digest of what it holds now and which occurrence of that
+    text it is, not by its number, so lines added since the redaction stay as they
+    are. The file is replaced the way a scrub replaces it: not if it changed meanwhile,
+    and the prompt history only under its lock.
     """
-    waiting = defaultdict(list)
-    for now, was in pairs:
-        waiting[now].append(was)
-    before, st, lock, done = stamp(path), path.stat(), None, 0
+    wanted = defaultdict(dict)
+    for record in records:
+        wanted[record["line"]][record["occurrence"]] = record
+    before, st, lock, restored = stamp(path), path.stat(), None, []
+    seen = Counter()
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
     try:
         with out, open(path, "rb") as src:
             for line in src:
-                if waiting.get(line):
-                    line = waiting[line].pop(0)
-                    done += 1
+                digest = hashlib.sha256(line).hexdigest()
+                record = wanted.get(digest, {}).pop(seen[digest], None)
+                seen[digest] += 1
+                if record:
+                    line = line[:record["start"]] + base64.b64decode(record["was"]) + line[record["end"]:]
+                    restored.append(record)
                 out.write(line)
-        if done and path.resolve() == HISTORY.resolve():
+        if restored and path.resolve() == HISTORY.resolve():
             lock = take_lock(path)
             if not lock:
-                return f"SKIP {path}: Claude Code holds its lock"
-        if not done:
-            return f"SKIP {path}: none of the lines this backup redacted are there"
+                return f"SKIP {path}: Claude Code holds its lock", []
+        if not restored:
+            return f"SKIP {path}: none of the lines this backup redacted are there", []
         if stamp(path) != before:
-            return f"SKIP {path}: changed while restoring"
+            return f"SKIP {path}: changed while restoring", []
         os.chmod(out.name, st.st_mode & 0o7777)
         os.replace(out.name, path)
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
@@ -845,43 +903,65 @@ def put_back(path, pairs):
             os.unlink(out.name)
         if lock:
             os.rmdir(lock)
-    missing = len(pairs) - done
-    return f"restored {done} line(s) in {path}" + (f"; {missing} no longer there" if missing else "")
+    missing = len(records) - len(restored)
+    return (f"restored {len(restored)} line(s) in {path}" + (f"; {missing} no longer there" if missing else ""),
+            restored)
 
 
 def restore(paths, identity):
     """Undo the redactions of these files from their encrypted backups, newest first; 1 when one could not be.
 
-    age reads the secret key from the identity file, and asks for its passphrase itself
-    when the file is protected by one. A backup that was put back is removed.
+    Without an identity file the recovery code is asked for at the terminal, and goes
+    to age on its standard input: it is never written to a file. With one, age reads
+    the secret key from it, and asks for its passphrase when it has one. A backup that
+    was put back is removed; one that could not be stops the older ones of that file,
+    which hold the lines as they were before it.
     """
     binary = age()
     if not binary:
-        sys.exit("scrubscript: age is not installed, and it opens the backups")
-    live, failed = live_sessions(), False
+        sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({age_install_hint()}).")
+    live, failed, todo = live_sessions(), False, []
     for path in paths:
         backups, _ = backups_of(path)
         if not path.is_file() or not backups:
-            print(f"SKIP {path}: no backup of it in {backup_folder()}")
+            print(f"SKIP {path}: no backup of it in {backup_folder()}, so nothing to put back")
             failed = True
-            continue
-        if live & set(SESSION_ID.findall(str(path.resolve()))):
+        elif live & set(SESSION_ID.findall(str(path.resolve()))):
             print(f"SKIP {path}: a process still names its session")
             failed = True
-            continue
+        else:
+            todo.append((path, backups))
+    if not todo:
+        return 1
+    if identity:
+        opener, code = ["-i", identity], None
+    else:
+        refuse_outside_terminal("--restore without --identity", "the recovery code it asks for would otherwise "
+                                "be written to a session's transcript and sent to the model")
+        opener, code = ["-i", "-"], getpass.getpass("Recovery code: ").strip().encode() + b"\n"
+    for path, backups in todo:
         for backup in backups:
-            opened = subprocess.run([binary, "--decrypt", "-i", identity, str(backup)], stdout=subprocess.PIPE)
+            opened = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if code else None)
             if opened.returncode != 0:
-                print(f"FAILED {path}: age could not open {backup.name} with {identity}")
+                print(f"FAILED {path}: " + (f"age could not open {backup.name} with {identity}" if identity
+                                            else f"the recovery code does not open {backup.name}"))
                 failed = True
                 break
-            records = [json.loads(line) for line in opened.stdout.splitlines()[1:]]
-            report = put_back(path, [(base64.b64decode(r["now"]), base64.b64decode(r["was"])) for r in records])
-            print(report)
-            if report.startswith("restored"):
-                backup.unlink()
-            else:
+            lines = opened.stdout.splitlines()
+            header = json.loads(lines[0]) if lines else {}
+            if header.get("format") != BACKUP_FORMAT:
+                print(f"SKIP {path}: {backup.name} was made by an older scrubscript, and is not read")
                 failed = True
+                break
+            report, _ = put_back(path, [json.loads(line) for line in lines[1:]])
+            print(report)
+            if not report.startswith("restored"):
+                failed = True
+                break
+            backup.unlink()
+        if not backups_of(path)[0]:
+            (backup_folder() / f"{backups_of(path)[1]}.path").unlink(missing_ok=True)
     return 1 if failed else 0
 
 
@@ -903,7 +983,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
         return f"SKIP {path}: changed since the scan ({summary})"
 
     seen, kept, lock = set(), None, None
-    encrypting, changes = backup_target() is not None, []
+    encrypting, changes, occurrences = backup_target() is not None, [], Counter()
+    rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
     check_json = path.suffix in (".jsonl", ".json")
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
@@ -913,8 +994,12 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
                     seen.update(present)
                     if out:
                         out.write(new)
-                        if encrypting and new != held:
-                            changes.append((held, new))
+                        if encrypting:
+                            digest = hashlib.sha256(new).digest()
+                            if new != held:
+                                changes.append(stretch(held, new, occurrences[digest],
+                                                       [(rule_of.get(s, "?"), s) for s in present]))
+                            occurrences[digest] += 1
             except Unclean:
                 if out:
                     out.close()
@@ -1431,6 +1516,7 @@ def sweep():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return 0
+    prune_backups()
     reason = not_redacting()
     if reason:
         print(not_redacting_message(reason), file=sys.stderr)
@@ -1476,12 +1562,6 @@ def sweep():
                 mark.unlink()
         except OSError:
             pass
-    for backup in backup_folder().glob("*.age"):
-        try:
-            if started - backup.stat().st_mtime > BACKUP_DAYS * 86400:
-                backup.unlink()
-        except OSError:
-            pass
     if over or due:
         print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(over) + len(due)} session(s) scanned, "
               f"{failed} failed, {len(again)} to look at again", flush=True)
@@ -1504,8 +1584,9 @@ def main():
                         help="keep each changed line encrypted to this age or SSH public key, or recipients "
                              "file, in the state folder")
     parser.add_argument("--restore", action="store_true",
-                        help="put back the lines encrypted backups hold for these files; needs --identity")
-    parser.add_argument("--identity", metavar="FILE", help="with --restore, the age identity file that opens the backups")
+                        help="put back what the encrypted backups of these files hold; asks for the recovery code")
+    parser.add_argument("--identity", metavar="FILE",
+                        help="with --restore, an age identity file that opens the backups, in place of the code")
     parser.add_argument("--setup", action="store_true",
                         help="turn backups on: make a key, keep its public half, show the recovery code once")
     parser.add_argument("--no-backups", action="store_true", help="redact with no backup from now on")
@@ -1545,8 +1626,8 @@ def main():
         filter_text()
         return
     if args.restore:
-        if not args.identity or not args.targets:
-            parser.error("--restore takes files and --identity FILE")
+        if not args.targets:
+            parser.error("--restore takes the files to restore")
         sys.exit(restore([Path(arg) for arg in args.targets], args.identity))
     if bool(args.targets) == args.all:
         parser.error("give session ids or paths, or --all")

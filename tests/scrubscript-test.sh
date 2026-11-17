@@ -304,9 +304,14 @@ restore
 cp "$tmp/shapes/key.orig" "$tmp/shapes/key.txt" && cp "$tmp/shapes/records.orig" "$tmp/shapes/records.jsonl"
 "$here/scrubscript.py" --apply --backup-to "$to" "$sid" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl" > "$tmp/enc.out"
 readable=0
-for f in "$enc"/*; do if leaks "$f" || grep -q 'redacted' "$f" || [[ $f != *.age ]]; then readable=1; fi; done
-if ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc" | wc -l) -ge 4 && $readable == 0 ]] \
-    && [[ $(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$(ls -d "$enc"/* | head -1)") == 0o600 ]]; then
+# Beside each file's backups is a sidecar that names the file, and holds nothing else.
+for f in "$enc"/*; do
+    if leaks "$f" || grep -q 'redacted' "$f"; then readable=1; fi
+    if [[ $f == *.path ]] && ! [[ $(wc -l < "$f") == 1 && -e $(cat "$f") ]]; then readable=1; fi
+    if [[ $f != *.age && $f != *.path ]]; then readable=1; fi
+done
+if ! leaks "$proj/$sid.jsonl" && [[ $(ls "$enc"/*.age | wc -l) -ge 4 && $readable == 0 ]] \
+    && [[ $(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$(ls -d "$enc"/*.age | head -1)") == 0o600 ]]; then
     pass "a backup to a recipient holds nothing readable"
 else fail "a backup to a recipient holds nothing readable: $(cat "$tmp/enc.out"; ls -l "$enc")"; fi
 files=("$proj/$sid.jsonl" "$proj/$sid/tool-results/out.txt" "$tmp/shapes/key.txt" "$tmp/shapes/records.jsonl")
@@ -539,15 +544,6 @@ SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup-to "$to" "
 if [[ $noage == 4 ]] && grep -q 'not redacting: backups are on, and age' "$tmp/enc-noage.out" && grep -q -- '--no-backups' "$tmp/enc-noage.out" \
     && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "backups on and age missing: nothing is redacted, and the run says why"
 else fail "backups on and age missing: nothing is redacted, and the run says why: exit $noage $(cat "$tmp/enc-noage.out")"; fi
-
-# The sweep removes a backup older than SCRUBSCRIPT_BACKUP_DAYS and keeps a newer one.
-"$here/scrubscript.py" --apply --backup-to "$to" "$sid" > /dev/null
-old_backup=$(ls -d "$enc"/* | head -1)
-aged $((15 * 24 * 60)) "$old_backup"
-"$here/scrubscript.py" --sweep > /dev/null 2>&1
-if [[ ! -e $old_backup && -n $(ls "$enc") ]]; then pass "the sweep removes a backup past its days"
-else fail "the sweep removes a backup past its days: $(ls -l "$enc")"; fi
-rm -rf "$enc" "$tmp/state/sweep"*
 
 # Without gitleaks there is no detection, so a run stops and says what to install.
 nogl=0
