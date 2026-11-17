@@ -46,6 +46,7 @@ jobs:
       - run: tests/scrubscript-test.sh
       - run: tests/session-end-test.sh
       - run: tests/session-start-test.sh
+      - run: tests/backup-test.sh
 
   # One real Claude Code session with the plugin loaded. It needs no login.
   real-session:

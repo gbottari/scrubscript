@@ -18,7 +18,9 @@ export SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
 export SCRUBSCRIPT_REGISTRY="$tmp/registry"
 # Away from the rules file of whoever runs the test.
 export XDG_CONFIG_HOME="$tmp/config"
-unset SCRUBSCRIPT_RULES
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+# As a user who opted out of backups: until a choice is made, no scrub rewrites a file.
+mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
 mkdir -p "$tmp/registry"
 
 sid=11111111-2222-4333-8444-555555555555
@@ -343,7 +345,7 @@ mkdir -p "$XDG_CONFIG_HOME/scrubscript" && cp "$tmp/rules/extra.toml" "$XDG_CONF
 "$here/scrubscript.py" --apply "$tmp/rules/t.jsonl" > "$tmp/rules2.out"
 if grep -qF '"see [redacted] for details"' "$tmp/rules/t.jsonl"; then pass "rules file at the default path is read"
 else fail "rules file at the default path is read: $(cat "$tmp/rules2.out")"; fi
-rm -r "$XDG_CONFIG_HOME/scrubscript"
+rm "$XDG_CONFIG_HOME/scrubscript/rules.toml"
 restore && rm -f "$SCRUBSCRIPT_STATE"
 "$here/scrubscript.py" --all --apply > /dev/null
 status=0
@@ -529,9 +531,14 @@ else fail "the history is restored around a prompt typed since: $(cat "$tmp/enc-
 rm -rf "$hist" "$tmp/paste-cache" "$enc"
 
 restore
-SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup-to "$to" "$sid" > "$tmp/enc-noage.out" 2>&1
-if grep -q 'SKIP .*its original could not be kept' "$tmp/enc-noage.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "a file whose backup cannot be made is not redacted"
-else fail "a file whose backup cannot be made is not redacted: $(cat "$tmp/enc-noage.out")"; fi
+"$here/scrubscript.py" --apply --backup-to "age1notakey" "$sid" > "$tmp/enc-badkey.out" 2>&1
+if grep -q 'SKIP .*its original could not be kept' "$tmp/enc-badkey.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "a file whose backup cannot be made is not redacted"
+else fail "a file whose backup cannot be made is not redacted: $(cat "$tmp/enc-badkey.out")"; fi
+noage=0
+SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply --backup-to "$to" "$sid" > "$tmp/enc-noage.out" 2>&1 || noage=$?
+if [[ $noage == 4 ]] && grep -q 'not redacting: backups are on, and age' "$tmp/enc-noage.out" && grep -q -- '--no-backups' "$tmp/enc-noage.out" \
+    && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "backups on and age missing: nothing is redacted, and the run says why"
+else fail "backups on and age missing: nothing is redacted, and the run says why: exit $noage $(cat "$tmp/enc-noage.out")"; fi
 
 # The sweep removes a backup older than SCRUBSCRIPT_BACKUP_DAYS and keeps a newer one.
 "$here/scrubscript.py" --apply --backup-to "$to" "$sid" > /dev/null

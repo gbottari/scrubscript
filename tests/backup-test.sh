@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Tests the choice about backups. Until the user runs --setup or --no-backups, no scrub
+# rewrites a file and each session start says so; a dry run and --filter still work.
+# --setup keeps only the public key and shows the recovery code once, on a terminal;
+# both commands refuse to run without one or inside Claude Code, and both scrub what
+# ended while no choice was made. A set-up install whose age is gone redacts nothing.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd); fail=0
+tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/projects/-x" "$tmp/registry"
+# A fake user manager: the probe (--scope) fails, so scrubs run uncapped in the
+# foreground and schedules run as detached processes; any other call is recorded.
+cat > "$tmp/bin/systemd-run" <<EOF
+#!/bin/sh
+case " \$* " in *" --scope "*) exit 1 ;; esac
+printf '%s\n' "\$@" > "$tmp/args"
+EOF
+chmod +x "$tmp/bin/systemd-run"
+export PATH="$tmp/bin:$PATH" SCRUBSCRIPT_HOOK_LOG="$tmp/log" SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
+export SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config" SCRUBSCRIPT_PROJECTS="$tmp/projects"
+export SCRUBSCRIPT_DELAY_SECONDS=600
+unset SCRUBSCRIPT_RULES SCRUBSCRIPT_QUIET_MINUTES SCRUBSCRIPT_SWEEP_MINUTES SCRUBSCRIPT_BACKUP_TO CLAUDECODE
+choice="$tmp/config/scrubscript"
+
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+# The token is joined from two pieces so this file holds no credential-shaped literal.
+token="gh""p_R4nD0mT0k3nB0dyZ7xQ2mN6pL5vK3wJ8cYtH"
+sid() { printf '%s-2222-4333-8444-555555555555' "$1"; }
+file() { printf '%s/projects/-x/%s.jsonl' "$tmp" "$(sid "$1")"; }
+aged() { python3 -c 'import os, sys, time
+t = time.time() - 60 * float(sys.argv[1])
+for path in sys.argv[2:]: os.utime(path, (t, t))' "$@"; }
+# A session's transcript holding the token, last written that many minutes ago.
+session() { printf '{"m":"token %s"}\n' "$token" > "$(file "$1")"; aged "$2" "$(file "$1")"; }
+leaks() { grep -qF "$token" "$(file "$1")"; }
+payload() { printf '{"session_id":"%s","source":"startup","reason":"other","transcript_path":"%s"}' "$(sid "$1")" "$(file "$1")"; }
+# Runs a command on a terminal of its own.
+at_terminal() { python3 "$here/tests/at-terminal.py" "$@"; }
+
+# No choice made: --apply rewrites nothing and names both ways out.
+session 11111111 120
+cp "$(file 11111111)" "$tmp/orig.jsonl"
+rc=0; "$here/scrubscript.py" --apply --ended "$(sid 11111111)" > "$tmp/apply.out" 2>&1 || rc=$?
+if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && grep -q -- '--setup' "$tmp/apply.out" \
+    && grep -q -- '--no-backups' "$tmp/apply.out"; then ok "no choice: --apply rewrites nothing and names both commands"
+else bad "no choice: --apply rewrites nothing and names both commands: exit $rc $(cat "$tmp/apply.out")"; fi
+rc=0; "$here/scrubscript.py" --all --apply > "$tmp/all.out" 2>&1 || rc=$?
+[ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && ok "no choice: --all --apply rewrites nothing" \
+    || bad "no choice: --all --apply rewrites nothing: exit $rc $(cat "$tmp/all.out")"
+"$here/scrubscript.py" --ended "$(sid 11111111)" > "$tmp/dry.out" 2>&1
+grep -q 'would redact 1 secret' "$tmp/dry.out" && ok "no choice: a dry run still reports" || bad "no choice: a dry run still reports: $(cat "$tmp/dry.out")"
+filtered=$(printf 'token %s' "$token" | "$here/scrubscript.py" --filter)
+[ "$filtered" = "token [redacted]" ] && ok "no choice: --filter still redacts" || bad "no choice: --filter still redacts: $filtered"
+
+# No choice made: a session end schedules nothing, and a session start says why, once.
+printf '%s' "$(payload 11111111)" | "$here/scrubscript.py" --session-end
+[ ! -e "$tmp/args" ] && ! ls "$tmp/state/pending/"* > /dev/null 2>&1 \
+    && grep -q "SessionEnd .*not scheduled (no choice about backups made)" "$tmp/log" \
+    && ok "no choice: a session end schedules nothing" || bad "no choice: a session end schedules nothing: $(cat "$tmp/log")"
+said=$(printf '%s' "$(payload 22222222)" | "$here/scrubscript.py" --session-start); rc=$?
+if [ $rc = 0 ] && printf '%s' "$said" | python3 -c 'import json, sys
+said = json.load(sys.stdin)
+assert list(said) == ["systemMessage"], said
+text = said["systemMessage"]
+assert "not redacting" in text and "--setup" in text and "--no-backups" in text, text'; then
+    ok "no choice: a session start shows one notice naming both commands"
+else bad "no choice: a session start shows one notice naming both commands: exit $rc $said"; fi
+[ -e "$tmp/state/waiting-since" ] && ok "no choice: the first hook marks when the wait began" || bad "no choice: the first hook marks when the wait began"
+
+# Both commands refuse to run without a terminal, and inside Claude Code.
+for flag in --setup --no-backups; do
+    rc=0; "$here/scrubscript.py" $flag < /dev/null > "$tmp/refused.out" 2>&1 || rc=$?
+    [ $rc != 0 ] && grep -q 'in a terminal and outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
+        && ok "$flag refuses without a terminal" || bad "$flag refuses without a terminal: exit $rc $(cat "$tmp/refused.out")"
+    rc=0; CLAUDECODE=1 at_terminal "$here/scrubscript.py" $flag > "$tmp/refused.out" 2>&1 || rc=$?
+    [ $rc != 0 ] && grep -q 'outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
+        && ok "$flag refuses inside Claude Code" || bad "$flag refuses inside Claude Code: exit $rc $(cat "$tmp/refused.out")"
+done
+
+# Without age, setup fails, names the install command and records no choice.
+rc=0; SCRUBSCRIPT_AGE="$tmp/no-age" PATH="$tmp/bin:/usr/bin:/bin" at_terminal "$here/scrubscript.py" --setup > "$tmp/noage.out" 2>&1 || rc=$?
+if [ $rc != 0 ] && grep -q 'age is not installed' "$tmp/noage.out" && grep -qE 'Install it \((sudo|brew|see)' "$tmp/noage.out" \
+    && [ ! -e "$choice/backup-recipients.txt" ] && [ ! -e "$choice/no-backups" ]; then
+    ok "setup without age fails, says how to install it, and records no choice"
+else bad "setup without age fails, says how to install it, and records no choice: exit $rc $(cat "$tmp/noage.out")"; fi
+# An age that seals nothing: setup reports no success until a backup can be made and opened.
+printf '#!/bin/sh\ncat > /dev/null\n' > "$tmp/broken-age" && chmod +x "$tmp/broken-age"
+rc=0; SCRUBSCRIPT_AGE="$tmp/broken-age" at_terminal "$here/scrubscript.py" --setup > "$tmp/broken.out" 2>&1 || rc=$?
+if [ $rc != 0 ] && grep -q 'could not make and open a test backup' "$tmp/broken.out" && ! grep -q 'AGE-SECRET-KEY' "$tmp/broken.out" \
+    && [ ! -e "$choice/backup-recipients.txt" ]; then ok "setup whose test backup cannot be opened records no choice"
+else bad "setup whose test backup cannot be opened records no choice: exit $rc $(cat "$tmp/broken.out")"; fi
+
+# Setup catches up: a session that ended four days ago, after the wait began five days
+# ago, and one last written half a day before the wait began.
+aged $((5 * 1440)) "$tmp/state/waiting-since"
+session 33333333 $((4 * 1440)); session 44444444 $((5 * 1440 + 720))
+# What setup prints is kept in a variable: the code must be in no file.
+rc=0; said=$(at_terminal --answer 'Press Enter' '' -- "$here/scrubscript.py" --setup 2>&1) || rc=$?
+code=$(printf '%s' "$said" | grep -o 'AGE-SECRET-KEY-1[0-9A-Z]*' | head -1)
+if [ $rc = 0 ] && [ -n "$code" ] && grep -q '^age1' "$choice/backup-recipients.txt" \
+    && ! grep -rqF "$code" "$tmp" && ! grep -q 'SECRET' "$choice/backup-recipients.txt"; then
+    ok "setup keeps only the public key, and the recovery code is in no file"
+else bad "setup keeps only the public key, and the recovery code is in no file: exit $rc $said"; fi
+if ! leaks 11111111 && ! leaks 33333333 && ! leaks 44444444 && [ ! -e "$tmp/state/waiting-since" ]; then
+    ok "setup scrubs every session that ended while no choice was made"
+else bad "setup scrubs every session that ended while no choice was made"; fi
+[ -n "$(ls "$tmp/state/backups/"*.age 2> /dev/null)" ] && ok "and backs each change up" || bad "and backs each change up"
+
+# With the choice made, a session start shows nothing.
+said=$(printf '%s' "$(payload 22222222)" | "$here/scrubscript.py" --session-start)
+[ -z "$said" ] && ok "with a choice made, a session start shows nothing" || bad "with a choice made, a session start shows nothing: $said"
+
+# Set up, and then age is removed: a session end redacts nothing, and the next session
+# start says why.
+session 55555555 0; rm -f "$tmp/args"
+printf '%s' "$(payload 55555555)" | SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --session-end
+said=$(printf '%s' "$(payload 66666666)" | SCRUBSCRIPT_AGE="$tmp/no-age" SCRUBSCRIPT_SWEEP_MINUTES=0 "$here/scrubscript.py" --session-start)
+if [ ! -e "$tmp/args" ] && leaks 55555555 && grep -q 'not scheduled (backups are on and age is not installed)' "$tmp/log" \
+    && printf '%s' "$said" | grep -q 'age, which encrypts them, is not installed'; then
+    ok "age removed after setup: nothing is redacted, and the notice says why"
+else bad "age removed after setup: nothing is redacted, and the notice says why: $said"; fi
+
+# Opting out scrubs what is waiting, with no backup.
+rm -rf "$tmp/state/backups"
+SCRUBSCRIPT_QUIET_MINUTES=0 at_terminal "$here/scrubscript.py" --no-backups > "$tmp/optout.out" 2>&1; rc=$?
+if [ $rc = 0 ] && ! leaks 55555555 && [ -e "$choice/no-backups" ] && [ ! -e "$choice/backup-recipients.txt" ] \
+    && [ ! -e "$tmp/state/backups" ]; then ok "opting out scrubs what was waiting, and keeps no backup"
+else bad "opting out scrubs what was waiting, and keeps no backup: exit $rc $(cat "$tmp/optout.out")"; fi
+
+[ $fail = 0 ] && echo "all passed" || exit 1

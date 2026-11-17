@@ -88,6 +88,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -158,6 +159,15 @@ regexTarget = "secret"
 regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
 """
 DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
+# The choice about backups sits beside the rules file. The public half of the key the
+# backups are encrypted to, written by --setup; or the mark --no-backups leaves. With
+# neither, and no key in SCRUBSCRIPT_BACKUP_TO, no choice was made and nothing is rewritten.
+RECIPIENTS = DEFAULT_RULES.parent / "backup-recipients.txt"
+NO_BACKUPS = DEFAULT_RULES.parent / "no-backups"
+# When a hook first found no choice made: the catch-up sweep looks back from here.
+WAITING = STATE.parent / "waiting-since"
+# Exit status of a scrub refused because no choice was made, or no backup can be.
+NOT_REDACTING = 4
 
 
 def gitleaks_config():
@@ -633,6 +643,146 @@ def age():
     return shutil.which(os.environ.get("SCRUBSCRIPT_AGE", "age"))
 
 
+def age_keygen():
+    """The age-keygen beside the age binary, or the one on PATH, or None."""
+    binary = age()
+    beside = Path(binary).with_name("age-keygen") if binary else None
+    return str(beside) if beside and os.access(beside, os.X_OK) else shutil.which("age-keygen")
+
+
+def age_install_hint():
+    """The command that installs age on this platform."""
+    if sys.platform == "darwin":
+        return "brew install age"
+    for manager, command in (("apt-get", "sudo apt install age"), ("pacman", "sudo pacman -S age"),
+                             ("dnf", "sudo dnf install age"), ("zypper", "sudo zypper install age"),
+                             ("apk", "sudo apk add age"), ("brew", "brew install age")):
+        if shutil.which(manager):
+            return command
+    return "see https://github.com/FiloSottile/age#installation"
+
+
+def backup_target():
+    """What each backup is encrypted to: a key in SCRUBSCRIPT_BACKUP_TO, the file --setup wrote, or None."""
+    named = os.environ.get("SCRUBSCRIPT_BACKUP_TO")
+    if named:
+        return named
+    return str(RECIPIENTS) if RECIPIENTS.is_file() else None
+
+
+def not_redacting():
+    """Why no scrub may rewrite a file, or None: no choice about backups, or a backup that cannot be made."""
+    if backup_target() is None:
+        return None if NO_BACKUPS.exists() else "no choice"
+    return None if age() else "no age"
+
+
+def own_command():
+    """How the user runs this script: the installed command, or the plugin's own file."""
+    if Path(sys.argv[0]).name == "scrubscript":
+        return "scrubscript"
+    return f"python3 {shlex.quote(os.path.abspath(__file__))}"
+
+
+def not_redacting_message(reason):
+    """What to tell the user about a refusal, with the command for each way out."""
+    cmd = own_command()
+    if reason == "no choice":
+        return (f"scrubscript is not redacting until you choose about backups. In a terminal, run "
+                f"`{cmd} --setup` to keep an undo for every redaction, opened by a recovery code, or "
+                f"`{cmd} --no-backups` to redact with no undo.")
+    return (f"scrubscript is not redacting: backups are on, and age, which encrypts them, is not "
+            f"installed. Install it ({age_install_hint()}), or run `{cmd} --no-backups` in a terminal "
+            "to redact with no undo.")
+
+
+def refuse_outside_terminal(flag, why):
+    """Exit unless a person runs this at a terminal of their own, outside Claude Code."""
+    if os.environ.get("CLAUDECODE") or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit(f"scrubscript: run {flag} yourself, in a terminal and outside Claude Code: {why}.")
+
+
+def mark_waiting():
+    """Note when a hook first found no choice made, so the choice can catch up from there."""
+    try:
+        WAITING.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(WAITING, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        pass
+
+
+def write_choice(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.tmp")
+    partial.write_text(text)
+    os.replace(partial, path)
+
+
+def setup():
+    """--setup: make a key pair, keep the public half, show the secret half once as the recovery code.
+
+    The secret key comes from age-keygen through a pipe and goes nowhere but the
+    terminal. A backup is encrypted to the public half and opened with that key, and only
+    once that works is the choice recorded.
+    """
+    refuse_outside_terminal("--setup", "the recovery code it shows would otherwise be written to a "
+                            "session's transcript and sent to the model")
+    binary, keygen = age(), age_keygen()
+    if not binary or not keygen:
+        sys.exit(f"scrubscript: age is not installed, and it encrypts the backups. Install it "
+                 f"({age_install_hint()}), then run --setup again. Nothing was changed.")
+    made = subprocess.run([keygen], capture_output=True)
+    secret = next((line for line in made.stdout.decode(errors="replace").splitlines()
+                   if line.startswith("AGE-SECRET-KEY-")), None)
+    if made.returncode != 0 or not secret:
+        sys.exit(f"scrubscript: age-keygen failed: {made.stderr.decode(errors='replace').strip()}")
+    public = subprocess.run([keygen, "-y"], input=f"{secret}\n".encode(), capture_output=True)
+    recipient = public.stdout.decode().strip()
+    # A backup made and opened before anything is recorded: the choice must work.
+    with tempfile.TemporaryDirectory(prefix="scrubscript-setup-") as workdir:
+        sealed = Path(workdir) / "probe.age"
+        with open(sealed, "wb") as dst:
+            made = subprocess.run([binary, "-r", recipient], input=b"probe", stdout=dst, stderr=subprocess.PIPE)
+        opened = subprocess.run([binary, "--decrypt", "-i", "-", str(sealed)], input=f"{secret}\n".encode(),
+                                capture_output=True)
+    if public.returncode != 0 or made.returncode != 0 or opened.stdout != b"probe":
+        sys.exit("scrubscript: age could not make and open a test backup, so backups were not set up: "
+                 f"{(made.stderr or opened.stderr).decode(errors='replace').strip()}")
+    again = RECIPIENTS.is_file()
+    write_choice(RECIPIENTS, "# The public key scrubscript encrypts its backups to. Its secret half is the\n"
+                 "# recovery code --setup showed once; it is kept nowhere on this machine.\n" + recipient + "\n")
+    NO_BACKUPS.unlink(missing_ok=True)
+    print("Backups are on. This is your recovery code. It is shown this once and kept nowhere on this machine:\n")
+    print(f"    {secret}\n")
+    print("Save it now, in a password manager. It is the only way to open a backup: --restore asks for it.\n"
+          "Never paste it into a Claude Code session, where it would be written to the transcript.")
+    if again:
+        print("Backups made before this keep needing the recovery code you had then; this one opens the "
+              "backups made from now on.")
+    if os.environ.get("SCRUBSCRIPT_BACKUP_TO"):
+        print("SCRUBSCRIPT_BACKUP_TO is set, and backups go to the key it names until you unset it.")
+    input("\nPress Enter once the code is saved. ")
+    return catch_up()
+
+
+def no_backups():
+    """--no-backups: redact with no backup from now on. --setup turns backups on again."""
+    refuse_outside_terminal("--no-backups", "turning backups off is a choice only you can make")
+    write_choice(NO_BACKUPS, "Made by scrubscript --no-backups: redactions are made with no backup.\n"
+                 "Run scrubscript --setup to keep an undo for each one again.\n")
+    RECIPIENTS.unlink(missing_ok=True)
+    print("Backups are off: scrubscript redacts with no undo from now on. Run --setup to turn them on.")
+    if os.environ.get("SCRUBSCRIPT_BACKUP_TO"):
+        print("SCRUBSCRIPT_BACKUP_TO is set, and backups still go to the key it names until you unset it.")
+    return catch_up()
+
+
+def catch_up():
+    """Scrub the sessions that ended while no choice was made: a sweep, here and now."""
+    print("Scrubbing the sessions that ended in the meantime...", flush=True)
+    return sweep()
+
+
 def keep_changes(path, changes):
     """Encrypt the lines a rewrite is about to change, each beside what replaces it; returns the backup.
 
@@ -640,7 +790,7 @@ def keep_changes(path, changes):
     this machine can write it and only the holder of the secret key can read it. The
     lines reach age on its standard input: no readable copy of them touches the disk.
     """
-    recipient = os.environ["SCRUBSCRIPT_BACKUP_TO"]
+    recipient = backup_target()
     binary = age()
     if not binary:
         raise OSError("age is not installed, and it encrypts the backup")
@@ -753,7 +903,7 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
         return f"SKIP {path}: changed since the scan ({summary})"
 
     seen, kept, lock = set(), None, None
-    encrypting, changes = bool(os.environ.get("SCRUBSCRIPT_BACKUP_TO")), []
+    encrypting, changes = backup_target() is not None, []
     check_json = path.suffix in (".jsonl", ".json")
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
@@ -903,13 +1053,14 @@ def doctor():
         report("ok", f"your rules: {rules}" if rules.is_file()
                else f"no rules file at {rules}; the stock rules apply")
 
-    recipient = os.environ.get("SCRUBSCRIPT_BACKUP_TO")
-    if recipient and not age():
-        report("FAIL", "SCRUBSCRIPT_BACKUP_TO is set and age is not installed: a file whose backup "
-               "cannot be made is not redacted. Install age, or name its binary in SCRUBSCRIPT_AGE")
-    elif recipient:
-        report("ok", f"each redacted line is kept encrypted to {recipient[:16]}… in {backup_folder()}, "
-               f"for {BACKUP_DAYS:g} days")
+    reason, target = not_redacting(), backup_target()
+    if reason:
+        report("FAIL", not_redacting_message(reason))
+    elif target:
+        report("ok", f"each redaction is kept encrypted to {target if target == str(RECIPIENTS) else target[:16] + '…'}, "
+               f"in {backup_folder()}")
+    else:
+        report("ok", f"backups are off ({NO_BACKUPS}): redactions cannot be undone")
 
     if PROJECTS.is_dir():
         report("ok", f"{sum(1 for _ in session_ids())} session(s) under {PROJECTS}")
@@ -1019,7 +1170,9 @@ def start_apart(name, args, projects, delay):
         return why is None, why or "detached process"
     # --setenv=HOME: a unit gets the user manager's HOME, which is not this one when a
     # second Claude Code install runs under a HOME of its own.
-    settings = ["--setenv=HOME"] + [
+    # The XDG folders too: the choice about backups and the rules are found through them.
+    settings = ["--setenv=HOME"] + [f"--setenv={key}" for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")
+                                    if os.environ.get(key)] + [
         f"--setenv={key}={value}" for key, value in sorted(env.items()) if key.startswith("SCRUBSCRIPT_")]
     # AccuracySec: a timer may fire up to a minute late by default, far past the delay.
     timer = [f"--on-active={delay}s", "--timer-property=AccuracySec=1s"] if delay else []
@@ -1038,6 +1191,10 @@ def schedule(sid, projects):
     """Start a scrub of one ended session after the delay; returns what was done."""
     if not gitleaks():
         return "not scheduled (gitleaks is not installed)"
+    reason = not_redacting()
+    if reason:
+        return "not scheduled (" + ("no choice about backups made" if reason == "no choice"
+                                    else "backups are on and age is not installed") + ")"
     started, note = start_apart(sid, ["--apply", "--ended", sid], projects, DELAY_SECONDS)
     if not started:
         return f"not scheduled ({note})"
@@ -1082,6 +1239,8 @@ def session_end():
             sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
         else:
             sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
+        if not_redacting() == "no choice":
+            mark_waiting()
     except Exception as error:  # noqa: BLE001 - see the docstring
         result = f"failed: {error}"
     log_hook("SessionEnd", f"reason={reason}", sid, result)
@@ -1143,10 +1302,12 @@ def session_start():
     """The SessionStart hook: note the session as started, and start a sweep when one is due.
 
     The sweep is what reaches a session that ended with no SessionEnd hook run, by a
-    crash or a kill. Nothing here may fail the hook or print: a SessionStart hook's
-    output goes into the session's context.
+    crash or a kill. Nothing here may fail the hook. Its output is a systemMessage or
+    nothing: Claude Code shows that to the user and keeps it out of the model's context,
+    where any other output of a SessionStart hook would go. It says so while no scrub
+    may rewrite a file, and why.
     """
-    sid, source, result = "?", "?", None
+    sid, source, result, notice = "?", "?", None, None
     try:
         HOOK_LOG.parent.mkdir(parents=True, exist_ok=True)
         payload = hook_payload()
@@ -1158,14 +1319,23 @@ def session_start():
             (STARTED / sid).write_text(str(claude_process(sid) or ""))
         transcript = payload.get("transcript_path")
         projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
+        reason = not_redacting()
+        if reason:
+            if reason == "no choice":
+                mark_waiting()
+            notice = not_redacting_message(reason)
+            result = "not redacting (" + ("no choice about backups made" if reason == "no choice"
+                                          else "backups are on and age is not installed") + ")"
         # Without gitleaks there is nothing to start; --session-end logs that.
-        if projects.is_dir() and gitleaks() and sweep_is_due():
+        elif projects.is_dir() and gitleaks() and sweep_is_due():
             started, note = start_apart("sweep", ["--sweep"], projects, 0)
             result = "sweep started" + (f" ({note})" if note else "") if started else f"no sweep ({note})"
     except Exception as error:  # noqa: BLE001 - see the docstring
         result = f"failed: {error}"
     if result:
         log_hook("SessionStart", f"source={source}", sid, result)
+    if notice:
+        print(json.dumps({"systemMessage": notice}))
 
 
 def scope_prefix():
@@ -1249,6 +1419,11 @@ def sweep():
     is the sweep's own, one per projects folder and apart from the full scrub's, so a
     new gitleaks build does not stop the sweeps. One sweep runs at a time; a second
     one leaves at once.
+
+    While no scrub may rewrite a file, a sweep scrubs nothing and keeps its record as it
+    was, so the first sweep after the choice reaches every session that ended meanwhile.
+    A hook that found no choice made left a mark of when, and the sweep looks back to a
+    day before it, however long ago that was.
     """
     STATE.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(STATE.parent / "sweep.lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -1256,6 +1431,10 @@ def sweep():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return 0
+    reason = not_redacting()
+    if reason:
+        print(not_redacting_message(reason), file=sys.stderr)
+        return NOT_REDACTING
     started = time.time()
     folder = hashlib.sha256(str(PROJECTS.resolve()).encode()).hexdigest()[:12]
     record = STATE.parent / f"sweep-{folder}.json"
@@ -1264,6 +1443,11 @@ def sweep():
         since, kept = float(state["since"]), set(state["rescan"])
     except (OSError, ValueError, KeyError, TypeError):
         since, kept = started - FIRST_SWEEP_SECONDS, set()
+    try:
+        waited = WAITING.stat().st_mtime
+        since = min(since, waited - FIRST_SWEEP_SECONDS)
+    except OSError:
+        waited = None
     newest = newest_by_session()
     over, due, recent = [], [], set()
     for sid in session_ids():
@@ -1284,6 +1468,8 @@ def sweep():
     partial = record.with_suffix(".tmp")
     partial.write_text(json.dumps({"since": started, "rescan": sorted(again)}, indent=2) + "\n")
     os.replace(partial, record)
+    if waited is not None:
+        WAITING.unlink(missing_ok=True)
     for mark in STARTED.glob("*"):
         try:
             if started - mark.stat().st_mtime > QUIET_SECONDS:
@@ -1320,6 +1506,9 @@ def main():
     parser.add_argument("--restore", action="store_true",
                         help="put back the lines encrypted backups hold for these files; needs --identity")
     parser.add_argument("--identity", metavar="FILE", help="with --restore, the age identity file that opens the backups")
+    parser.add_argument("--setup", action="store_true",
+                        help="turn backups on: make a key, keep its public half, show the recovery code once")
+    parser.add_argument("--no-backups", action="store_true", help="redact with no backup from now on")
     parser.add_argument("--filter", action="store_true",
                         help="print standard input with its secrets redacted, for text not yet in a transcript")
     parser.add_argument("--session-end", action="store_true",
@@ -1346,6 +1535,10 @@ def main():
         sys.exit(status())
     if args.doctor:
         sys.exit(doctor())
+    if args.setup:
+        sys.exit(setup())
+    if args.no_backups:
+        sys.exit(no_backups())
     if args.sweep:
         sys.exit(sweep())
     if args.filter:
@@ -1357,6 +1550,10 @@ def main():
         sys.exit(restore([Path(arg) for arg in args.targets], args.identity))
     if bool(args.targets) == args.all:
         parser.error("give session ids or paths, or --all")
+    reason = args.apply and not_redacting()
+    if reason:
+        print(not_redacting_message(reason), file=sys.stderr)
+        sys.exit(NOT_REDACTING)
 
     if args.all:
         sys.exit(run_all(args.apply, args.full))
