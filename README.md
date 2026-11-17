@@ -15,7 +15,7 @@
 
 Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. They stay on disk after the session is over, where anything that reads your home folder reads them too: a backup, a sync client, a search index, the next tool you install.
 
-**Every change scrubscript makes to a file can be undone** by whoever holds your recovery code. Before it rewrites a file it keeps what it is about to replace, encrypted to a key whose secret half is that code, and nothing on your machine can open it without the code. [What this does not cover](#what-cannot-be-undone), and [the test that holds it to the claim](tests/restore-test.sh).
+**Every change scrubscript makes to a file can be undone** by whoever holds your recovery code. Before it rewrites a file it keeps what it is about to replace, encrypted to a key whose secret half is that code, and nothing on your machine can open it without the code. [What this does not cover](#what-cannot-be-undone).
 
 scrubscript is a pair of Claude Code hooks. A few seconds after a session ends it scans that session's transcript, tool results, subagents and prompt history with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
 
