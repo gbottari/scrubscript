@@ -26,7 +26,15 @@ code=$(at_terminal --answer 'Press Enter' '' -- "$here/scrubscript.py" --setup 2
 sid=11111111-2222-4333-8444-555555555555
 transcript="$tmp/claude/projects/-x/$sid.jsonl"
 token=$(python3 -c 'import hashlib, os; print("gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36])')
-hash=$(python3 -c 'import hashlib, os; print(hashlib.sha1(os.urandom(8)).hexdigest())')
+# A random hex value, redrawn until it and its first 32 characters clear the entropy
+# gitleaks' generic rule asks for (3.5 bits a character), so every run finds them.
+hex40() { python3 -c 'import collections, hashlib, math, os
+def bits(s): return -sum(n / len(s) * math.log2(n / len(s)) for n in collections.Counter(s).values())
+while True:
+    h = hashlib.sha1(os.urandom(8)).hexdigest()
+    if min(bits(h), bits(h[:32])) > 3.7: break
+print(h)'; }
+hash=$(hex40)
 printf '{"m":"token %s"}\n{"m":"build_hash_key = %s"}\n' "$token" "$hash" > "$transcript"
 "$here/scrubscript.py" --apply --ended "$sid" > "$tmp/scrub.out" 2>&1
 ! grep -qF -e "$token" -e "$hash" "$transcript" && ok "the scrub redacts the token and the hash" \
@@ -91,7 +99,7 @@ else bad "a restore without a terminal keeps nothing, and says the values go at 
 
 # A kept value is not cut into by another finding: here gitleaks also reports its first
 # 32 characters, found in another field, which is redacted there and only there.
-long=$(python3 -c 'import hashlib, os; print(hashlib.sha1(os.urandom(8)).hexdigest())')
+long=$(hex40)
 python3 -c 'import hashlib, json, sys
 open(sys.argv[1], "a").write(json.dumps({"rule": "generic-api-key", "starts": sys.argv[2][:4],
                                          "sha256": hashlib.sha256(sys.argv[2].encode()).hexdigest()}) + "\n")' "$kept" "$long"
@@ -104,6 +112,11 @@ printf '%s\n' "$line" > "$tmp/inside.jsonl"
 "$here/scrubscript.py" --apply "$tmp/inside.jsonl" > "$tmp/inside.out" 2>&1
 [ "$(cat "$tmp/inside.jsonl")" = "$want" ] && ok "and so does a scrub of a file" \
     || bad "and so does a scrub of a file: $(cat "$tmp/inside.jsonl" "$tmp/inside.out")"
+
+# The same holds for a bare copy of the kept value, which gitleaks does not report.
+out=$(printf 'commit %s built\napi_key=%s' "$long" "${long:0:32}" | "$here/scrubscript.py" --filter)
+[ "$out" = "$(printf 'commit %s built\napi_key=[redacted]' "$long")" ] \
+    && ok "a bare copy of a kept value is left whole too" || bad "a bare copy of a kept value is left whole too: $out"
 
 # A restore stopped at the keep prompt leaves no mark that would keep scrubs away, and
 # still queues the file for the next sweep.

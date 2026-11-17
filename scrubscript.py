@@ -504,18 +504,49 @@ def replace_outside(line, secrets, guarded):
     return line
 
 
+# What ends a word around a secret: a kept value that gitleaks did not report is found
+# as the whole word a shorter secret sits in.
+WORD_END = frozenset(b" \t\r\n\"'`,;()[]{}<>\\")
+
+
+def word_around(line, a, b):
+    while a > 0 and line[a - 1] not in WORD_END:
+        a -= 1
+    while b < len(line) and line[b] not in WORD_END:
+        b += 1
+    return a, b
+
+
+def guarded_spans(line, secrets, kept):
+    """Where kept values stand in the line, so no secret is cut out of them.
+
+    kept is (the kept values gitleaks reported in this scan, the digests of every
+    kept value). A kept value it did not report is found as the word around an
+    occurrence of a secret, when that word's digest is a kept one.
+    """
+    values, digests = kept
+    guarded = [span for value in values for span in spans_of(line, value)]
+    if digests:
+        for secret in secrets:
+            for a, b in spans_of(line, trimmed(secret)):
+                x, y = word_around(line, a, b)
+                if (x, y) != (a, b) and digest_of(line[x:y]) in digests:
+                    guarded.append((x, y))
+    return guarded
+
+
 def left_in(line, secrets, kept):
     """Whether a secret is still in the line anywhere but inside a kept value."""
-    guarded = [span for value in kept for span in spans_of(line, value)]
+    guarded = guarded_spans(line, secrets, kept)
     return any(outside(spans_of(line, trimmed(s)), guarded) for s in secrets)
 
 
-def redact_line(line, secrets, check_json, kept=()):
+def redact_line(line, secrets, check_json, kept=((), frozenset())):
     """(new line, secrets found on it, or None when it cannot be redacted cleanly).
 
     A kept value's occurrences are guarded: a shorter secret inside one is not cut out of it.
     """
-    guarded = [span for value in kept for span in spans_of(line, value)]
+    guarded = guarded_spans(line, secrets, kept)
     present = [s for s in secrets if outside(spans_of(line, trimmed(s)), guarded)]
     if not present:
         return line, present
@@ -677,7 +708,7 @@ def redacted(lines, findings, check_json):
     is JSON as it stands. A match that runs over lines comes back as one line in plain
     text. Raises Unclean for a line that cannot be redacted cleanly.
     """
-    kept = sorted({f["Secret"].encode() for f in findings if f.get("Kept")}, key=len, reverse=True)
+    kept = (sorted({f["Secret"].encode() for f in findings if f.get("Kept")}, key=len, reverse=True), kept_digests())
     findings = unkept(findings)
     secrets = sorted({s for f in findings if len(s := f["Secret"].encode()) >= MIN_SECRET_LEN}, key=len, reverse=True)
     by_line, spanning = defaultdict(set), {}
