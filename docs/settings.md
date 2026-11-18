@@ -1,0 +1,14 @@
+# Settings
+
+Each is an environment variable.
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `SCRUBSCRIPT_DELAY_SECONDS` | `5` | How long after a session ends its scrub starts |
+| `SCRUBSCRIPT_SWEEP_MINUTES` | `10` | The least time between two sweeps started by sessions starting |
+| `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it, or for a sweep that does not know its process |
+| `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
+| `SCRUBSCRIPT_AGE` | `age` | The age binary |
+| `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
+| `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
+| `SCRUBSCRIPT_PROJECTS` | `projects` under `~/.claude`, or under `CLAUDE_CONFIG_DIR` | Where the transcripts are |
