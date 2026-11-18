@@ -10,10 +10,6 @@
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue" alt="Platforms: Linux, macOS"/>
 </p>
 
-<p align="center">
-  <a href="#-install">Install</a> · <a href="#-where-it-fits">Where it fits</a> · <a href="#-use">Use</a> · <a href="#-limits">Limits</a> · <a href="#-how-it-works">How it works</a>
-</p>
-
 Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. They stay on disk after the session is over, where anything that reads your home folder reads them too: a backup, a sync client, a search index, the next tool you install.
 
 **Every change scrubscript makes to a file can be undone** by whoever holds your recovery code. Before it rewrites a file it keeps what it is about to replace, encrypted to a key whose secret half is that code, and nothing on your machine can open it without the code. [What this does not cover](#what-cannot-be-undone).
@@ -112,6 +108,8 @@ scrubscript --restore path/to/file   # put back what scrubscript redacted there;
 
 Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over and drops that wait, while a session a running process still names is skipped either way. The first `--all --apply` over a long history takes a while, because each session is scanned on its own. After that, `--all` is incremental.
 
+Each setting, such as the scrub's delay or the gitleaks binary, is an environment variable: see [docs/settings.md](docs/settings.md).
+
 ### Live redaction
 
 By default a secret sits in the transcript until the session ends. With the plugin's option **Redact as text comes in** turned on, in `/config`, a secret is replaced before it is stored and before the model reads it:
@@ -181,71 +179,17 @@ A lost recovery code cannot be replaced, and the backups made for it stay closed
 
 ## ⚙️ How it works
 
-```mermaid
-flowchart TD
-  ended[Session ends] --> endhook[SessionEnd hook schedules a scrub]
-  endhook --> wait[Wait 5 s]
-  started[Session starts] --> starthook[SessionStart hook starts a sweep]
-  starthook --> missed[Sessions that ended without their hook]
-  wait --> inuse{Still in use?}
-  missed --> inuse
-  inuse -- yes --> later[Left for the next sweep]
-  inuse -- no --> scan[Scan with gitleaks]
-  scan --> redact[Redact each secret]
-  redact --> again{New secret in the rewritten files?}
-  again -- yes, up to 3 passes --> redact
-  again -- no --> done[Done]
-```
+### The scrub at the end of a session
 
-The `SessionEnd` hook, `scrubscript --session-end`, reads the hook's JSON payload on stdin: `session_id`, `transcript_path` and `reason`. Claude Code gives it about 1.5 seconds, far too little for a scan, so it schedules one and returns. Each scrub then goes through five steps:
+1. When a session ends, Claude Code runs the `SessionEnd` hook, `scrubscript --session-end`. A hook has to return quickly, so it schedules a scrub and returns.
+2. Five seconds later the scrub checks that no process still uses the session, such as one you resumed straight away. A session still in use is left for the next sweep.
+3. gitleaks scans the session's transcript and everything beside it: tool results, subagents, the session's prompts in the prompt history and the pastes they name, its debug log, and the copies of the files it edited.
+4. Each secret is replaced with `[redacted]`. Every edited JSONL line still parses, the file is written through a temporary file and a rename, and its modification time is kept. A file Claude Code writes to during the scrub is skipped, so none of its writes is lost.
 
-1. **Wait.** The scrub starts after `SCRUBSCRIPT_DELAY_SECONDS`, 5 by default, so Claude Code can finish writing and exit. Where a systemd user manager runs, the scrub is a transient unit with a memory cap. Elsewhere it is a detached process, one per session.
-2. **Still in use?** A session is skipped while a process names it (an open file, a command line, Claude Code's session registry) which is how a session you resumed straight away shows up. A skipped session is picked up by the next sweep.
-3. **Scan.** gitleaks scans the session's `<id>.jsonl` and everything under its `<id>/` folder, the session's lines in the prompt history, `history.jsonl`, and the `paste-cache` files those lines name. It also scans the session's debug log, `debug/<id>.txt`, the telemetry events the session could not send, and `file-history/<id>/`, the copies Claude Code keeps of the files it edited. It uses its default rules, your rules file, and one allowlist for API beta-flag names, which the stock rules read as keys.
-4. **Redact.** Each secret is replaced everywhere it occurs in the file. In `.json` and `.jsonl` files an edited line must still parse: a match that would split an escape, or that runs from one string value into the next, is cut per string value instead. A secret found only inside base64 is redacted in the decoded blob, which is then encoded again. A match that runs over line breaks, such as a private key printed the way it is written, is replaced as one piece in a plain file and cut record by record in JSONL. A file that cannot be redacted cleanly is left untouched and reported.
-5. **Scan again.** Removing one secret can expose another beside it, so the rewritten files are rescanned, up to three passes.
+A session that ended without its hook is found by the `SessionStart` hook of the next session and scrubbed the same way.
 
-A file that changes between the scan and the write is skipped, so a write from Claude Code is never lost. The rewrite goes through a temporary file and a rename, and the file's modification time is kept.
+### Redaction as text comes in
 
-The prompt history is the exception, because every live session appends to it. A prompt typed during the scan is kept as it is. Claude Code appends under a lock, a `history.jsonl.lock` folder. scrubscript makes the redacted copy first, then takes that same lock only to put the copy in place, and only if no prompt was added while the copy was made. A history that changed in that time, or that Claude Code has locked, is skipped, and the next sweep reaches it.
+With the option on, a hooks module, `hooks/live.ts`, runs inside Claude Code. It passes each prompt and each tool result through `scrubscript --filter` before Claude Code stores it or sends it to the model. Every piece is scanned, so every piece waits for a gitleaks run. What it covers never reaches the transcript; [what it does not reach](#live-redaction) is left for the scrub at the end of the session.
 
-A session's scrub reads only that session's prompts. `scrubscript --all` reads the whole history and paste cache every time, which reaches a prompt whose transcript is gone and a paste no prompt names. It also reads each debug log, telemetry file and `file-history` folder whose session has no transcript, once, and again only after it is written.
-
-The `SessionStart` hook, `scrubscript --session-start`, is for the sessions that never reached their `SessionEnd`. It notes that the session started and which Claude Code process runs it, and at most every `SCRUBSCRIPT_SWEEP_MINUTES` it starts a sweep, in the background like a scrub. A sweep looks at the sessions written since the last sweep. One whose process is gone is over, and is scrubbed at once. One with no process on record is scrubbed once it has been quiet for `SCRUBSCRIPT_QUIET_MINUTES`. While scrubscript is not redacting, the hook prints one `systemMessage`, which Claude Code shows you and keeps out of the model's context; otherwise it prints nothing. A sweep also removes the backups of files that are gone, and scrubs again the files a restore put back.
-
-Live redaction is a third piece, a hooks module in `hooks/live.ts` that runs inside Claude Code when its option is on. It passes each prompt, each tool result and each row on its way into the conversation through `scrubscript --filter`, which prints its input with every secret replaced. When a tool's output is too long for the transcript, Claude Code saves it in a file of its own, and live redaction rewrites that file. It works whether or not you have chosen about backups.
-
-scrubscript makes no network calls. Beside the hook log and the backups it keeps three kinds of record: when the last full `--all --apply` ran and which sessions it had to skip, the same for the last sweep of each projects folder, and one small file per session it saw start.
-
-## 🔧 Settings
-
-Each is an environment variable.
-
-| Variable | Default | What it sets |
-| --- | --- | --- |
-| `SCRUBSCRIPT_DELAY_SECONDS` | `5` | How long after a session ends its scrub starts |
-| `SCRUBSCRIPT_SWEEP_MINUTES` | `10` | The least time between two sweeps started by sessions starting |
-| `SCRUBSCRIPT_QUIET_MINUTES` | `60` | How recently written a session must be for a scrub you run yourself to skip it, or for a sweep that does not know its process |
-| `SCRUBSCRIPT_RULES` | `~/.config/scrubscript/rules.toml` | Your rules file |
-| `SCRUBSCRIPT_AGE` | `age` | The age binary |
-| `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
-| `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
-| `SCRUBSCRIPT_PROJECTS` | `projects` under `~/.claude`, or under `CLAUDE_CONFIG_DIR` | Where the transcripts are |
-
-## 🧪 Tests
-
-```bash
-tests/scrubscript-test.sh
-tests/session-end-test.sh
-tests/session-start-test.sh
-tests/backup-test.sh         # no scrub before a choice, --setup and --no-backups
-tests/restore-test.sh        # scrub then restore gives back every byte, for each kind of file and secret
-tests/keep-test.sh           # keeping a restored value
-tests/real-session-test.sh   # runs a real Claude Code session; needs `claude`, and no login
-tests/live-redaction-test.sh # two real sessions with live redaction on and off; needs a login, so CI does not run it
-tests/rewind-test.sh         # undoing a rewind of a scrubbed session; needs a login, so CI does not run it
-```
-
-All of them need gitleaks. The first, the backup, restore and keep tests, and the rewind test need `age` too. They build their fake credentials at run time, so a secret scan over this repo finds nothing.
-
-MIT licensed. See [LICENSE](LICENSE).
+scrubscript makes no network calls. The details, such as how it rewrites the prompt history while other sessions append to it, are in [docs/how-it-works.md](docs/how-it-works.md).
