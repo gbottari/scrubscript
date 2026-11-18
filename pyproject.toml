@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "scrubscript"
 dynamic = ["version"]
-description = "Redact secrets from Claude Code transcripts when a session ends"
+description = "Keep secrets out of your Claude Code transcripts: gitleaks finds them, and scrubscript redacts them when a session ends or, if you turn it on, as they come in"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

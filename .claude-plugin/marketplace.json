@@ -9,7 +9,7 @@
     {
       "name": "scrubscript",
       "source": "./",
-      "description": "Redacts secrets from a Claude Code session's transcript when the session ends"
+      "description": "Keep secrets out of your Claude Code transcripts: gitleaks finds them, and scrubscript redacts them when a session ends or, if you turn it on, as they come in"
     }
   ]
 }

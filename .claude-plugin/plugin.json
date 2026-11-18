@@ -2,7 +2,7 @@
   "name": "scrubscript",
   "displayName": "scrubscript",
   "version": "0.1.0",
-  "description": "Redacts secrets from a Claude Code session's transcript when the session ends: a SessionEnd hook schedules a gitleaks-based scrub that keeps every JSONL line valid",
+  "description": "Keep secrets out of your Claude Code transcripts: gitleaks finds them, and scrubscript redacts them when a session ends or, if you turn it on, as they come in",
   "author": {
     "name": "Giulio Bottari",
     "url": "https://github.com/gbottari"
