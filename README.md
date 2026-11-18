@@ -1,11 +1,12 @@
 <h1 align="center">scrubscript</h1>
 
 <p align="center">
-  Redacts secrets from your Claude Code transcripts when a session ends.
+  Keep secrets out of your Claude Code transcripts.
 </p>
 
 <p align="center">
   <a href="https://github.com/gbottari/scrubscript/actions/workflows/ci.yml"><img src="https://github.com/gbottari/scrubscript/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <a href="https://github.com/gbottari/scrubscript/releases/latest"><img src="https://img.shields.io/github/v/release/gbottari/scrubscript" alt="Latest release"/></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue" alt="Platforms: Linux, macOS"/>
 </p>
 
@@ -121,9 +122,9 @@ It is off by default because it changes the session, where the scrub at the end 
 
 - A false positive changes what the model reads, or what you typed. A hash that looks like a key reaches the model as `[redacted]`.
 - The model cannot reuse a secret it was shown, such as a token one command printed for the next.
-- Each piece of text is scanned on its way in, which takes about a tenth of a second.
+- Each piece of text waits for a gitleaks scan on its way in: 0.12 to 0.18 seconds per piece on a laptop, measured with `scrubscript --filter`.
 
-It needs Claude Code 2.1.287 or later, where mods load. Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
+Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
 
 ### Your own rules
 
