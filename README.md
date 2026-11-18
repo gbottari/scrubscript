@@ -43,6 +43,8 @@ In a terminal:
 claude plugin install scrubscript --marketplace gbottari/scrubscript
 ```
 
+The install notes one option not set: that is live redaction, off by default and [turned on in `/config`](#live-redaction).
+
 The plugin registers two hooks, `SessionEnd` and `SessionStart`. Then choose about backups, which needs [age](https://github.com/FiloSottile/age) (`brew install age`, or your package manager). Until you choose, scrubscript redacts nothing, and each session start says so with the whole command, ready to paste into a terminal:
 
 ```
