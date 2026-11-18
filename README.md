@@ -12,8 +12,6 @@
 
 Claude Code writes everything a session sees to plain JSONL files under `~/.claude/projects`: the `.env` you asked it to read, the token a command printed, the key you pasted into a prompt. They stay on disk after the session is over, where anything that reads your home folder reads them too: a backup, a sync client, a search index, the next tool you install.
 
-**Every change scrubscript makes to a file can be undone** by whoever holds your recovery code. Before it rewrites a file it keeps what it is about to replace, encrypted to a key whose secret half is that code, and nothing on your machine can open it without the code. [What this does not cover](#what-cannot-be-undone).
-
 scrubscript is a pair of Claude Code hooks. A few seconds after a session ends it scans that session's transcript, tool results, subagents and prompt history with [gitleaks](https://github.com/gitleaks/gitleaks) and replaces each secret with `[redacted]`:
 
 ```diff
@@ -22,41 +20,32 @@ scrubscript is a pair of Claude Code hooks. A few seconds after a session ends i
 ```
 
 - **Nothing to remember.** The scrub is scheduled by the hook. No cron job, no command to run before you share a session.
-- **The transcript still works.** Every edited line is still valid JSON, modification times are kept, and a session you reopen with `claude --resume` is not touched while it is open. It is scrubbed again when it ends.
 - **A killed session is covered too.** A crash or a closed terminal pane runs no hook, so the next session to start scrubs what that one left.
 - **It finds the awkward ones.** A key printed across two JSON fields, a token that ends on an escaped quote, a secret that only shows once a base64 blob is decoded, a private key spread over many lines.
 - **A pasted secret is cleaned in three places.** Besides the transcript, Claude Code keeps what you type in `~/.claude/history.jsonl` and a large paste in `~/.claude/paste-cache`. Both are scrubbed with the session.
+- **Every redaction can be undone.** Before it rewrites a file, scrubscript keeps an encrypted copy of what it replaces, so a false positive, such as a hash that looked like a key, can be put back. Only your recovery code, which setup shows you once, opens the copies. [What cannot be undone](#what-cannot-be-undone).
+- **Or redact before it is stored.** With [live redaction](#live-redaction) turned on, a secret is replaced as it comes in, before the model reads it.
 
 Redacting a transcript limits where a leaked key can be read. It does not make the key safe again: rotate any key that leaked.
 
 ## 🚀 Install
 
-Requirements: Linux or macOS, Python 3.9 or later and gitleaks 8.19 or later (`brew install gitleaks`, or see [its install notes](https://github.com/gitleaks/gitleaks#installing)).
+You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 or later and [age](https://github.com/FiloSottile/age): `brew install gitleaks age`, or your package manager.
 
-In a terminal:
+1. Install the plugin, in a terminal:
 
-```
-claude plugin install scrubscript --marketplace gbottari/scrubscript
-```
+   ```
+   claude plugin install scrubscript --marketplace gbottari/scrubscript
+   ```
 
-The install notes one option not set: that is live redaction, off by default and [turned on in `/config`](#live-redaction).
+2. Choose whether to keep an undo for every redaction. scrubscript redacts nothing until you do, and the next session start tells you the command to run.
 
-The plugin registers two hooks, `SessionEnd` and `SessionStart`. Then choose about backups, which needs [age](https://github.com/FiloSottile/age) (`brew install age`, or your package manager). Until you choose, scrubscript redacts nothing, and each session start says so with the whole command, ready to paste into a terminal:
+3. Check that it works: end a session, then read `~/.local/state/scrubscript/hooks.log` (or under `$XDG_STATE_HOME`, when you set it):
 
-```
-scrubscript is not redacting until you choose about backups. In a terminal, run `python3 /…/plugins/…/scrubscript.py --setup` …
-```
-
-There is no folder to find: the notice spells out the plugin's own path. Asking your agent to do it gets you the same line, because `--setup` refuses to run inside Claude Code and prints the command for you instead.
-
-Run `--setup` in a terminal of your own, outside Claude Code. It makes a key pair, keeps the public half in `~/.config/scrubscript`, and shows the secret half once, as your recovery code. Save the code in a password manager, then press Enter: the code is cleared from the screen and kept nowhere on the machine. Run it in a terminal no agent can read: one that a terminal multiplexer lets agents read, for example, shows them the code while it is on the screen. To redact with no undo instead, run `--no-backups`. Either one then scrubs the sessions that ended while you had not chosen, however long ago.
-
-To see it work, end a session, then read `~/.local/state/scrubscript/hooks.log` (under `$XDG_STATE_HOME` instead, when you set it):
-
-```
-2026-11-14T18:55:15-0300 SessionEnd reason=prompt_input_exit session=c25e2e65-…: scrub scheduled in 5 s
-redacted 2 secret(s) in /home/you/.claude/projects/-home-you-app/c25e2e65-….jsonl: 1 github-pat, 1 aws-access-token
-```
+   ```
+   2026-11-14T18:55:15-0300 SessionEnd reason=prompt_input_exit session=c25e2e65-…: scrub scheduled in 5 s
+   redacted 2 secret(s) in /home/you/.claude/projects/-home-you-app/c25e2e65-….jsonl: 1 github-pat, 1 aws-access-token
+   ```
 
 ### Past sessions
 
@@ -193,3 +182,8 @@ A session that ended without its hook is found by the `SessionStart` hook of the
 With the option on, a hooks module, `hooks/live.ts`, runs inside Claude Code. It passes each prompt and each tool result through `scrubscript --filter` before Claude Code stores it or sends it to the model. Every piece is scanned, so every piece waits for a gitleaks run. What it covers never reaches the transcript; [what it does not reach](#live-redaction) is left for the scrub at the end of the session.
 
 scrubscript makes no network calls. The details, such as how it rewrites the prompt history while other sessions append to it, are in [docs/how-it-works.md](docs/how-it-works.md).
+
+## 🩺 Troubleshooting
+
+- **The install reports "1 userConfig option not yet set".** Claude Code prints this because the plugin has one option and the install did not set it. That option is the switch for [live redaction](#live-redaction), which is off by default, so nothing needs doing.
+- **The hook log shows no scrub after a session ends.** Run scrubscript with `--doctor`, using the same `python3 …/scrubscript.py` path the session-start notice gives. It checks gitleaks, your rules, the folders and the hooks.
