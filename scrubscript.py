@@ -827,7 +827,7 @@ def not_redacting_message(reason):
     """What to tell the user about a refusal, with the command for each way out."""
     cmd = own_command()
     if reason == NO_CHOICE:
-        return (f"scrubscript is not redacting until you choose about backups. In a terminal, run "
+        return (f"scrubscript is not redacting until you choose about backups. In a terminal no agent can read, run "
                 f"`{cmd} --setup` to keep an undo for every redaction, opened by a recovery code, or "
                 f"`{cmd} --no-backups` to redact with no undo.")
     if reason == BAD_KEY:
