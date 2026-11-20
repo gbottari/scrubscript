@@ -12,3 +12,16 @@ Each is an environment variable.
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd |
 | `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
 | `SCRUBSCRIPT_PROJECTS` | `projects` under `~/.claude`, or under `CLAUDE_CONFIG_DIR` | Where the transcripts are |
+
+## Your own rules
+
+gitleaks' default rules do the detection. To add a shape they do not know, put gitleaks `[[rules]]` or `[[allowlists]]` tables in `~/.config/scrubscript/rules.toml`, or name a file with `--rules`:
+
+```toml
+[[rules]]
+id = "acme-ticket"
+description = "An internal ticket id"
+regex = '''ACME-[A-Z0-9]{12}'''
+```
+
+Changing the rules voids the record of the last full scrub, so the next `--all` rescans every session.

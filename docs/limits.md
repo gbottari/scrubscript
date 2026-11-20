@@ -1,0 +1,12 @@
+# Limits
+
+- **The secret is on disk for the whole session**, unless [live redaction](live-redaction.md) is on. The scrub starts seconds after the session ends, not before. It shortens the exposure; it does not prevent it.
+- **A killed session waits for the next session to start.** A crash runs no `SessionEnd` hook, and neither did closing a pane in a terminal multiplexer in a test here, while `/exit`, `/clear` and a plain hang-up all ran it. The `SessionStart` hook covers those, so the secret stays until some session starts. `scrubscript --apply --ended <session-id>` scrubs one now.
+- **Sessions from before the install are not swept.** The first sweep looks back one day. Run `/scrubscript:scrub`, or `scrubscript --all --apply`, once for the rest.
+- **Detection is only as good as the rules.** A password in a sentence has no shape to match.
+- **It follows Claude Code's file layout**, `~/.claude/projects/<project>/<session-id>.jsonl` with a folder beside it, and `history.jsonl` and `paste-cache` next to `projects`. A change there needs a change here.
+- **A rewind brings back the redacted copy.** Claude Code keeps copies of the files it edited in `file-history`, and a rewind restores from them. A scrub redacts a secret in those copies too, so rewinding a scrubbed session writes `[redacted]` into the file where the secret was. Claude Code 2.1.325 did exactly that in a test: it restored the redacted copy without a warning. To undo it, restore the copies with `scrubscript --restore ~/.claude/file-history/<session-id>/*` and rewind again: on Claude Code 2.1.326 that gave back the file byte for byte ([the test](../tests/rewind-test.sh)).
+- **The prompt history's lock is not a documented interface.** In Claude Code 2.1.325 a session was seen to take the `history.jsonl.lock` folder to save a prompt, and to wait while another process held it. If a later version locks another way, a prompt typed in the instant a redacted history is put in place could be lost from the history. It would still be in the transcript.
+- **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
+- **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
+- **Whatever Claude Code sent to the model has already left your machine.** Live redaction is the only part of scrubscript that acts before that.

@@ -1,0 +1,21 @@
+# Live redaction
+
+By default a secret sits in the transcript until the session ends. With the plugin's option **Redact as text comes in** turned on, in `/config`, a secret is replaced before it is stored and before the model reads it:
+
+- **What you type.** The prompt goes to the model, the transcript and the prompt history already redacted.
+- **What a tool returns.** A command's output, a file Claude reads, the output of a command that failed, and output too long for the transcript, which Claude Code saves in a file of its own.
+- **What the model is sent of a file you mention with `@`.** The file's own record in the transcript is stored as it came, because Claude Code lets no plugin rewrite it; the scrub at the end of the session redacts that.
+
+It is off by default because it changes the session, where the scrub at the end does not:
+
+- A false positive changes what the model reads, or what you typed. A hash that looks like a key reaches the model as `[redacted]`.
+- The model cannot reuse a secret it was shown, such as a token one command printed for the next.
+- Each piece of text waits for a gitleaks scan on its way in: 0.12 to 0.18 seconds per piece on a laptop, measured with `scrubscript --filter`.
+
+Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
+
+## How it works
+
+With the option on, a hooks module, `hooks/live.ts`, runs inside Claude Code. It passes each prompt and each tool result through `scrubscript --filter` before Claude Code stores it or sends it to the model. Every piece is scanned, so every piece waits for a gitleaks run. What it covers never reaches the transcript; what it does not reach, listed above, is left for the scrub at the end of the session.
+
+scrubscript makes no network calls. The details, such as how it rewrites the prompt history while other sessions append to it, are in [docs/how-it-works.md](docs/how-it-works.md).

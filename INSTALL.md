@@ -46,4 +46,4 @@ scrubscript --setup        # backups on: save the recovery code it shows once
 scrubscript --no-backups   # or: redact with no undo
 ```
 
-Either one scrubs the sessions that ended before you chose. See [Backups](README.md#backups) for the recovery code and `--restore`.
+Either one scrubs the sessions that ended before you chose. See [Backups](docs/backups.md) for the recovery code and `--restore`.
