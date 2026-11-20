@@ -160,6 +160,23 @@ if grep -q "SKIP session" "$tmp/all4.out" && grep -q 'would redact 3 secret' "$t
 else fail "session skipped as recent is rescanned: $(cat "$tmp/all4.out" "$tmp/all5.out")"; fi
 if leaks "$tmp/all1.out" || leaks "$tmp/all2.out" || leaks "$tmp/all3.out"; then fail "--all prints no key value"; else pass "--all prints no key value"; fi
 
+# The closing count of a dry run over every session: distinct secrets, the sessions
+# holding one and a count per rule. A second session repeats key1, which counts once.
+restore && rm -f "$SCRUBSCRIPT_STATE"
+sid2=22222222-3333-4444-8555-666666666666
+printf '{"c":"again %s"}\n' "$key1" > "$proj/$sid2.jsonl"
+"$here/scrubscript.py" --all > "$tmp/count.out"
+rm "$proj/$sid2.jsonl"
+if tail -1 "$tmp/count.out" | grep -qx 'found 4 secrets in 2 sessions: 2 github-pat, 1 aws-access-token, 1 gitlab-pat' \
+    && ! leaks "$tmp/count.out" && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then
+    pass "a dry run over every session ends with the count, and changes nothing"
+else fail "a dry run over every session ends with the count, and changes nothing: $(cat "$tmp/count.out")"; fi
+"$here/scrubscript.py" --all --apply > /dev/null
+"$here/scrubscript.py" --all > "$tmp/count2.out"
+if tail -1 "$tmp/count2.out" | grep -qx 'no secrets found in 0 sessions; the 1 unchanged since the last full scrub were not read, --full reads them'; then
+    pass "the count says which sessions it did not read"
+else fail "the count says which sessions it did not read: $(cat "$tmp/count2.out")"; fi
+
 # A session in use during a full scrub is pinned, however old its files are.
 restore && rm -f "$SCRUBSCRIPT_STATE"
 python3 -c 'import time; time.sleep(300)' --resume "$sid" & holder=$!

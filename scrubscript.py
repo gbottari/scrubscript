@@ -16,7 +16,8 @@ history.jsonl, the prompt history, with the paste-cache files those lines name, 
 debug log, the telemetry events it could not send, and its file-history folder, the
 copies of the files it edited. A path is scanned as given, file or folder. --all runs every session,
 each in its own memory-capped scope, so one huge transcript cannot exhaust the
-machine. A finished --all --apply records when it ran, and the next --all skips
+machine. It ends with one count: the distinct secrets found, how many sessions hold
+one, and how many of each gitleaks rule. A finished --all --apply records when it ran, and the next --all skips
 every session untouched since then; --full scans them all regardless. Every --all
 also reads the whole prompt history and paste cache, for a prompt whose transcript
 is gone and a paste no prompt names, and each debug log, telemetry file and
@@ -139,6 +140,11 @@ STARTED = STATE.parent / "started"
 SWEEP_SECONDS = 60 * float(os.environ.get("SCRUBSCRIPT_SWEEP_MINUTES", "10"))
 # How far back the first sweep of a projects folder looks. Older sessions are --all's.
 FIRST_SWEEP_SECONDS = 24 * 3600
+# Under --all, the file each per-session run lists the secrets it redacted, or would, in:
+# one JSON line per secret with its rule and SHA-256, never the value. --all reads them
+# for its closing count, which no single run can make, since a secret repeats across
+# a session's files and across sessions.
+TALLY = os.environ.get("SCRUBSCRIPT_TALLY")
 # Sessions whose --apply left a secret behind or skipped them, so the next --all
 # rescans them however old their files are.
 UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
@@ -1322,6 +1328,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     left = len(candidates) - too_short - len(seen)
     if left > 0:
         notes.append(f"{left} found only after decoding, left in place")
+    if TALLY and seen:
+        with open(TALLY, "a") as f:
+            f.writelines(json.dumps({"rule": rule_of.get(v, "?"), "sha256": digest_of(v)}) + "\n" for v in seen)
     verb = "redacted" if apply else "would redact"
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
@@ -1709,17 +1718,19 @@ def scope_prefix():
             "-p", "MemorySwapMax=0", "-p", "CPUWeight=25", "--nice=10", "--"]
 
 
-def scrub_each(sessions, apply, scope, show_skips=True, ended=False):
+def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None):
     """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, failures).
 
     ended says the sessions are known to be over, so their runs drop the quiet period.
+    tally, a folder, gets each run's list of secrets, in a file named for its place in sessions.
     """
     me = os.path.abspath(__file__)
     unfinished, skipped, failed = set(), set(), 0
-    for sid in sessions:
+    for i, sid in enumerate(sessions):
         cmd = scope + [sys.executable, me, *(["--apply"] if apply else []),
                        *(["--ended"] if ended else []), sid]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        env = {**os.environ, "SCRUBSCRIPT_TALLY": str(Path(tally) / f"{i}.jsonl")} if tally else None
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         lines = proc.stdout.splitlines()
         if proc.returncode != 0:
             failed += 1
@@ -1734,6 +1745,35 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False):
             if any(mark in line for mark in UNFINISHED):
                 unfinished.add(sid)
     return unfinished, skipped, failed
+
+
+def closing_count(tally, n_sessions, apply, unscanned):
+    """One line: the distinct secrets the runs in the tally folder found, the sessions
+    holding one, and a count per rule. The first n_sessions runs are sessions; the rest
+    are the prompt history, the paste cache and the files no transcript owns."""
+    rule_of, sessions, others = {}, 0, 0
+    for path in Path(tally).glob("*.jsonl"):
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        if not records:
+            continue
+        if int(path.stem) < n_sessions:
+            sessions += 1
+        else:
+            others += 1
+        for r in records:
+            rule_of.setdefault(r["sha256"], r["rule"])
+    where = f"{sessions} session{'' if sessions == 1 else 's'}"
+    if others:
+        where += f" and {others} other file{'' if others == 1 else 's'} (prompt history, pastes, debug logs)"
+    if not rule_of:
+        line = f"no secrets found in {n_sessions} session{'' if n_sessions == 1 else 's'}"
+    else:
+        rules = Counter(rule_of.values())
+        line = (f"{'redacted' if apply else 'found'} {len(rule_of)} secret{'' if len(rule_of) == 1 else 's'} "
+                f"in {where}: " + ", ".join(f"{n} {rule}" for rule, n in sorted(rules.items(), key=lambda kv: (-kv[1], kv[0]))))
+    if unscanned:
+        line += f"; the {unscanned} unchanged since the last full scrub were not read, --full reads them"
+    return line
 
 
 def run_all(apply, full):
@@ -1755,9 +1795,11 @@ def run_all(apply, full):
     rest += [str(p) for p in strays()
              if since is None or str(p) in pinned
              or max((f.stat().st_mtime for f in files_under([p])), default=0) >= since]
-    unfinished, _, failed = scrub_each(changed + rest, apply, scope)
-    print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
-          f"{len(unfinished)} left unfinished")
+    with tempfile.TemporaryDirectory(prefix="scrubscript-tally-") as tally:
+        unfinished, _, failed = scrub_each(changed + rest, apply, scope, tally=tally)
+        print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
+              f"{len(unfinished)} left unfinished")
+        print(closing_count(tally, len(changed), apply, len(sessions) - len(changed)))
     if apply:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({
