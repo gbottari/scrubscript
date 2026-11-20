@@ -28,6 +28,20 @@ scrubscript is a pair of Claude Code hooks. A few seconds after a session ends i
 
 Redacting a transcript limits where a leaked key can be read. It does not make the key safe again: rotate any key that leaked.
 
+## 🔍 See what your transcripts hold
+
+With [gitleaks](https://github.com/gitleaks/gitleaks#installing) and [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, this reads every session on your machine and rewrites nothing:
+
+```
+uvx scrubscript --all
+```
+
+It lists each file that holds a secret, never the secret itself, and ends with the total:
+
+```
+found 41 secrets in 12 sessions: 9 github-pat, 3 aws-access-token, …
+```
+
 ## 🚀 Install
 
 You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 or later and [age](https://github.com/FiloSottile/age): `brew install gitleaks age`, or your package manager.

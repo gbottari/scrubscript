@@ -50,6 +50,27 @@ jobs:
       - run: tests/restore-test.sh
       - run: tests/keep-test.sh
 
+  # The one-line audit a visitor runs: the built package through uvx, with only
+  # gitleaks installed.
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v10
+      - name: Install gitleaks (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+      - name: Install gitleaks (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gitleaks
+      - run: tests/package-test.sh
+
   # One real Claude Code session with the plugin loaded. It needs no login.
   real-session:
     strategy:

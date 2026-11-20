@@ -1,0 +1,40 @@
+name: Release
+
+# Publishes to PyPI when a GitHub release is published, through PyPI's trusted
+# publishing: PyPI trusts this workflow, in the pypi environment, by its OIDC token, so
+# no API token is stored anywhere. The tag must be v plus the version in scrubscript.py.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - name: The tag names the version being released
+        run: |
+          version=$(python3 -c 'import scrubscript; print(scrubscript.__version__)')
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, version $version"; exit 1; }
+      - run: uv build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

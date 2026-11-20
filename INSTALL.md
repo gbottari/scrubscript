@@ -5,7 +5,7 @@ Requirements are the same as for the plugin: Linux or macOS, Python 3.9 or later
 Install the `scrubscript` command:
 
 ```bash
-uv tool install git+https://github.com/gbottari/scrubscript   # or: pipx install git+https://…
+uv tool install scrubscript   # or: pipx install scrubscript
 ```
 
 Then register the hooks yourself in `~/.claude/settings.json`:
