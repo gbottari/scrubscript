@@ -1,6 +1,6 @@
 {
   "name": "scrubscript",
-  "description": "The scrubscript plugin",
+  "description": "scrubscript: redacts secrets from Claude Code transcripts",
   "owner": {
     "name": "Giulio Bottari",
     "url": "https://github.com/gbottari"

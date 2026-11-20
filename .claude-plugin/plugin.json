@@ -11,12 +11,13 @@
   "repository": "https://github.com/gbottari/scrubscript",
   "license": "MIT",
   "keywords": [
+    "claude-code",
     "security",
     "secrets",
-    "transcripts",
-    "hooks",
     "redaction",
-    "gitleaks"
+    "gitleaks",
+    "transcripts",
+    "hooks"
   ],
   "userConfig": {
     "live_redaction": {
@@ -25,5 +26,8 @@
       "description": "Replace a secret in a prompt or a tool's output before it is stored and before the model reads it. A false positive then changes what the model sees. Off: secrets are redacted when the session ends.",
       "default": false
     }
+  },
+  "network": {
+    "hosts": []
   }
 }
