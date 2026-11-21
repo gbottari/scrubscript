@@ -51,7 +51,8 @@ on this machine can read a backup. --restore puts each stretch back where its li
 now, given the recovery code at the terminal or --identity FILE. A backup is kept as
 long as its file exists, and the sweep removes it once the file is gone.
 
-A session still in use is skipped, and --all pins it for the next pass. Claude
+A session still in use is skipped by --apply, and --all pins it for the next pass; a
+dry run reads it, since it rewrites nothing. Claude
 Code opens a transcript only to append and closes it again, so replacing the file
 loses nothing as long as no write lands between reading it and replacing it. A
 session counts as in use while any process names it (an open file under its id,
@@ -1971,8 +1972,9 @@ def main():
     if args.all:
         sys.exit(run_all(args.apply, args.full))
 
-    quiet = 0 if args.ended else QUIET_SECONDS
-    live = live_sessions()
+    # A dry run rewrites nothing, so a session still in use is read like any other.
+    quiet = 0 if args.ended or not args.apply else QUIET_SECONDS
+    live = live_sessions() if args.apply else set()
     targets, sessions = [], []
     for arg in args.targets:
         t, is_session = resolve(arg)

@@ -114,7 +114,7 @@ scrubscript --no-backups             # redact with no backup from now on
 scrubscript --restore path/to/file   # put back what scrubscript redacted there; asks for the recovery code
 ```
 
-Nothing is rewritten without `--apply`, and a secret's value is never printed. A scrub you run yourself skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over. The first `--all --apply` over a long history takes a while; after that, `--all` reads only the sessions written since.
+Nothing is rewritten without `--apply`, and a secret's value is never printed. `--apply` skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over. The first `--all --apply` over a long history takes a while; after that, `--all` reads only the sessions written since.
 
 ## 📚 More
 

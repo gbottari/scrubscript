@@ -112,6 +112,9 @@ unset SCRUBSCRIPT_PROC
 restore
 printf '{"pid": %s, "sessionId": "%s"}\n' "$$" "$sid" > "$tmp/registry/$$.json"
 skipped_while "the session registry"
+"$here/scrubscript.py" "$sid" > "$tmp/live-dry.out" 2>&1
+if grep -q 'would redact 3 secret' "$tmp/live-dry.out"; then pass "a dry run reads a session in use"
+else fail "a dry run reads a session in use: $(cat "$tmp/live-dry.out")"; fi
 rm "$tmp/registry/$$.json"
 
 restore
@@ -128,6 +131,9 @@ touch "$proj/$sid/tool-results/out.txt"
 if grep -q "SKIP session $sid: written or started in the last 60 min; add --ended" "$tmp/quiet.out" && leaks "$proj/$sid.jsonl"; then
     pass "recently written session skipped, with the way past the quiet period"
 else fail "recently written session skipped, with the way past the quiet period: $(cat "$tmp/quiet.out")"; fi
+"$here/scrubscript.py" "$sid" > "$tmp/quiet-dry.out"
+if grep -q 'would redact 3 secret' "$tmp/quiet-dry.out"; then pass "a dry run reads a recently written session"
+else fail "a dry run reads a recently written session: $(cat "$tmp/quiet-dry.out")"; fi
 
 status=0
 "$here/scrubscript.py" --status > "$tmp/status1.out" || status=$?
