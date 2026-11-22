@@ -3,7 +3,7 @@
 
     scrubscript [--apply] [--ended] [--rules FILE] <session-id | path>...
     scrubscript [--apply] [--rules FILE] --all
-    scrubscript --setup | --no-backups
+    scrubscript --setup
     scrubscript --restore [--identity FILE] <path>...
     scrubscript --filter < text
     scrubscript --status | --doctor
@@ -40,11 +40,10 @@ replaced as one piece in plain text and cut record by record in JSONL. --apply r
 what it rewrote, since removing one secret can expose another gitleaks did not
 report beside it. A file it still cannot redact cleanly is left untouched.
 
-Nothing is rewritten until the user chooses about backups, at a terminal: --setup
-makes an age key pair, keeps its public half beside the rules file and shows the
-secret half once, as the recovery code; --no-backups redacts with no undo. The
-recipients file is an ordinary age recipients file: a public key of your own, age or SSH,
-put in it by hand takes the place of the one --setup made. With backups on, each
+Nothing is rewritten until the user sets up backups, at a terminal: --setup makes
+an age key pair, keeps its public half beside the rules file and shows the secret
+half once, as the recovery code. No scrub runs without a backup. The recipients file is an ordinary age recipients file: a public key of your own, age or SSH,
+put in it by hand takes the place of the one --setup made. Each
 redacted stretch of a line is kept encrypted to that key, in the state folder, before
 the file is rewritten, and a file whose backup cannot be made is not redacted. Nothing
 on this machine can read a backup. --restore puts each stretch back where its line is
@@ -170,17 +169,19 @@ regexTarget = "secret"
 regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
 """
 DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
-# The choice about backups sits beside the rules file. The public half of the key the
-# backups are encrypted to, written by --setup; or the mark --no-backups leaves. With
-# neither, no choice was made and nothing is rewritten.
+# The public half of the key the backups are encrypted to, written by --setup beside
+# the rules file. Without it backups are not set up, and nothing is rewritten.
 RECIPIENTS = DEFAULT_RULES.parent / "backup-recipients.txt"
-NO_BACKUPS = DEFAULT_RULES.parent / "no-backups"
+# The mark the removed --no-backups option left. It turns nothing off any more: an
+# install that has it is told that redacting with no backup is gone, and --setup
+# removes it.
+OPTED_OUT = DEFAULT_RULES.parent / "no-backups"
 # The values the user kept at a restore, which no scrub redacts again: one JSON line
 # each, with the rule, the first four characters and the SHA-256, never the value.
 KEPT = DEFAULT_RULES.parent / "kept.jsonl"
-# When a hook first found no choice made: the catch-up sweep looks back from here.
+# When a hook first found backups not set up: the catch-up sweep looks back from here.
 WAITING = STATE.parent / "waiting-since"
-# Exit status of a scrub refused because no choice was made, or no backup can be.
+# Exit status of a scrub refused because no backup can be made.
 NOT_REDACTING = 4
 # The files a restore put back, for the next sweep to redact what was not kept.
 RESTORED = STATE.parent / "restored"
@@ -795,7 +796,7 @@ def backup_target():
 
 
 # Why no scrub may rewrite a file.
-NO_CHOICE, NO_AGE, BAD_KEY = "no choice", "no age", "bad key"
+NO_SETUP, NO_AGE, BAD_KEY = "no setup", "no age", "bad key"
 
 
 def key_error():
@@ -815,9 +816,9 @@ def key_error():
 
 
 def not_redacting():
-    """Why no scrub may rewrite a file, or None: no choice about backups, or a backup that cannot be made."""
+    """Why no scrub may rewrite a file, or None: backups not set up, or a backup that cannot be made."""
     if backup_target() is None:
-        return None if NO_BACKUPS.exists() else NO_CHOICE
+        return NO_SETUP
     if not age():
         return NO_AGE
     return BAD_KEY if key_error() else None
@@ -833,23 +834,22 @@ def own_command():
 def not_redacting_message(reason):
     """What to tell the user about a refusal, with the command for each way out."""
     cmd = own_command()
-    if reason == NO_CHOICE:
-        return (f"scrubscript is not redacting until you choose about backups. In a terminal no agent can read, run "
-                f"`{cmd} --setup` to keep an undo for every redaction, opened by a recovery code, or "
-                f"`{cmd} --no-backups` to redact with no undo.")
+    if reason == NO_SETUP:
+        before = ("Redacting with no backup is no longer offered, so the --no-backups choice made here "
+                  "no longer applies. " if OPTED_OUT.exists() else "")
+        return (f"scrubscript is not redacting until you set up backups. {before}In a terminal no agent can "
+                f"read, run `{cmd} --setup`: it shows the recovery code that undoes every redaction.")
     if reason == BAD_KEY:
-        return (f"scrubscript is not redacting: backups are on, and the key in {RECIPIENTS} cannot be "
-                f"used ({key_error()}). Fix the key in that file, or run `{cmd} --setup` in a terminal "
-                f"for a new key, or `{cmd} --no-backups` in a terminal to redact with no undo.")
-    return (f"scrubscript is not redacting: backups are on, and age, which encrypts them, is not "
-            f"installed. Install it ({age_install_hint()}), or run `{cmd} --no-backups` in a terminal "
-            "to redact with no undo.")
+        return (f"scrubscript is not redacting: the key in {RECIPIENTS} cannot be used ({key_error()}). "
+                f"Fix the key in that file, or run `{cmd} --setup` in a terminal for a new key.")
+    return (f"scrubscript is not redacting: age, which encrypts the backups, is not installed. "
+            f"Install it ({age_install_hint()}).")
 
 
 def not_redacting_short(reason):
     """The refusal in a few words, for the hook log."""
-    return {NO_CHOICE: "no choice about backups made", NO_AGE: "backups are on and age is not installed",
-            BAD_KEY: "backups are on and the key in the recipients file cannot be used"}[reason]
+    return {NO_SETUP: "backups not set up", NO_AGE: "age is not installed",
+            BAD_KEY: "the key in the recipients file cannot be used"}[reason]
 
 
 def at_own_terminal():
@@ -870,7 +870,7 @@ def refuse_outside_terminal(flag, why, arguments=()):
 
 
 def mark_waiting():
-    """Note when a hook first found no choice made, so the choice can catch up from there."""
+    """Note when a hook first found backups not set up, so --setup can catch up from there."""
     try:
         WAITING.parent.mkdir(parents=True, exist_ok=True)
         os.close(os.open(WAITING, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -890,7 +890,7 @@ def setup():
 
     The secret key comes from age-keygen through a pipe and goes nowhere but the
     terminal. A backup is encrypted to the public half and opened with that key, and only
-    once that works is the choice recorded.
+    once that works is the key recorded.
     """
     refuse_outside_terminal("--setup", "the recovery code it shows would otherwise be written to a "
                             "session's transcript and sent to the model")
@@ -905,7 +905,7 @@ def setup():
         sys.exit(f"scrubscript: age-keygen failed: {made.stderr.decode(errors='replace').strip()}")
     public = subprocess.run([keygen, "-y"], input=f"{secret}\n".encode(), capture_output=True)
     recipient = public.stdout.decode().strip()
-    # A backup made and opened before anything is recorded: the choice must work.
+    # A backup made and opened before anything is recorded: the key must work.
     with tempfile.TemporaryDirectory(prefix="scrubscript-setup-") as workdir:
         sealed = Path(workdir) / "probe.age"
         with open(sealed, "wb") as dst:
@@ -932,7 +932,7 @@ def setup():
     again = RECIPIENTS.is_file()
     write_choice(RECIPIENTS, "# The public key scrubscript encrypts its backups to. Its secret half is the\n"
                  "# recovery code --setup showed once; it is kept nowhere on this machine.\n" + recipient + "\n")
-    NO_BACKUPS.unlink(missing_ok=True)
+    OPTED_OUT.unlink(missing_ok=True)
     print("Backups are on: every redaction can be undone with the recovery code you saved.")
     if again:
         print("Backups made before this keep needing the recovery code you had then; the new one opens "
@@ -940,18 +940,8 @@ def setup():
     return catch_up()
 
 
-def no_backups():
-    """--no-backups: redact with no backup from now on. --setup turns backups on again."""
-    refuse_outside_terminal("--no-backups", "turning backups off is a choice only you can make")
-    write_choice(NO_BACKUPS, "Made by scrubscript --no-backups: redactions are made with no backup.\n"
-                 "Run scrubscript --setup to keep an undo for each one again.\n")
-    RECIPIENTS.unlink(missing_ok=True)
-    print("Backups are off: scrubscript redacts with no undo from now on. Run --setup to turn them on.")
-    return catch_up()
-
-
 def catch_up():
-    """Scrub the sessions that ended while no choice was made: a sweep, here and now."""
+    """Scrub the sessions that ended while backups were not set up: a sweep, here and now."""
     print("Scrubbing the sessions that ended in the meantime...", flush=True)
     return sweep()
 
@@ -1263,13 +1253,15 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     summary = ", ".join(f"{n} {rule}" for rule, n in rules.most_common())
     if apply and restoring(path):
         return f"SKIP {path}: a restore of it is in progress ({summary})"
+    if apply and backup_target() is None:
+        return f"SKIP {path}: backups are not set up, and no scrub runs without one ({summary})"
     if appended_to:
         scanned_stamp = stamp(path)
     elif stamp(path) != scanned_stamp:
         return f"SKIP {path}: changed since the scan ({summary})"
 
     seen, kept, lock = set(), None, None
-    encrypting, changes, occurrences = backup_target() is not None, [], Counter()
+    changes, occurrences = [], Counter()
     rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
     check_json = path.suffix in (".jsonl", ".json")
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
@@ -1280,12 +1272,11 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
                     seen.update(present)
                     if out:
                         out.write(new)
-                        if encrypting:
-                            digest = hashlib.sha256(new).hexdigest()
-                            if new != held:
-                                changes.append(stretch(held, new, digest, occurrences[digest],
-                                                       [(rule_of.get(s, "?"), s) for s in present]))
-                            occurrences[digest] += 1
+                        digest = hashlib.sha256(new).hexdigest()
+                        if new != held:
+                            changes.append(stretch(held, new, digest, occurrences[digest],
+                                                   [(rule_of.get(s, "?"), s) for s in present]))
+                        occurrences[digest] += 1
             except Unclean:
                 if out:
                     out.close()
@@ -1305,7 +1296,7 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             else:
                 st = path.stat()
                 try:
-                    kept = keep_changes(path, changes) if encrypting else None
+                    kept = keep_changes(path, changes)
                 except OSError as error:
                     os.unlink(out.name)
                     return f"SKIP {path}: its original could not be kept ({error.strerror or error})"
@@ -1428,13 +1419,11 @@ def doctor():
         report("ok", f"your rules: {rules}" if rules.is_file()
                else f"no rules file at {rules}; the stock rules apply")
 
-    reason, target = not_redacting(), backup_target()
+    reason = not_redacting()
     if reason:
         report("FAIL", not_redacting_message(reason))
-    elif target:
-        report("ok", f"each redaction is kept encrypted to {target}, in {backup_folder()}")
     else:
-        report("ok", f"backups are off ({NO_BACKUPS}): redactions cannot be undone")
+        report("ok", f"each redaction is kept encrypted to {backup_target()}, in {backup_folder()}")
 
     if PROJECTS.is_dir():
         report("ok", f"{sum(1 for _ in session_ids())} session(s) under {PROJECTS}")
@@ -1544,7 +1533,7 @@ def start_apart(name, args, projects, delay):
         return why is None, why or "detached process"
     # --setenv=HOME: a unit gets the user manager's HOME, which is not this one when a
     # second Claude Code install runs under a HOME of its own.
-    # The XDG folders too: the choice about backups and the rules are found through them.
+    # The XDG folders too: the backup key and the rules are found through them.
     settings = ["--setenv=HOME"] + [f"--setenv={key}" for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")
                                     if os.environ.get(key)] + [
         f"--setenv={key}={value}" for key, value in sorted(env.items()) if key.startswith("SCRUBSCRIPT_")]
@@ -1612,7 +1601,7 @@ def session_end():
             sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
         else:
             sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
-        if not_redacting() == NO_CHOICE:
+        if not_redacting() == NO_SETUP:
             mark_waiting()
     except Exception as error:  # noqa: BLE001 - see the docstring
         result = f"failed: {error}"
@@ -1694,7 +1683,7 @@ def session_start():
         projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
         reason = not_redacting()
         if reason:
-            if reason == NO_CHOICE:
+            if reason == NO_SETUP:
                 mark_waiting()
             notice = not_redacting_message(reason)
             result = f"not redacting ({not_redacting_short(reason)})"
@@ -1841,8 +1830,8 @@ def sweep():
     one leaves at once.
 
     While no scrub may rewrite a file, a sweep scrubs nothing and keeps its record as it
-    was, so the first sweep after the choice reaches every session that ended meanwhile.
-    A hook that found no choice made left a mark of when, and the sweep looks back to a
+    was, so the first sweep after --setup reaches every session that ended meanwhile.
+    A hook that found backups not set up left a mark of when, and the sweep looks back to a
     day before it, however long ago that was.
     """
     STATE.parent.mkdir(parents=True, exist_ok=True)
@@ -1942,7 +1931,6 @@ def main():
                         help="with --restore, an age identity file that opens the backups, in place of the code")
     parser.add_argument("--setup", action="store_true",
                         help="turn backups on: make a key, keep its public half, show the recovery code once")
-    parser.add_argument("--no-backups", action="store_true", help="redact with no backup from now on")
     parser.add_argument("--filter", action="store_true",
                         help="print standard input with its secrets redacted, for text not yet in a transcript")
     parser.add_argument("--session-end", action="store_true",
@@ -1967,8 +1955,6 @@ def main():
         sys.exit(doctor())
     if args.setup:
         sys.exit(setup())
-    if args.no_backups:
-        sys.exit(no_backups())
     if args.sweep:
         sys.exit(sweep())
     if args.filter:

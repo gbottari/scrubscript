@@ -1,8 +1,8 @@
 # Backups
 
-Nothing is redacted until you choose about backups, in a terminal of your own: `scrubscript --setup` turns them on and shows the recovery code once, and `scrubscript --no-backups` redacts with no undo.
+Nothing is redacted until you set up backups, in a terminal of your own: `scrubscript --setup` makes the key and shows the recovery code once. No scrub runs without a backup.
 
-With backups on, each scrub keeps, for every line it changes, the stretch it replaced and where that stretch sits, encrypted by `age` to the public key `--setup` made. A one-megabyte line with one token costs a backup of a few hundred bytes. The records reach `age` on its standard input, so no readable copy touches the disk. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted, and the next session start names the reason: no age, or a key in the recipients file that age cannot use.
+Each scrub keeps, for every line it changes, the stretch it replaced and where that stretch sits, encrypted by `age` to the public key `--setup` made. A one-megabyte line with one token costs a backup of a few hundred bytes. The records reach `age` on its standard input, so no readable copy touches the disk. A file whose backup cannot be made, because `age` is missing or the key is not a key, is not redacted, and the next session start names the reason: no age, or a key in the recipients file that age cannot use.
 
 To undo a redaction, run this in a terminal of your own:
 
@@ -16,11 +16,13 @@ It asks for the recovery code and hands it to `age` on its standard input. It re
 
 Backups live in `~/.local/state/scrubscript/backups`. A backup lasts as long as its file: the sweep removes the backups of a file that is gone, and none expires by age. A backup made by an earlier scrubscript, which kept whole lines, is not read, and the sweep removes it 14 days after it was made, as that version did. One recovery code opens every backup made since its setup, so a code that leaks exposes every redacted secret whose file still exists: rotate the keys that leaked anyway.
 
-A lost recovery code cannot be replaced, and the backups made for it stay closed. Running `--setup` again starts a new code for the backups made from then on. `--no-backups` turns backups off, and `--setup` turns them on again.
+A lost recovery code cannot be replaced, and the backups made for it stay closed. Running `--setup` again starts a new code for the backups made from then on.
+
+An earlier scrubscript offered `--no-backups`, to redact with no undo. It is gone: an install that chose it redacts nothing until `--setup` is run, and the next session start says so.
 
 ## What cannot be undone
 
 - **Live redaction.** It replaces text on its way in, and keeps no backup. A secret that a command prints once and nowhere else is replaced before anyone can read it. This includes the file Claude Code saves an over-long tool output in, which live redaction rewrites.
-- **A scrub made after `--no-backups`.**
+- **A scrub made after `--no-backups`**, by an earlier scrubscript.
 - **A lost recovery code.**
 - **A file deleted since.** Its backups go with it.

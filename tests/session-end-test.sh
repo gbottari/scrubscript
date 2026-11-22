@@ -20,8 +20,9 @@ chmod +x "$tmp/bin/systemd-run"
 export PATH="$tmp/bin:$PATH" SCRUBSCRIPT_HOOK_LOG="$tmp/log" SCRUBSCRIPT_STATE="$tmp/state/last-full-scrub.json"
 export SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config"
 unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS CLAUDECODE
-# As a user who opted out of backups: until a choice is made, no scrub rewrites a file.
-mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
+# As a user who set up backups: without a backup key no scrub rewrites a file.
+mkdir -p "$tmp/config/scrubscript"
+age-keygen 2> /dev/null | age-keygen -y > "$tmp/config/scrubscript/backup-recipients.txt"
 # Ends in this run's process id: a suite running beside this one must not hold a
 # session of the same name, or each sees the other's as in use.
 sid=$(printf '11111111-2222-4333-8444-%012d' "$$")

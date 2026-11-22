@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs one real Claude Code session with the plugin loaded and checks what the two
-# hooks did to it. With no choice made about backups the session is left as it is;
-# opting out then scrubs it. It needs `claude` on PATH and no login: the hooks run, and the
+# hooks did to it. With backups not set up the session is left as it is; --setup then
+# scrubs it. It needs `claude` and age on PATH and no login: the hooks run, and the
 # prompt reaches the transcript, before the session finds out it has none. The config
 # folder and scrubscript's state are temporary, so nothing of yours is touched.
 set -u
@@ -33,16 +33,17 @@ case "$(cat "$tmp/state/started/$sid" 2> /dev/null)" in
     ''|*[!0-9]*) bad "the SessionStart hook recorded the session's process: $(ls "$tmp/state/started" 2>&1)" ;;
     *) ok "the SessionStart hook recorded the session's process" ;;
 esac
-grep -q "SessionEnd reason=.* session=$sid: not scheduled (no choice about backups made)" "$tmp/state/hooks.log" 2> /dev/null \
-    && ok "with no choice made, the SessionEnd hook scheduled nothing" \
-    || bad "with no choice made, the SessionEnd hook scheduled nothing: $(cat "$tmp/state/hooks.log" 2>&1)"
+grep -q "SessionEnd reason=.* session=$sid: not scheduled (backups not set up)" "$tmp/state/hooks.log" 2> /dev/null \
+    && ok "with backups not set up, the SessionEnd hook scheduled nothing" \
+    || bad "with backups not set up, the SessionEnd hook scheduled nothing: $(cat "$tmp/state/hooks.log" 2>&1)"
 sleep 4
 grep -qF "$token" "$transcript" && ok "and the transcript is left as it was" || bad "and the transcript is left as it was"
 
-# Opting out, at a terminal, scrubs the session that ended while no choice was made.
-python3 "$here/tests/at-terminal.py" "$here/scrubscript.py" --no-backups > "$tmp/optout.out" 2>&1
-if ! grep -qF "$token" "$transcript" && grep -qF '[redacted]' "$transcript"; then ok "opting out redacts the token from the transcript"
-else bad "opting out redacts the token from the transcript: $(cat "$tmp/optout.out" "$tmp/state/hooks.log" 2>&1)"; fi
+# Setup, at a terminal, scrubs the session that ended before it ran. Its output holds
+# the recovery code, so it goes to no file.
+said=$(python3 "$here/tests/at-terminal.py" --answer 'Press Enter' '' -- "$here/scrubscript.py" --setup 2>&1)
+if ! grep -qF "$token" "$transcript" && grep -qF '[redacted]' "$transcript"; then ok "setup redacts the token from the transcript"
+else bad "setup redacts the token from the transcript: $(printf '%s' "$said" | grep -v SECRET; cat "$tmp/state/hooks.log" 2>&1)"; fi
 python3 -c 'import json, sys
 for line in open(sys.argv[1]): json.loads(line)' "$transcript" && ok "every line still parses" || bad "every line still parses"
 

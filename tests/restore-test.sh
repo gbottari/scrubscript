@@ -239,14 +239,11 @@ grep -qF '[redacted]' "$tmp/files/own.txt" && "$here/scrubscript.py" --restore -
     && cmp -s "$tmp/files/own.txt" "$tmp/files/own.orig" && ok "a key of the user's own backs up, and restores with --identity" \
     || bad "a key of the user's own backs up, and restores with --identity: $(cat "$tmp/own.out")"
 
-# Opted out: a scrub writes no backup, and a restore says there is nothing to put back.
-at_terminal "$here/scrubscript.py" --no-backups > /dev/null 2>&1
-rm -rf "$backups"
-printf 'GITHUB_TOKEN=%s\n' "$(fresh)" > "$tmp/files/out.txt"
-"$here/scrubscript.py" --apply "$tmp/files/out.txt" > /dev/null 2>&1
-rc=0; "$here/scrubscript.py" --restore "$tmp/files/out.txt" < /dev/null > "$tmp/nothing.out" 2>&1 || rc=$?
-if grep -qF '[redacted]' "$tmp/files/out.txt" && [ ! -e "$backups" ] && [ $rc != 0 ] && grep -q 'nothing to put back' "$tmp/nothing.out"; then
-    ok "opted out: a scrub writes no backup, and a restore finds nothing"
-else bad "opted out: a scrub writes no backup, and a restore finds nothing: $(cat "$tmp/nothing.out")"; fi
+# A file no scrub backed up: a restore says there is nothing to put back.
+printf 'GITHUB_TOKEN=[redacted]\n' > "$tmp/files/none.txt"
+rc=0; "$here/scrubscript.py" --restore "$tmp/files/none.txt" < /dev/null > "$tmp/nothing.out" 2>&1 || rc=$?
+if [ $rc != 0 ] && grep -q 'nothing to put back' "$tmp/nothing.out"; then
+    ok "a file with no backup: a restore finds nothing to put back"
+else bad "a file with no backup: a restore finds nothing to put back: $(cat "$tmp/nothing.out")"; fi
 
 [ $fail = 0 ] && echo "all passed" || exit 1

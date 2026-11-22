@@ -129,7 +129,7 @@ def wrap(text):
 
 
 def main():
-    for tool in ("gitleaks", "rsvg-convert", "ffmpeg"):
+    for tool in ("gitleaks", "age", "age-keygen", "rsvg-convert", "ffmpeg"):
         if not shutil.which(tool):
             sys.exit(f"make-demo: {tool} is not installed")
     with tempfile.TemporaryDirectory(prefix="scrubscript-demo-") as tmp:
@@ -137,9 +137,12 @@ def main():
         home = tmp / "you"
         paths = make_home(home)
         audit = run(home, "--all")
-        # The visitor chooses about backups before anything is rewritten.
+        # The visitor sets up backups before anything is rewritten: a key pair made here
+        # stands in for the one --setup makes at a terminal.
         (home / ".config/scrubscript").mkdir(parents=True)
-        (home / ".config/scrubscript/no-backups").touch()
+        secret = subprocess.run(["age-keygen"], capture_output=True, text=True, check=True).stdout
+        public = subprocess.run(["age-keygen", "-y"], input=secret, capture_output=True, text=True, check=True).stdout
+        (home / ".config/scrubscript/backup-recipients.txt").write_text(public)
         target = paths[0]
         session = target.stem
         apply = run(home, "--apply", "--ended", session)

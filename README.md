@@ -25,7 +25,7 @@ scrubscript is a Claude Code plugin. A few seconds after a session ends it scans
 - **A killed session is covered too.** A crash runs no hook, so the next session to start scrubs what that one left.
 - **It finds the awkward ones.** A key printed across two JSON fields, a token that ends on an escaped quote, a secret that only shows once a base64 blob is decoded, a private key spread over many lines.
 - **A pasted secret is cleaned everywhere Claude Code kept it**: the transcript, the prompt history in `~/.claude/history.jsonl` and a large paste in `~/.claude/paste-cache`.
-- **A redaction can be undone.** With backups on, scrubscript keeps an encrypted copy of what it replaces, which only your recovery code opens. [Backups](https://github.com/gbottari/scrubscript/blob/main/docs/backups.md).
+- **A redaction can be undone.** scrubscript keeps an encrypted copy of what it replaces, which only your recovery code opens. [Backups](https://github.com/gbottari/scrubscript/blob/main/docs/backups.md).
 - **Or redact before it is stored.** With [live redaction](https://github.com/gbottari/scrubscript/blob/main/docs/live-redaction.md) turned on, a secret is replaced as it comes in, before the model reads it.
 
 ## 🔍 See what your transcripts hold
@@ -40,7 +40,7 @@ It lists each file that holds a secret, never the secret itself, and ends with t
 
 ## 🚀 Install
 
-You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 or later and [age](https://github.com/FiloSottile/age): `brew install gitleaks age`, or your package manager.
+You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 or later, which finds the secrets, and [age](https://github.com/FiloSottile/age), which encrypts the backup every redaction keeps: `brew install gitleaks age`, or your package manager. Without age, scrubscript redacts nothing.
 
 1. Install the plugin, in a terminal:
 
@@ -48,7 +48,7 @@ You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitl
    claude plugin install scrubscript --marketplace gbottari/scrubscript
    ```
 
-2. Choose whether to keep an undo for every redaction. scrubscript redacts nothing until you do, and the next session start tells you the command to run.
+2. Set up backups, in a terminal of your own and outside Claude Code: `scrubscript --setup` shows the recovery code that undoes every redaction, once. scrubscript redacts nothing until you do, and the next session start tells you the command to run.
 
 3. Check that it works: end a session, then read `~/.local/state/scrubscript/hooks.log` (or under `$XDG_STATE_HOME`, when you set it):
 
@@ -73,8 +73,8 @@ To run scrubscript without the plugin, see [INSTALL.md](https://github.com/gbott
 
 - **Rotate any key that leaked.** Redacting a transcript limits where the key can be read. It does not make the key safe again, and whatever Claude Code sent to the model has already left your machine.
 - **The secret is on disk for the whole session**, unless [live redaction](https://github.com/gbottari/scrubscript/blob/main/docs/live-redaction.md) is on. The scrub starts seconds after the session ends.
-- **Some redactions cannot be undone**: everything live redaction replaces, every scrub after `--no-backups`, and every backup whose recovery code is lost. [What cannot be undone](https://github.com/gbottari/scrubscript/blob/main/docs/backups.md#what-cannot-be-undone).
-- **A rewind into a scrubbed session writes `[redacted]` into your file**, because the copies a rewind restores from are scrubbed too. With backups on, [it can be put back](https://github.com/gbottari/scrubscript/blob/main/docs/limits.md).
+- **Some redactions cannot be undone**: everything live redaction replaces, and every backup whose recovery code is lost. [What cannot be undone](https://github.com/gbottari/scrubscript/blob/main/docs/backups.md#what-cannot-be-undone).
+- **A rewind into a scrubbed session writes `[redacted]` into your file**, because the copies a rewind restores from are scrubbed too. [It can be put back](https://github.com/gbottari/scrubscript/blob/main/docs/limits.md).
 
 The rest, such as what happens when Claude Code changes its file layout, is in [Limits](https://github.com/gbottari/scrubscript/blob/main/docs/limits.md).
 
@@ -109,8 +109,7 @@ scrubscript --apply path/to/file     # or any file or folder
 scrubscript --all --apply            # every session and the whole prompt history; later runs skip sessions untouched since
 scrubscript --status                 # when the last full scrub ran, how many sessions changed since
 scrubscript --doctor                 # check gitleaks, your rules, the folders and the hooks
-scrubscript --setup                  # turn backups on, and see the recovery code once
-scrubscript --no-backups             # redact with no backup from now on
+scrubscript --setup                  # set up backups, and see the recovery code once
 scrubscript --restore path/to/file   # put back what scrubscript redacted there; asks for the recovery code
 ```
 

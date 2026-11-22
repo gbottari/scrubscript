@@ -19,8 +19,10 @@ export SCRUBSCRIPT_REGISTRY="$tmp/registry"
 # Away from the rules file of whoever runs the test.
 export XDG_CONFIG_HOME="$tmp/config"
 unset SCRUBSCRIPT_RULES CLAUDECODE
-# As a user who opted out of backups: until a choice is made, no scrub rewrites a file.
-mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
+# As a user who set up backups: without a backup key no scrub rewrites a file. The key
+# pair is made here; its secret half stands in for the recovery code.
+mkdir -p "$tmp/config/scrubscript"
+age-keygen -o "$tmp/default.key" 2> /dev/null && age-keygen -y "$tmp/default.key" > "$tmp/config/scrubscript/backup-recipients.txt"
 mkdir -p "$tmp/registry"
 
 # Ends in this run's process id: a suite running beside this one must not hold a
@@ -333,9 +335,14 @@ printf 'token %s' "$key1" | SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrub
 if [[ $nofilter != 0 && ! -s "$tmp/filter5.out" ]]; then pass "--filter prints nothing when it cannot scan"
 else fail "--filter prints nothing when it cannot scan: exit $nofilter"; fi
 
-# The only backup is the encrypted one: nothing above asked for it, so none was made,
-# and a flag that asks for a readable copy is refused before any file is touched.
-if [[ ! -e "$tmp/state/backups" ]]; then pass "no backup is kept without a recipients file"; else fail "no backup is kept without a recipients file"; fi
+# The only backup is the encrypted one: what the scrubs above kept holds no readable
+# secret, and a flag that asks for a readable copy is refused before any file is touched.
+# The checks below start from no backups.
+readable=0
+for f in "$tmp/state/backups"/*; do [[ -e $f ]] && leaks "$f" && readable=1; done
+if [[ $readable == 0 && -n $(ls "$tmp/state/backups" 2> /dev/null) ]]; then pass "every scrub above kept a backup, and none is readable"
+else fail "every scrub above kept a backup, and none is readable"; fi
+rm -rf "$tmp/state/backups"
 restore
 refused=0
 "$here/scrubscript.py" --apply --backup "$tmp/backup" "$sid" > "$tmp/backup1.out" 2>&1 || refused=$?
@@ -353,11 +360,11 @@ else fail "--backup-to is refused as an unknown argument: exit $refused $(cat "$
 # A recipients file keeps a backup this machine cannot read: only the lines a scrub changes,
 # encrypted by age to a public key. Nothing readable is left beside the redacted file,
 # the secret key puts every line back, another key does not, and a file whose backup
-# cannot be made is not redacted. The key pair is made here. This suite runs as a user
-# who opted out, so each check that needs backups turns them on for its own run only.
+# cannot be made is not redacted. The key pair is made here. Each check that needs a key
+# of its own sets it for its own run only, and the suite's own key comes back after.
 choice="$tmp/config/scrubscript"
-backups_on() { printf '%s\n' "$1" > "$choice/backup-recipients.txt"; rm -f "$choice/no-backups"; }
-backups_off() { rm -f "$choice/backup-recipients.txt"; : > "$choice/no-backups"; }
+backups_on() { printf '%s\n' "$1" > "$choice/backup-recipients.txt"; }
+backups_off() { age-keygen -y "$tmp/default.key" > "$choice/backup-recipients.txt"; }
 enc="$tmp/state/backups"
 age-keygen -o "$tmp/backup.key" 2> /dev/null && to=$(age-keygen -y "$tmp/backup.key")
 age-keygen -o "$tmp/other.key" 2> /dev/null
@@ -589,7 +596,9 @@ else pass "no key value printed for the debug log and telemetry"; fi
 rm -rf "$tmp/debug" "$tmp/telemetry" "$tmp/file-history" "$tmp/newest-log.txt" "$SCRUBSCRIPT_STATE"
 
 # The prompt history gets its lines back where they are now: a prompt typed since stays.
+# The backups the suite's own key made of the history above are not this key's to open.
 plant_history
+rm -rf "$enc"
 backups_on "$to"
 "$here/scrubscript.py" --apply "$sid" > /dev/null
 backups_off
@@ -605,14 +614,14 @@ backups_on "age1notakey"
 badkey=0
 "$here/scrubscript.py" --apply "$sid" > "$tmp/enc-badkey.out" 2>&1 || badkey=$?
 backups_off
-if [[ $badkey == 4 ]] && grep -q 'not redacting: backups are on, and the key' "$tmp/enc-badkey.out" && grep -q -- '--no-backups' "$tmp/enc-badkey.out" \
+if [[ $badkey == 4 ]] && grep -q 'not redacting: the key in' "$tmp/enc-badkey.out" \
     && diff -r "$tmp/orig" "$tmp/projects" > /dev/null && [[ -z $(ls "$enc" 2> /dev/null) ]]; then pass "a key that cannot encrypt: nothing is redacted, no backup is left, and the run says why"
 else fail "a key that cannot encrypt: nothing is redacted, no backup is left, and the run says why: exit $badkey $(cat "$tmp/enc-badkey.out")"; fi
 noage=0
 backups_on "$to"
 SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --apply "$sid" > "$tmp/enc-noage.out" 2>&1 || noage=$?
 backups_off
-if [[ $noage == 4 ]] && grep -q 'not redacting: backups are on, and age' "$tmp/enc-noage.out" && grep -q -- '--no-backups' "$tmp/enc-noage.out" \
+if [[ $noage == 4 ]] && grep -q 'not redacting: age, which encrypts' "$tmp/enc-noage.out" \
     && diff -r "$tmp/orig" "$tmp/projects" > /dev/null; then pass "backups on and age missing: nothing is redacted, and the run says why"
 else fail "backups on and age missing: nothing is redacted, and the run says why: exit $noage $(cat "$tmp/enc-noage.out")"; fi
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Tests the choice about backups. Until the user runs --setup or --no-backups, no scrub
-# rewrites a file and each session start says so; a dry run and --filter still work.
-# --setup keeps only the public key and shows the recovery code once, on a terminal;
-# both commands refuse to run without one or inside Claude Code, and both scrub what
-# ended while no choice was made. A set-up install whose age is gone redacts nothing.
+# Tests that backups are mandatory. Until the user runs --setup, no scrub rewrites a
+# file and each session start says so; a dry run and --filter still work. An install
+# that chose the removed --no-backups is treated the same, and told why. --setup keeps
+# only the public key and shows the recovery code once, on a terminal; it refuses to run
+# without one or inside Claude Code, and scrubs what ended before it ran. A set-up
+# install whose age is gone redacts nothing.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd); fail=0
 tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
@@ -38,13 +39,13 @@ payload() { printf '{"session_id":"%s","source":"startup","reason":"other","tran
 # Runs a command on a terminal of its own.
 at_terminal() { python3 "$here/tests/at-terminal.py" "$@"; }
 
-# No choice made: --apply rewrites nothing and names both ways out.
+# Not set up: --apply rewrites nothing and names --setup.
 session 11111111 120
 cp "$(file 11111111)" "$tmp/orig.jsonl"
 rc=0; "$here/scrubscript.py" --apply --ended "$(sid 11111111)" > "$tmp/apply.out" 2>&1 || rc=$?
 if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && grep -q -- '--setup' "$tmp/apply.out" \
-    && grep -q -- '--no-backups' "$tmp/apply.out"; then ok "no choice: --apply rewrites nothing and names both commands"
-else bad "no choice: --apply rewrites nothing and names both commands: exit $rc $(cat "$tmp/apply.out")"; fi
+    && ! grep -q -- '--no-backups' "$tmp/apply.out"; then ok "no choice: --apply rewrites nothing and names --setup alone"
+else bad "no choice: --apply rewrites nothing and names --setup alone: exit $rc $(cat "$tmp/apply.out")"; fi
 rc=0; "$here/scrubscript.py" --all --apply > "$tmp/all.out" 2>&1 || rc=$?
 [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && ok "no choice: --all --apply rewrites nothing" \
     || bad "no choice: --all --apply rewrites nothing: exit $rc $(cat "$tmp/all.out")"
@@ -63,16 +64,16 @@ else bad "no choice: a key in SCRUBSCRIPT_BACKUP_TO does not count as one: exit 
 # No choice made: a session end schedules nothing, and a session start says why, once.
 printf '%s' "$(payload 11111111)" | "$here/scrubscript.py" --session-end
 [ ! -e "$tmp/args" ] && ! ls "$tmp/state/pending/"* > /dev/null 2>&1 \
-    && grep -q "SessionEnd .*not scheduled (no choice about backups made)" "$tmp/log" \
+    && grep -q "SessionEnd .*not scheduled (backups not set up)" "$tmp/log" \
     && ok "no choice: a session end schedules nothing" || bad "no choice: a session end schedules nothing: $(cat "$tmp/log")"
 said=$(printf '%s' "$(payload 22222222)" | "$here/scrubscript.py" --session-start); rc=$?
 if [ $rc = 0 ] && printf '%s' "$said" | python3 -c 'import json, sys
 said = json.load(sys.stdin)
 assert list(said) == ["systemMessage"], said
 text = said["systemMessage"]
-assert "not redacting" in text and "--setup" in text and "--no-backups" in text, text'; then
-    ok "no choice: a session start shows one notice naming both commands"
-else bad "no choice: a session start shows one notice naming both commands: exit $rc $said"; fi
+assert "not redacting" in text and "--setup" in text and "--no-backups" not in text, text'; then
+    ok "no choice: a session start shows one notice naming --setup alone"
+else bad "no choice: a session start shows one notice naming --setup alone: exit $rc $said"; fi
 [ -e "$tmp/state/waiting-since" ] && ok "no choice: the first hook marks when the wait began" || bad "no choice: the first hook marks when the wait began"
 
 # No choice made: a sweep run by hand scrubs nothing and keeps its record for later.
@@ -81,18 +82,17 @@ if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && ! ls "$tmp/stat
     && [ -e "$tmp/state/waiting-since" ]; then ok "no choice: a sweep scrubs nothing and records nothing"
 else bad "no choice: a sweep scrubs nothing and records nothing: exit $rc $(cat "$tmp/sweep.out")"; fi
 
-# Both commands refuse to run without a terminal, and inside Claude Code.
-for flag in --setup --no-backups; do
-    rc=0; "$here/scrubscript.py" $flag < /dev/null > "$tmp/refused.out" 2>&1 || rc=$?
-    [ $rc != 0 ] && grep -q 'in a terminal and outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
-        && ok "$flag refuses without a terminal" || bad "$flag refuses without a terminal: exit $rc $(cat "$tmp/refused.out")"
-    rc=0; CLAUDECODE=1 at_terminal "$here/scrubscript.py" $flag > "$tmp/refused.out" 2>&1 || rc=$?
-    [ $rc != 0 ] && grep -q 'outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
-        && ok "$flag refuses inside Claude Code" || bad "$flag refuses inside Claude Code: exit $rc $(cat "$tmp/refused.out")"
-    # The refusal carries the whole command, so whoever asked an agent for it has one line to paste.
-    grep -qF "$here/scrubscript.py $flag" "$tmp/refused.out" \
-        && ok "a refused $flag prints the command to run in a terminal" || bad "a refused $flag prints the command to run in a terminal: $(cat "$tmp/refused.out")"
-done
+# Setup refuses to run without a terminal, and inside Claude Code.
+flag=--setup
+rc=0; "$here/scrubscript.py" $flag < /dev/null > "$tmp/refused.out" 2>&1 || rc=$?
+[ $rc != 0 ] && grep -q 'in a terminal and outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
+    && ok "$flag refuses without a terminal" || bad "$flag refuses without a terminal: exit $rc $(cat "$tmp/refused.out")"
+rc=0; CLAUDECODE=1 at_terminal "$here/scrubscript.py" $flag > "$tmp/refused.out" 2>&1 || rc=$?
+[ $rc != 0 ] && grep -q 'outside Claude Code' "$tmp/refused.out" && [ ! -e "$choice" ] \
+    && ok "$flag refuses inside Claude Code" || bad "$flag refuses inside Claude Code: exit $rc $(cat "$tmp/refused.out")"
+# The refusal carries the whole command, so whoever asked an agent for it has one line to paste.
+grep -qF "$here/scrubscript.py $flag" "$tmp/refused.out" \
+    && ok "a refused $flag prints the command to run in a terminal" || bad "a refused $flag prints the command to run in a terminal: $(cat "$tmp/refused.out")"
 
 # Each of the two ends must be a terminal: setup refuses when only one is.
 rc=0; at_terminal sh -c "'$here/scrubscript.py' --setup > '$tmp/piped.out'" > /dev/null 2>&1 || rc=$?
@@ -121,6 +121,22 @@ if [ $rc != 0 ] && grep -q $'\x1b\\[?1049h' "$tmp/stopped.out" && [ ! -e "$choic
     ok "the code is shown on the alternate screen, and a setup stopped there records no choice"
 else bad "the code is shown on the alternate screen, and a setup stopped there records no choice: exit $rc"; fi
 
+# --no-backups is gone: it is refused as an unknown argument, and records nothing.
+rc=0; at_terminal "$here/scrubscript.py" --no-backups > "$tmp/gone.out" 2>&1 || rc=$?
+[ $rc = 2 ] && grep -q 'unrecognized arguments: --no-backups' "$tmp/gone.out" && [ ! -e "$choice" ] \
+    && ok "--no-backups is refused as an unknown argument" || bad "--no-backups is refused as an unknown argument: exit $rc $(cat "$tmp/gone.out")"
+
+# An install that chose --no-backups before it was removed redacts nothing, and the
+# notice says why.
+mkdir -p "$choice" && : > "$choice/no-backups"
+rc=0; "$here/scrubscript.py" --apply --ended "$(sid 11111111)" > "$tmp/optedout.out" 2>&1 || rc=$?
+said=$(printf '%s' "$(payload 22222222)" | "$here/scrubscript.py" --session-start)
+if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && printf '%s' "$said" | python3 -c 'import json, sys
+text = json.load(sys.stdin)["systemMessage"]
+assert "not redacting" in text and "no longer offered" in text and "--setup" in text, text'; then
+    ok "opted out before: nothing is redacted, and the notice says --no-backups is gone"
+else bad "opted out before: nothing is redacted, and the notice says --no-backups is gone: exit $rc $said"; fi
+
 # Setup catches up: a session that ended four days ago, after the wait began five days
 # ago, and one last written half a day before the wait began.
 aged $((5 * 1440)) "$tmp/state/waiting-since"
@@ -137,6 +153,7 @@ else bad "setup keeps only the public key, and the recovery code is in no file: 
 if ! leaks 11111111 && ! leaks 33333333 && ! leaks 44444444 && [ ! -e "$tmp/state/waiting-since" ]; then
     ok "setup scrubs every session that ended while no choice was made"
 else bad "setup scrubs every session that ended while no choice was made"; fi
+[ ! -e "$choice/no-backups" ] && ok "setup removes the mark --no-backups left" || bad "setup removes the mark --no-backups left"
 [ -n "$(ls "$tmp/state/backups/"*.age 2> /dev/null)" ] && ok "and backs each change up" || bad "and backs each change up"
 
 # With the choice made, a session start shows nothing.
@@ -148,8 +165,8 @@ said=$(printf '%s' "$(payload 22222222)" | "$here/scrubscript.py" --session-star
 session 55555555 0; rm -f "$tmp/args"
 printf '%s' "$(payload 55555555)" | SCRUBSCRIPT_AGE="$tmp/no-age" "$here/scrubscript.py" --session-end
 said=$(printf '%s' "$(payload 66666666)" | SCRUBSCRIPT_AGE="$tmp/no-age" SCRUBSCRIPT_SWEEP_MINUTES=0 "$here/scrubscript.py" --session-start)
-if [ ! -e "$tmp/args" ] && leaks 55555555 && grep -q 'not scheduled (backups are on and age is not installed)' "$tmp/log" \
-    && printf '%s' "$said" | grep -q 'age, which encrypts them, is not installed'; then
+if [ ! -e "$tmp/args" ] && leaks 55555555 && grep -q 'not scheduled (age is not installed)' "$tmp/log" \
+    && printf '%s' "$said" | grep -q 'age, which encrypts the backups, is not installed'; then
     ok "age removed after setup: nothing is redacted, and the notice says why"
 else bad "age removed after setup: nothing is redacted, and the notice says why: $said"; fi
 
@@ -166,10 +183,10 @@ if [ $rc = 4 ] && cmp -s "$(file 88888888)" "$tmp/orig88.jsonl" && grep -qF "$re
 else bad "a key that is not a key: --apply rewrites nothing, and names the recipients file: exit $rc $(cat "$tmp/badkey.out")"; fi
 printf '%s' "$(payload 88888888)" | "$here/scrubscript.py" --session-end
 said=$(printf '%s' "$(payload 66666666)" | SCRUBSCRIPT_SWEEP_MINUTES=0 "$here/scrubscript.py" --session-start)
-if [ ! -e "$tmp/args" ] && leaks 88888888 && grep -q 'not scheduled (backups are on and the key in the recipients file cannot be used)' "$tmp/log" \
+if [ ! -e "$tmp/args" ] && leaks 88888888 && grep -q 'not scheduled (the key in the recipients file cannot be used)' "$tmp/log" \
     && printf '%s' "$said" | python3 -c 'import json, sys
 text = json.load(sys.stdin)["systemMessage"]
-assert "not redacting" in text and "cannot be used" in text and "--setup" in text and "--no-backups" in text, text'; then
+assert "not redacting" in text and "cannot be used" in text and "--setup" in text, text'; then
     ok "a key that is not a key: a session end schedules nothing, and a session start says why"
 else bad "a key that is not a key: a session end schedules nothing, and a session start says why: $said"; fi
 # A sweep while the key is bad keeps its record; once the file is fixed, the next sweep
@@ -181,13 +198,5 @@ rc=0; SCRUBSCRIPT_QUIET_MINUTES=0 "$here/scrubscript.py" --sweep > "$tmp/fixed.o
 if [ $swept_early = 4 ] && [ $rc = 0 ] && ! leaks 88888888 && [ "$(ls "$tmp/state/backups" 2> /dev/null | wc -l)" -gt "$made" ]; then
     ok "once the key is fixed, the next sweep scrubs the session and backs it up"
 else bad "once the key is fixed, the next sweep scrubs the session and backs it up: exit $rc $(cat "$tmp/fixed.out")"; fi
-session 99999999 0
-
-# Opting out scrubs what is waiting, with no backup.
-rm -rf "$tmp/state/backups"
-SCRUBSCRIPT_QUIET_MINUTES=0 at_terminal "$here/scrubscript.py" --no-backups > "$tmp/optout.out" 2>&1; rc=$?
-if [ $rc = 0 ] && ! leaks 99999999 && [ -e "$choice/no-backups" ] && [ ! -e "$choice/backup-recipients.txt" ] \
-    && [ ! -e "$tmp/state/backups" ]; then ok "opting out scrubs what was waiting, and keeps no backup"
-else bad "opting out scrubs what was waiting, and keeps no backup: exit $rc $(cat "$tmp/optout.out")"; fi
 
 [ $fail = 0 ] && echo "all passed" || exit 1
