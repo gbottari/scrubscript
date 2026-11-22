@@ -17,7 +17,7 @@ debug log, the telemetry events it could not send, and its file-history folder, 
 copies of the files it edited. A path is scanned as given, file or folder. --all runs every session,
 each in its own memory-capped scope, so one huge transcript cannot exhaust the
 machine. It ends with one count: the distinct secrets found, how many sessions hold
-one, and how many of each gitleaks rule. A finished --all --apply records when it ran, and the next --all skips
+one, how many of each gitleaks rule, and how many sessions were skipped or failed. A finished --all --apply records when it ran, and the next --all skips
 every session untouched since then; --full scans them all regardless. Every --all
 also reads the whole prompt history and paste cache, for a prompt whose transcript
 is gone and a paste no prompt names, and each debug log, telemetry file and
@@ -1720,13 +1720,13 @@ def scope_prefix():
 
 
 def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None):
-    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, failures).
+    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, ids whose run failed).
 
     ended says the sessions are known to be over, so their runs drop the quiet period.
     tally, a folder, gets each run's list of secrets, in a file named for its place in sessions.
     """
     me = os.path.abspath(__file__)
-    unfinished, skipped, failed = set(), set(), 0
+    unfinished, skipped, failed = set(), set(), set()
     for i, sid in enumerate(sessions):
         cmd = scope + [sys.executable, me, *(["--apply"] if apply else []),
                        *(["--ended"] if ended else []), sid]
@@ -1734,7 +1734,7 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         lines = proc.stdout.splitlines()
         if proc.returncode != 0:
-            failed += 1
+            failed.add(sid)
             lines.append(f"FAILED {sid}: exit {proc.returncode}")
         for line in lines:
             if line.startswith("SKIP"):
@@ -1748,10 +1748,12 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
     return unfinished, skipped, failed
 
 
-def closing_count(tally, n_sessions, apply, unscanned):
+def closing_count(tally, n_sessions, apply, unscanned, unread):
     """One line: the distinct secrets the runs in the tally folder found, the sessions
     holding one, and a count per rule. The first n_sessions runs are sessions; the rest
-    are the prompt history, the paste cache and the files no transcript owns."""
+    are the prompt history, the paste cache and the files no transcript owns. unread of
+    those sessions were skipped or failed: the line names them, so that it never reads
+    as an all-clear for a session nothing looked at."""
     rule_of, sessions, others = {}, 0, 0
     for path in Path(tally).glob("*.jsonl"):
         records = []
@@ -1774,11 +1776,14 @@ def closing_count(tally, n_sessions, apply, unscanned):
     if others:
         where += f" and {others} other file{'' if others == 1 else 's'} (prompt history, pastes, debug logs)"
     if not rule_of:
-        line = f"no secrets found in {n_sessions} session{'' if n_sessions == 1 else 's'}"
+        read = n_sessions - unread
+        line = f"no secrets found in {read} session{'' if read == 1 else 's'}"
     else:
         rules = Counter(rule_of.values())
         line = (f"{'redacted' if apply else 'found'} {len(rule_of)} secret{'' if len(rule_of) == 1 else 's'} "
                 f"in {where}: " + ", ".join(f"{n} {rule}" for rule, n in sorted(rules.items(), key=lambda kv: (-kv[1], kv[0]))))
+    if unread:
+        line += f"; {unread} session{'' if unread == 1 else 's'} skipped or failed"
     if unscanned:
         line += f"; the {unscanned} unchanged since the last full scrub were not read, --full reads them"
     return line
@@ -1804,10 +1809,11 @@ def run_all(apply, full):
              if since is None or str(p) in pinned
              or max((f.stat().st_mtime for f in files_under([p])), default=0) >= since]
     with tempfile.TemporaryDirectory(prefix="scrubscript-tally-") as tally:
-        unfinished, _, failed = scrub_each(changed + rest, apply, scope, tally=tally)
+        unfinished, skipped, failed = scrub_each(changed + rest, apply, scope, tally=tally)
         print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
               f"{len(unfinished)} left unfinished")
-        print(closing_count(tally, len(changed), apply, len(sessions) - len(changed)))
+        print(closing_count(tally, len(changed), apply, len(sessions) - len(changed),
+                            len((skipped | failed) & set(changed))))
     if apply:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({
@@ -1894,9 +1900,9 @@ def sweep():
             entry.unlink(missing_ok=True)
         elif not os.path.isfile(path):
             entry.unlink(missing_ok=True)
-    failed += failed_restored
+    failed |= failed_restored
     again = recent | skipped | skipped_due
-    failed += failed_due
+    failed |= failed_due
     partial = record.with_suffix(".tmp")
     partial.write_text(json.dumps({"since": started, "rescan": sorted(again)}, indent=2) + "\n")
     os.replace(partial, record)
@@ -1911,7 +1917,7 @@ def sweep():
     if over or due or present:
         restored = f" and {len(present)} restored file(s)" if present else ""
         print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} sweep: {len(over) + len(due)} session(s){restored} scanned, "
-              f"{failed} failed, {len(again)} to look at again", flush=True)
+              f"{len(failed)} failed, {len(again)} to look at again", flush=True)
     return 0
 
 

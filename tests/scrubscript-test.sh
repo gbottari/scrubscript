@@ -186,7 +186,7 @@ else fail "the count says which sessions it did not read: $(cat "$tmp/count2.out
 # from the whole lines, so the full scrub is still recorded after it.
 mkdir -p "$tmp/tally"
 printf '{"rule": "github-pat", "sha256": "aa"}\n{"rule": "gitl' > "$tmp/tally/0.jsonl"
-if PYTHONPATH="$here" python3 -c 'import scrubscript, sys; print(scrubscript.closing_count(sys.argv[1], 1, True, 0))' "$tmp/tally" > "$tmp/cut.out" 2>&1 \
+if PYTHONPATH="$here" python3 -c 'import scrubscript, sys; print(scrubscript.closing_count(sys.argv[1], 1, True, 0, 0))' "$tmp/tally" > "$tmp/cut.out" 2>&1 \
     && grep -qx 'redacted 1 secret in 1 session: 1 github-pat' "$tmp/cut.out"; then
     pass "a cut-off line in a run's list of secrets does not stop the count"
 else fail "a cut-off line in a run's list of secrets does not stop the count: $(tail -1 "$tmp/cut.out")"; fi
@@ -200,6 +200,10 @@ kill "$holder"; holder=
 if grep -q 'a process still names it' "$tmp/pin1.out" && grep -q 'would redact 3 secret' "$tmp/pin2.out"; then
     pass "session in use during a full scrub is rescanned"
 else fail "session in use during a full scrub is rescanned: $(cat "$tmp/pin1.out" "$tmp/pin2.out")"; fi
+# The closing count must not read as an all-clear for a session that was never read.
+if tail -1 "$tmp/pin1.out" | grep -qx 'no secrets found in 0 sessions; 1 session skipped or failed'; then
+    pass "the count leaves out a session skipped as in use, and says so"
+else fail "the count leaves out a session skipped as in use, and says so: $(tail -1 "$tmp/pin1.out")"; fi
 
 # Without a systemd user manager (a systemd-run that fails its probe) --all still runs
 # each session, with no memory cap, and says so.
