@@ -863,6 +863,10 @@ def install_hint(package):
                              ("dnf", "sudo dnf install"), ("zypper", "sudo zypper install"),
                              ("apk", "sudo apk add"), ("brew", "brew install")):
         if shutil.which(manager):
+            # Checked 2026-11-22: Ubuntu 24.04 to 26.04 and Debian 13 package gitleaks 8.16.
+            if package == "gitleaks" and manager == "apt-get":
+                return (f"{command} {package} only if your release packages 8.19 or later, which Ubuntu 24.04 "
+                        "and Debian 13 do not; otherwise https://github.com/gitleaks/gitleaks/releases")
             return f"{command} {package}"
     return f"see {INSTALL_PAGES[package]}"
 

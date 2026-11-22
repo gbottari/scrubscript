@@ -90,6 +90,16 @@ else bad "no gitleaks: a session start names it, with the install command: exit 
 grep -q "SessionStart .*not redacting (gitleaks is not installed)" "$tmp/log" \
     && ok "no gitleaks: the hook log says why" || bad "no gitleaks: the hook log says why: $(cat "$tmp/log")"
 
+# apt's gitleaks is too old on current Ubuntu and Debian, so its hint names the releases too.
+if [ "$(uname)" = Linux ]; then
+    printf '#!/bin/sh\n' > "$tmp/bin/apt-get" && chmod +x "$tmp/bin/apt-get"
+    said=$(printf '%s' "$(payload 22222222)" | SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --session-start)
+    rm -f "$tmp/bin/apt-get"
+    printf '%s' "$said" | grep -q 'apt install gitleaks only if your release packages 8.19' \
+        && printf '%s' "$said" | grep -q 'gitleaks/releases' \
+        && ok "no gitleaks on apt: the hint warns of the old package" || bad "no gitleaks on apt: the hint warns of the old package: $said"
+fi
+
 # No choice made: a sweep run by hand scrubs nothing and keeps its record for later.
 rc=0; SCRUBSCRIPT_QUIET_MINUTES=0 "$here/scrubscript.py" --sweep > "$tmp/sweep.out" 2>&1 || rc=$?
 if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && ! ls "$tmp/state"/sweep-*.json > /dev/null 2>&1 \
