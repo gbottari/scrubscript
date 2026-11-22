@@ -102,6 +102,28 @@ other=$(fresh)
 out=$(printf 'token %s\n' "$other" | live)
 [ "$out" = "token [redacted]" ] && ok "another value still is" || bad "another value still is: $out"
 
+# Two different tokens in identical text cannot be told apart: a restore puts neither
+# in the other's place. A piece whose longer text is its own is still put back.
+same=22222222-2222-4333-8444-555555555555
+twin="$tmp/claude/projects/-x/$same.jsonl"
+a=$(fresh); b=$(fresh); c=$(fresh)
+for value in "$a" "$b"; do
+    printf 'GITHUB_TOKEN=%s' "$value" | "$here/scrubscript.py" --filter --live "$twin" > "$tmp/piece"
+    python3 -c 'import json, sys; print(json.dumps({"text": open(sys.argv[1]).read()}))' "$tmp/piece" >> "$twin"
+done
+printf 'a line of its own GITHUB_TOKEN=%s and its tail' "$c" | "$here/scrubscript.py" --filter --live "$twin" > "$tmp/piece"
+python3 -c 'import json, sys; print(json.dumps({"text": open(sys.argv[1]).read()}))' "$tmp/piece" >> "$twin"
+at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '' \
+    -- "$here/scrubscript.py" --restore "$twin" > "$tmp/twin.out" 2>&1
+if ! grep -qF -e "$a" -e "$b" "$twin" && [ "$(grep -c 'GITHUB_TOKEN=\[redacted\]"' "$twin")" = 2 ]; then
+    ok "two tokens in identical text: neither is written in the other's place"
+else bad "two tokens in identical text: neither is written in the other's place: $(cat "$tmp/twin.out")"; fi
+grep -qF "$c" "$twin" && ok "a piece with text of its own is still put back" || bad "a piece with text of its own is still put back: $(cat "$tmp/twin.out")"
+grep -q 'cannot be told apart' "$tmp/twin.out" && [ "$(ls "$backups"/*.unplaced 2> /dev/null | wc -l)" = 2 ] \
+    && ok "the restore says so, and keeps both backups" || bad "the restore says so, and keeps both backups: $(cat "$tmp/twin.out")"
+[ "$(grep -cE '^ +[0-9]+  github-pat' "$tmp/twin.out")" = 3 ] && ok "and still offers each value to keep" || bad "and still offers each value to keep: $(cat "$tmp/twin.out")"
+rm -f "$twin"
+
 # The sweep removes the live backups once the transcript is gone.
 rm -rf "$transcript" "$tmp/claude/projects/-x/$sid"
 "$here/scrubscript.py" --sweep > /dev/null 2>&1

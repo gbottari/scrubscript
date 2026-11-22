@@ -1197,12 +1197,44 @@ def session_files(transcript):
     return [transcript] + (sorted(p for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else [])
 
 
-def put_back_live(transcript, records):
+def live_key(record):
+    return record["before"], record["now"], record["after"], record["was"]
+
+
+def blocked_live(records):
+    """The keys of the records whose text also stands for a different value.
+
+    A record is found by its text alone, so one whose text equals, or lies inside, the
+    text of a record holding another value could write its value in that one's place.
+    """
+    forms = {}
+    for record in records:
+        shown = record["before"] + record["now"] + record["after"]
+        forms[live_key(record)] = (shown, escape(shown))
+    keys = list(forms)
+    return {key for key in keys
+            if any(other[3] != key[3] and any(mine in theirs for mine in forms[key] for theirs in forms[other])
+                   for other in keys)}
+
+
+def live_records_of(path, binary, opener, code):
+    """Every record in the live backups of one transcript that this key opens."""
+    records = []
+    for backup in live_backups_of(path):
+        opened = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if opened.returncode == 0:
+            records += [json.loads(line) for line in opened.stdout.splitlines()[1:]]
+    return records
+
+
+def put_back_live(transcript, records, blocked=frozenset()):
     """Put back what live redaction replaced, found by its text; (a report, the records put back, the files changed).
 
     A record's text is looked for in the transcript and in each file under its
     session's folder, as it was filtered and JSON-escaped once, and every place it
-    stands is put back. A file is replaced the way a scrub replaces one: not if it
+    stands is put back, since one piece can be stored more than once. A record in
+    blocked is left out. A file is replaced the way a scrub replaces one: not if it
     changed meanwhile.
     """
     placed, changed = [], []
@@ -1213,7 +1245,8 @@ def put_back_live(transcript, records):
         pairs = [(shown, back)] + [(escape(shown), escape(back))] * (escape(shown) != shown)
         forms.append([(a.encode(errors="surrogateescape"), b.encode(errors="surrogateescape")) for a, b in pairs])
     # A record with almost no context around [redacted] would match other redactions.
-    forms = [pairs if len(record["before"]) + len(record["after"]) >= MIN_LIVE_CONTEXT else []
+    forms = [pairs if len(record["before"]) + len(record["after"]) >= MIN_LIVE_CONTEXT
+             and live_key(record) not in blocked else []
              for record, pairs in zip(records, forms)]
     hits = [False] * len(records)
     for path in session_files(transcript):
@@ -1308,6 +1341,7 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
     """
     failed = False
     for path, backups in todo:
+        blocked = blocked_live(live_records_of(path, binary, opener, code))
         for backup in backups:
             opened = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if code else None)
@@ -1324,9 +1358,17 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
                 break
             records = [json.loads(line) for line in lines[1:]]
             if header.get("kind") == LIVE:
-                report, put, changed = put_back_live(path, records)
+                report, put, changed = put_back_live(path, records, blocked)
                 restored.update(changed)
                 print(report)
+                unsure = [record for record in records if live_key(record) in blocked]
+                if unsure:
+                    print(f"  {len(unsure)} stretch(es) cannot be told apart from another value in identical "
+                          "text, so they were not put back; they stay encrypted, and can still be kept below")
+                    failed = True
+                    for record in unsure:
+                        for secret in record.get("secrets", []):
+                            values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
                 if not put:
                     # Each live backup stands alone, so one not found stops no other.
                     os.replace(backup, backup.with_name(backup.name + ".unplaced"))
