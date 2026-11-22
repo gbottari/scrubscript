@@ -76,6 +76,20 @@ assert "not redacting" in text and "--setup" in text and "--no-backups" not in t
 else bad "no choice: a session start shows one notice naming --setup alone: exit $rc $said"; fi
 [ -e "$tmp/state/waiting-since" ] && ok "no choice: the first hook marks when the wait began" || bad "no choice: the first hook marks when the wait began"
 
+# No gitleaks: a session start says so, with the command that installs it here, and
+# keeps it out of the model's context like every notice.
+said=$(printf '%s' "$(payload 22222222)" | SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --session-start); rc=$?
+if [ $rc = 0 ] && printf '%s' "$said" | python3 -c 'import json, re, sys
+said = json.load(sys.stdin)
+assert list(said) == ["systemMessage"], said
+text = said["systemMessage"]
+assert "not redacting" in text and "gitleaks" in text and "--setup" not in text, text
+assert re.search(r"Install it \((sudo \S+ (install|-S|add) gitleaks|brew install gitleaks|see https://github.com/gitleaks)", text), text'; then
+    ok "no gitleaks: a session start names it, with the install command"
+else bad "no gitleaks: a session start names it, with the install command: exit $rc $said"; fi
+grep -q "SessionStart .*not redacting (gitleaks is not installed)" "$tmp/log" \
+    && ok "no gitleaks: the hook log says why" || bad "no gitleaks: the hook log says why: $(cat "$tmp/log")"
+
 # No choice made: a sweep run by hand scrubs nothing and keeps its record for later.
 rc=0; SCRUBSCRIPT_QUIET_MINUTES=0 "$here/scrubscript.py" --sweep > "$tmp/sweep.out" 2>&1 || rc=$?
 if [ $rc = 4 ] && cmp -s "$(file 11111111)" "$tmp/orig.jsonl" && ! ls "$tmp/state"/sweep-*.json > /dev/null 2>&1 \

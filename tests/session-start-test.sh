@@ -73,8 +73,9 @@ p=$(payload cccccccc startup)
 [ "$(FAKE_EXIT=1 hook "$p")" = "exit=0" ] && grep -q "session=$(sid cccccccc): no sweep (systemd-run failed" "$tmp/log" \
     && ok "systemd-run failure logged, exit 0" || bad "systemd-run failure logged, exit 0"
 : > "$tmp/log"
-[ "$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" hook "$p")" = "exit=0" ] && [ ! -e "$tmp/args" ] && [ ! -s "$tmp/log" ] \
-    && ok "no gitleaks: no sweep, nothing logged, exit 0" || bad "no gitleaks: no sweep, nothing logged, exit 0"
+said=$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" hook "$p")
+[ "${said##*$'\n'}" = "exit=0" ] && [ ! -e "$tmp/args" ] && grep -q "not redacting (gitleaks is not installed)" "$tmp/log" \
+    && ok "no gitleaks: no sweep, the reason logged, exit 0" || bad "no gitleaks: no sweep, the reason logged, exit 0: $said $(cat "$tmp/log")"
 
 # Stands in for a Claude Code process: it lists itself in the registry as running the
 # session, runs the hook, and exits.

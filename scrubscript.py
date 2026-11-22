@@ -179,7 +179,8 @@ OPTED_OUT = DEFAULT_RULES.parent / "no-backups"
 # The values the user kept at a restore, which no scrub redacts again: one JSON line
 # each, with the rule, the first four characters and the SHA-256, never the value.
 KEPT = DEFAULT_RULES.parent / "kept.jsonl"
-# When a hook first found backups not set up: the catch-up sweep looks back from here.
+# When a hook first found gitleaks missing or backups not set up: the catch-up sweep
+# looks back from here.
 WAITING = STATE.parent / "waiting-since"
 # Exit status of a scrub refused because no backup can be made.
 NOT_REDACTING = 4
@@ -326,8 +327,7 @@ def need_gitleaks():
     binary = gitleaks()
     if not binary:
         sys.exit("scrubscript: gitleaks is not installed, and it does the detection. Install it "
-                 "(brew install gitleaks, or see https://github.com/gitleaks/gitleaks#installing), "
-                 "or name its binary in SCRUBSCRIPT_GITLEAKS.")
+                 f"({install_hint('gitleaks')}), or name its binary in SCRUBSCRIPT_GITLEAKS.")
     return binary
 
 
@@ -778,16 +778,24 @@ def age_keygen():
     return str(beside) if beside and os.access(beside, os.X_OK) else shutil.which("age-keygen")
 
 
-def age_install_hint():
-    """The command that installs age on this platform."""
+# Where to read how to install each tool, for a platform with no package manager known here.
+INSTALL_PAGES = {"age": "https://github.com/FiloSottile/age#installation",
+                 "gitleaks": "https://github.com/gitleaks/gitleaks#installing"}
+
+
+def install_hint(package):
+    """The command that installs age or gitleaks with this platform's package manager.
+
+    scrubscript names the command and never runs it, nor downloads a binary itself.
+    """
     if sys.platform == "darwin":
-        return "brew install age"
-    for manager, command in (("apt-get", "sudo apt install age"), ("pacman", "sudo pacman -S age"),
-                             ("dnf", "sudo dnf install age"), ("zypper", "sudo zypper install age"),
-                             ("apk", "sudo apk add age"), ("brew", "brew install age")):
+        return f"brew install {package}"
+    for manager, command in (("apt-get", "sudo apt install"), ("pacman", "sudo pacman -S"),
+                             ("dnf", "sudo dnf install"), ("zypper", "sudo zypper install"),
+                             ("apk", "sudo apk add"), ("brew", "brew install")):
         if shutil.which(manager):
-            return command
-    return "see https://github.com/FiloSottile/age#installation"
+            return f"{command} {package}"
+    return f"see {INSTALL_PAGES[package]}"
 
 
 def backup_target():
@@ -796,7 +804,9 @@ def backup_target():
 
 
 # Why no scrub may rewrite a file.
-NO_SETUP, NO_AGE, BAD_KEY = "no setup", "no age", "bad key"
+NO_GITLEAKS, NO_SETUP, NO_AGE, BAD_KEY = "no gitleaks", "no setup", "no age", "bad key"
+# The reasons a fresh install has, which leave no sweep record to catch up from.
+WAITS = (NO_GITLEAKS, NO_SETUP)
 
 
 def key_error():
@@ -816,7 +826,12 @@ def key_error():
 
 
 def not_redacting():
-    """Why no scrub may rewrite a file, or None: backups not set up, or a backup that cannot be made."""
+    """Why no scrub may rewrite a file, or None: nothing to find secrets with, or no backup to keep."""
+    return NO_GITLEAKS if not gitleaks() else backup_problem()
+
+
+def backup_problem():
+    """Why no backup can be made, or None: backups not set up, no age, or a key age cannot use."""
     if backup_target() is None:
         return NO_SETUP
     if not age():
@@ -834,6 +849,9 @@ def own_command():
 def not_redacting_message(reason):
     """What to tell the user about a refusal, with the command for each way out."""
     cmd = own_command()
+    if reason == NO_GITLEAKS:
+        return (f"scrubscript is not redacting: gitleaks, which finds the secrets, is not installed. "
+                f"Install it ({install_hint('gitleaks')}), version 8.19 or later.")
     if reason == NO_SETUP:
         before = ("Redacting with no backup is no longer offered, so the --no-backups choice made here "
                   "no longer applies. " if OPTED_OUT.exists() else "")
@@ -843,12 +861,12 @@ def not_redacting_message(reason):
         return (f"scrubscript is not redacting: the key in {RECIPIENTS} cannot be used ({key_error()}). "
                 f"Fix the key in that file, or run `{cmd} --setup` in a terminal for a new key.")
     return (f"scrubscript is not redacting: age, which encrypts the backups, is not installed. "
-            f"Install it ({age_install_hint()}).")
+            f"Install it ({install_hint("age")}).")
 
 
 def not_redacting_short(reason):
     """The refusal in a few words, for the hook log."""
-    return {NO_SETUP: "backups not set up", NO_AGE: "age is not installed",
+    return {NO_GITLEAKS: "gitleaks is not installed", NO_SETUP: "backups not set up", NO_AGE: "age is not installed",
             BAD_KEY: "the key in the recipients file cannot be used"}[reason]
 
 
@@ -870,7 +888,7 @@ def refuse_outside_terminal(flag, why, arguments=()):
 
 
 def mark_waiting():
-    """Note when a hook first found backups not set up, so --setup can catch up from there."""
+    """Note when a hook first found nothing redacting, so the first sweep after can catch up from there."""
     try:
         WAITING.parent.mkdir(parents=True, exist_ok=True)
         os.close(os.open(WAITING, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -897,7 +915,7 @@ def setup():
     binary, keygen = age(), age_keygen()
     if not binary or not keygen:
         sys.exit(f"scrubscript: age is not installed, and it encrypts the backups. Install it "
-                 f"({age_install_hint()}), then run --setup again. Nothing was changed.")
+                 f"({install_hint("age")}), then run --setup again. Nothing was changed.")
     made = subprocess.run([keygen], capture_output=True)
     secret = next((line for line in made.stdout.decode(errors="replace").splitlines()
                    if line.startswith("AGE-SECRET-KEY-")), None)
@@ -1098,7 +1116,7 @@ def restore(paths, identity):
     """
     binary = age()
     if not binary:
-        sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({age_install_hint()}).")
+        sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({install_hint("age")}).")
     live, failed, todo, values = live_sessions(), False, [], {}
     for path in paths:
         backups = backups_of(path)
@@ -1393,8 +1411,7 @@ def doctor():
 
     binary = gitleaks()
     if not binary:
-        report("FAIL", "gitleaks is not installed, and it does the detection: brew install "
-               "gitleaks, or see https://github.com/gitleaks/gitleaks#installing")
+        report("FAIL", not_redacting_message(NO_GITLEAKS))
     else:
         # Planted at run time, so this file holds no credential-shaped literal.
         token = "gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36]
@@ -1419,7 +1436,8 @@ def doctor():
         report("ok", f"your rules: {rules}" if rules.is_file()
                else f"no rules file at {rules}; the stock rules apply")
 
-    reason = not_redacting()
+    # gitleaks has its own line above.
+    reason = backup_problem()
     if reason:
         report("FAIL", not_redacting_message(reason))
     else:
@@ -1552,8 +1570,6 @@ def start_apart(name, args, projects, delay):
 
 def schedule(sid, projects):
     """Start a scrub of one ended session after the delay; returns what was done."""
-    if not gitleaks():
-        return "not scheduled (gitleaks is not installed)"
     reason = not_redacting()
     if reason:
         return f"not scheduled ({not_redacting_short(reason)})"
@@ -1601,7 +1617,7 @@ def session_end():
             sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
         else:
             sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
-        if not_redacting() == NO_SETUP:
+        if not_redacting() in WAITS:
             mark_waiting()
     except Exception as error:  # noqa: BLE001 - see the docstring
         result = f"failed: {error}"
@@ -1683,12 +1699,11 @@ def session_start():
         projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
         reason = not_redacting()
         if reason:
-            if reason == NO_SETUP:
+            if reason in WAITS:
                 mark_waiting()
             notice = not_redacting_message(reason)
             result = f"not redacting ({not_redacting_short(reason)})"
-        # Without gitleaks there is nothing to start; --session-end logs that.
-        elif projects.is_dir() and gitleaks() and sweep_is_due():
+        elif projects.is_dir() and sweep_is_due():
             started, note = start_apart("sweep", ["--sweep"], projects, 0)
             result = "sweep started" + (f" ({note})" if note else "") if started else f"no sweep ({note})"
     except Exception as error:  # noqa: BLE001 - see the docstring

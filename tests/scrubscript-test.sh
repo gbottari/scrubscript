@@ -639,7 +639,7 @@ if [[ $doc == 0 ]] && grep -q '^ok .*gitleaks' "$tmp/doctor.out" && ! grep -q '^
 else fail "--doctor passes with gitleaks: exit $doc"; cat "$tmp/doctor.out"; fi
 doc=0
 SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --doctor > "$tmp/doctor2.out" 2>&1 || doc=$?
-if [[ $doc == 1 ]] && grep -q '^FAIL .*gitleaks is not installed' "$tmp/doctor2.out"; then pass "--doctor fails without gitleaks"
+if [[ $doc == 1 ]] && grep -q '^FAIL .*gitleaks, which finds the secrets, is not installed' "$tmp/doctor2.out"; then pass "--doctor fails without gitleaks"
 else fail "--doctor fails without gitleaks: exit $doc"; cat "$tmp/doctor2.out"; fi
 
 # With no SCRUBSCRIPT_STATE, the records and the hook log go under XDG_STATE_HOME.
