@@ -75,6 +75,14 @@ jobs:
         run: brew install gitleaks
       - run: tests/package-test.sh
 
+  # The Homebrew formula, installed from a tarball of this tree through a local tap,
+  # with its audit and its test block.
+  brew:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/brew-test.sh
+
   # One real Claude Code session with the plugin loaded. It needs no login.
   real-session:
     strategy:
