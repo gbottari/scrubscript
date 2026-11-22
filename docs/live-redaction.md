@@ -1,9 +1,10 @@
 # Live redaction
 
-By default a secret sits in the transcript until the session ends. With the plugin's option **Redact as text comes in** turned on, in `/config`, a secret is replaced before it is stored and before the model reads it:
+By default a secret sits in the transcript until the session ends. With the plugin's option **Redact as text comes in** turned on, in `/config`, a secret is replaced before it is stored and before the model reads it. Turning it on or off takes effect in the running session, with no restart.
 
 - **What you type.** The prompt goes to the model, the transcript and the prompt history already redacted.
-- **What a tool returns.** A command's output, a file Claude reads, the output of a command that failed, and output too long for the transcript, which Claude Code saves in a file of its own.
+- **What a tool returns.** A command's output, a file Claude reads, the output of a command that failed, an MCP tool's result, and output too long for the transcript, which Claude Code saves in a file of its own.
+- **What a `!` command prints.** The output of a command you run at the prompt with `!` is redacted on the screen, in the transcript, and in what the model reads next.
 - **What the model is sent of a file you mention with `@`.** The file's own record in the transcript is stored as it came, because Claude Code lets no plugin rewrite it; the scrub at the end of the session redacts that.
 
 It is off by default because it changes the session, where the scrub at the end does not:
@@ -12,7 +13,9 @@ It is off by default because it changes the session, where the scrub at the end 
 - The model cannot reuse a secret it was shown, such as a token one command printed for the next.
 - Each piece of text waits for a gitleaks scan on its way in: 0.12 to 0.18 seconds per piece on a laptop, measured with `scrubscript --filter`.
 
-Each replacement is backed up the way a scrub's is, so it [can be undone](backups.md), and a value you keep at a restore is never replaced again. Without a backup there is no live redaction: until backups are set up, while age is missing or while the key cannot be used, text goes on unchanged, and the session-start notice says why. Text that cannot be scanned goes on unchanged too, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
+Each replacement is backed up the way a scrub's is, so it [can be undone](backups.md), and a value you keep at a restore is never replaced again. Without a backup there is no live redaction: until backups are set up, while age is missing or while the key cannot be used, text goes on unchanged, and the session-start notice says why. Text that cannot be scanned goes on unchanged too, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's.
+
+On a Claude Code too old to run a plugin's hooks module (2.1.200 was tried), the option does nothing: secrets stay in the transcript until the session ends, and the scrub then works as usual.
 
 ## How it works
 

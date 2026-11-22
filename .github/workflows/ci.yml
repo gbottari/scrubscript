@@ -77,8 +77,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, claude: latest }
+          - { os: macos-latest, claude: latest }
+          # 2.1.200 runs no hooks modules. It must still load the two classic hooks
+          # from the hooks.json that names live.ts, or the scrub at session end is lost.
+          - { os: ubuntu-latest, claude: "2.1.200" }
     runs-on: ${{ matrix.os }}
+    env:
+      DISABLE_AUTOUPDATER: 1
     steps:
       - uses: actions/checkout@v4
       - name: Install gitleaks (Linux)
@@ -96,9 +103,13 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install age
       - name: Install Claude Code
+        if: matrix.claude == 'latest'
         run: |
           curl -fsSL https://claude.ai/install.sh | bash
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install Claude Code ${{ matrix.claude }}
+        if: matrix.claude != 'latest'
+        run: npm install -g "@anthropic-ai/claude-code@${{ matrix.claude }}"
       - run: claude --version
       - run: tests/real-session-test.sh
 
