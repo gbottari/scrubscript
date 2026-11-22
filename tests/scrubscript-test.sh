@@ -149,6 +149,9 @@ if [[ -f "$SCRUBSCRIPT_STATE" ]] && grep -q '1 unchanged since the last full scr
     && ! grep -q 'would redact' "$tmp/all2.out"; then
     pass "full scrub recorded, untouched session skipped next time"
 else fail "full scrub recorded, untouched session skipped next time: $(cat "$tmp/all2.out")"; fi
+if tail -1 "$tmp/all1.out" | grep -qx 'redacted 4 secrets in 1 session: 2 github-pat, 1 aws-access-token, 1 gitlab-pat'; then
+    pass "--all --apply ends with the count of what it redacted"
+else fail "--all --apply ends with the count of what it redacted: $(tail -1 "$tmp/all1.out")"; fi
 if "$here/scrubscript.py" --status | grep -q '0 session(s) to scan'; then pass "--status after a full scrub"
 else fail "--status after a full scrub"; fi
 printf '{"c":"token %s"}\n' "$key1" >> "$proj/$sid.jsonl"
