@@ -182,6 +182,16 @@ else fail "a dry run over every session ends with the count, and changes nothing
 if tail -1 "$tmp/count2.out" | grep -qx 'no secrets found in 0 sessions; the 1 unchanged since the last full scrub were not read, --full reads them'; then
     pass "the count says which sessions it did not read"
 else fail "the count says which sessions it did not read: $(cat "$tmp/count2.out")"; fi
+# Each file outside a session that holds a secret counts once: two pastes no prompt
+# names are two other files, though one run reads the whole paste cache.
+restore && mkdir -p "$tmp/paste-cache"
+printf 'token %s\n' "$key1" > "$tmp/paste-cache/aaaaaaaaaaaaaaaa.txt"
+printf 'token %s\n' "$key3" > "$tmp/paste-cache/bbbbbbbbbbbbbbbb.txt"
+"$here/scrubscript.py" --all --full > "$tmp/others.out"
+rm -rf "$tmp/paste-cache"
+if tail -1 "$tmp/others.out" | grep -qx 'found 4 secrets in 1 session and 2 other files (prompt history, pastes, debug logs): 2 github-pat, 1 aws-access-token, 1 gitlab-pat'; then
+    pass "the count takes each file outside a session as one"
+else fail "the count takes each file outside a session as one: $(tail -1 "$tmp/others.out")"; fi
 # A run killed while it lists its secrets leaves a cut-off last line. The count is made
 # from the whole lines, so the full scrub is still recorded after it.
 mkdir -p "$tmp/tally"

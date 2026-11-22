@@ -142,9 +142,9 @@ SWEEP_SECONDS = 60 * float(os.environ.get("SCRUBSCRIPT_SWEEP_MINUTES", "10"))
 # How far back the first sweep of a projects folder looks. Older sessions are --all's.
 FIRST_SWEEP_SECONDS = 24 * 3600
 # Under --all, the file each per-session run lists the secrets it redacted, or would, in:
-# one JSON line per secret with its rule and SHA-256, never the value. --all reads them
-# for its closing count, which no single run can make, since a secret repeats across
-# a session's files and across sessions.
+# one JSON line per secret with its rule, its SHA-256 and the file it is in, never the
+# value. --all reads them for its closing count, which no single run can make, since a
+# secret repeats across a session's files and across sessions.
 TALLY = os.environ.get("SCRUBSCRIPT_TALLY")
 # Sessions whose --apply left a secret behind or skipped them, so the next --all
 # rescans them however old their files are.
@@ -1331,7 +1331,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
         notes.append(f"{left} found only after decoding, left in place")
     if TALLY and seen:
         with open(TALLY, "a") as f:
-            f.writelines(json.dumps({"rule": rule_of.get(v, "?"), "sha256": digest_of(v)}) + "\n" for v in seen)
+            f.writelines(json.dumps({"rule": rule_of.get(v, "?"), "sha256": digest_of(v), "file": str(path)}) + "\n"
+                         for v in seen)
     verb = "redacted" if apply else "would redact"
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
@@ -1754,7 +1755,7 @@ def closing_count(tally, n_sessions, apply, unscanned, unread):
     are the prompt history, the paste cache and the files no transcript owns. unread of
     those sessions were skipped or failed: the line names them, so that it never reads
     as an all-clear for a session nothing looked at."""
-    rule_of, sessions, others = {}, 0, 0
+    rule_of, sessions, other_files = {}, 0, set()
     for path in Path(tally).glob("*.jsonl"):
         records = []
         for line in path.read_text().splitlines():
@@ -1769,10 +1770,12 @@ def closing_count(tally, n_sessions, apply, unscanned, unread):
         if int(path.stem) < n_sessions:
             sessions += 1
         else:
-            others += 1
+            # One run reads the whole paste cache, so its files are told apart by name.
+            other_files.update(r["file"] for r in records)
         for r in records:
             rule_of.setdefault(r["sha256"], r["rule"])
     where = f"{sessions} session{'' if sessions == 1 else 's'}"
+    others = len(other_files)
     if others:
         where += f" and {others} other file{'' if others == 1 else 's'} (prompt history, pastes, debug logs)"
     if not rule_of:
