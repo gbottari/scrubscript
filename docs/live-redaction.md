@@ -12,10 +12,10 @@ It is off by default because it changes the session, where the scrub at the end 
 - The model cannot reuse a secret it was shown, such as a token one command printed for the next.
 - Each piece of text waits for a gitleaks scan on its way in: 0.12 to 0.18 seconds per piece on a laptop, measured with `scrubscript --filter`.
 
-Text that cannot be scanned goes on unchanged, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
+Each replacement is backed up the way a scrub's is, so it [can be undone](backups.md), and a value you keep at a restore is never replaced again. Without a backup there is no live redaction: until backups are set up, while age is missing or while the key cannot be used, text goes on unchanged, and the session-start notice says why. Text that cannot be scanned goes on unchanged too, and the scrub at the end of the session stays in place behind it. Three things it does not reach: a prompt given on the command line, which Claude Code writes to the prompt history before any plugin sees it; a slash command's arguments; and the model's own words. What a subagent's tools return is covered like the main session's. MCP tools and `!` commands were not tested.
 
 ## How it works
 
-With the option on, a hooks module, `hooks/live.ts`, runs inside Claude Code. It passes each prompt and each tool result through `scrubscript --filter` before Claude Code stores it or sends it to the model. Every piece is scanned, so every piece waits for a gitleaks run. What it covers never reaches the transcript; what it does not reach, listed above, is left for the scrub at the end of the session.
+With the option on, a hooks module, `hooks/live.ts`, runs inside Claude Code. It passes each prompt and each tool result through `scrubscript --filter --live <transcript>` before Claude Code stores it or sends it to the model. Every piece is scanned, so every piece waits for a gitleaks run. What it covers never reaches the transcript; what it does not reach, listed above, is left for the scrub at the end of the session.
 
 scrubscript makes no network calls. The details, such as how it rewrites the prompt history while other sessions append to it, are in [docs/how-it-works.md](docs/how-it-works.md).

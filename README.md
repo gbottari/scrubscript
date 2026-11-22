@@ -73,7 +73,7 @@ To run scrubscript without the plugin, see [INSTALL.md](https://github.com/gbott
 
 - **Rotate any key that leaked.** Redacting a transcript limits where the key can be read. It does not make the key safe again, and whatever Claude Code sent to the model has already left your machine.
 - **The secret is on disk for the whole session**, unless [live redaction](https://github.com/gbottari/scrubscript/blob/main/docs/live-redaction.md) is on. The scrub starts seconds after the session ends.
-- **Some redactions cannot be undone**: everything live redaction replaces, and every backup whose recovery code is lost. [What cannot be undone](https://github.com/gbottari/scrubscript/blob/main/docs/backups.md#what-cannot-be-undone).
+- **Some redactions cannot be undone**: every backup whose recovery code is lost, and every file deleted since. [What cannot be undone](https://github.com/gbottari/scrubscript/blob/main/docs/backups.md#what-cannot-be-undone).
 - **A rewind into a scrubbed session writes `[redacted]` into your file**, because the copies a rewind restores from are scrubbed too. [It can be put back](https://github.com/gbottari/scrubscript/blob/main/docs/limits.md).
 
 The rest, such as what happens when Claude Code changes its file layout, is in [Limits](https://github.com/gbottari/scrubscript/blob/main/docs/limits.md).

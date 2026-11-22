@@ -5,7 +5,7 @@
     scrubscript [--apply] [--rules FILE] --all
     scrubscript --setup
     scrubscript --restore [--identity FILE] <path>...
-    scrubscript --filter < text
+    scrubscript --filter [--live TRANSCRIPT] < text
     scrubscript --status | --doctor
     scrubscript --session-end | --session-start | --sweep
 
@@ -385,14 +385,28 @@ def unkept(findings):
     return [f for f in findings if not f.get("Kept")]
 
 
-def filter_text():
+def filter_text(live=None):
     """--filter: standard input with its secrets redacted, on standard output.
 
     For text on its way into a transcript, before it is stored. Text that cannot be
     scanned or redacted cleanly is not printed at all, and the exit status says so:
     whether it then goes on as it was is the caller's choice.
+
+    live names the transcript of the session the text goes into, as live redaction
+    runs it. Then what is replaced is kept encrypted, filed with that transcript, before
+    the text is printed, and without a backup nothing is: with no backup key, no age or
+    no transcript the text is not printed and the exit status is NOT_REDACTING. Only
+    files are checked for first, so no age run is added to text with nothing to replace.
     """
-    text = sys.stdin.buffer.read()
+    if live is not None:
+        reason = (NO_GITLEAKS if not gitleaks() else NO_SETUP if backup_target() is None
+                  else NO_AGE if not age() else None)
+        if reason or not live:
+            print(not_redacting_message(reason) if reason else
+                  "scrubscript: no transcript to file the backup with, so nothing is replaced", file=sys.stderr)
+            sys.exit(NOT_REDACTING)
+    original, found = sys.stdin.buffer.read(), {}
+    text = original
     for _ in range(MAX_PASSES):
         with tempfile.TemporaryDirectory(prefix="scrubscript-") as workdir:
             findings = scan([], Path(workdir), text)
@@ -400,15 +414,65 @@ def filter_text():
             break
         lines = text.split(b"\n")
         lines = [line + b"\n" for line in lines[:-1]] + lines[-1:]
+        rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
         try:
-            new = b"".join(line for line, _, _ in redacted(lines, findings, None))
+            out = []
+            for line, _, present in redacted(lines, findings, None):
+                out.append(line)
+                found.update((value, rule_of.get(value, "?")) for value in present)
+            new = b"".join(out)
         except Unclean:
             sys.exit("scrubscript: a secret could not be redacted cleanly")
         if new == text:
             break
         text = new
+    if live and text != original:
+        try:
+            seal(Path(live), live_changes(original, text, found), LIVE)
+        except OSError as error:
+            print(f"scrubscript: the backup could not be made, so nothing is replaced: {error}", file=sys.stderr)
+            sys.exit(NOT_REDACTING)
     sys.stdout.buffer.write(text)
 
+
+# How much of the redacted text on each side of a live change its record keeps, to find it
+# by; a restore does not place a record with less than the minimum on both sides together.
+LIVE_CONTEXT, MIN_LIVE_CONTEXT = 32, 8
+
+
+def live_changes(was, now, secrets):
+    """The records of one piece of text live redaction changed, one per changed line.
+
+    One record per line keeps the cost to what the secrets cost, however far apart
+    they are; when a match over line breaks changed the line count, the whole changed
+    span is one record. Live redaction runs before the text is in any file, so a record
+    holds no position: the changed span of the redacted text with some context on each
+    side, and what stood there. The context runs across line breaks but stops at the
+    next change, so putting one record back leaves the context of the others as it was.
+    Cut on characters, so either can be JSON-escaped to match a transcript line. Each
+    record carries the secrets found anywhere in the piece.
+    """
+    was, now = was.decode(errors="surrogateescape"), now.decode(errors="surrogateescape")
+    old, new = was.split("\n"), now.split("\n")
+    pairs, at = [(was, now, 0)] if len(old) != len(new) else [], 0
+    if not pairs:
+        for a, b in zip(old, new):
+            if a != b:
+                pairs.append((a, b, at))
+            at += len(b) + 1
+    spans = []
+    for a, b, lo in pairs:
+        start = common_prefix(a, b)
+        tail = common_prefix(a[start:][::-1], b[start:][::-1])
+        spans.append((lo + start, lo + len(b) - tail, a[start:len(a) - tail]))
+    held = [{"rule": rule, "value": base64.b64encode(value).decode()} for value, rule in sorted(secrets.items())]
+    records = []
+    for n, (start, end, stood) in enumerate(spans):
+        floor = spans[n - 1][1] if n else 0
+        ceiling = spans[n + 1][0] if n + 1 < len(spans) else len(now)
+        records.append({"before": now[max(floor, start - LIVE_CONTEXT):start], "now": now[start:end],
+                        "after": now[end:min(ceiling, end + LIVE_CONTEXT)], "was": stood, "secrets": held})
+    return records
 
 def parses(line):
     try:
@@ -761,9 +825,14 @@ def path_key(path):
 
 
 def backups_of(path):
-    """The encrypted backups of one file, newest first: they are named for a hash of its path."""
+    """The scrub's encrypted backups of one file, newest first: they are named for a hash of its path."""
     name = path_key(path)
-    return sorted(backup_folder().glob(f"{name}.*.age"), reverse=True)
+    return sorted((p for p in backup_folder().glob(f"{name}.*.age") if f".{LIVE}." not in p.name), reverse=True)
+
+
+def live_backups_of(path):
+    """The backups live redaction filed with one transcript, newest first."""
+    return sorted(backup_folder().glob(f"{path_key(path)}.{LIVE}.*.age"), reverse=True)
 
 
 def age():
@@ -855,7 +924,8 @@ def not_redacting_message(reason):
     if reason == NO_SETUP:
         before = ("Redacting with no backup is no longer offered, so the --no-backups choice made here "
                   "no longer applies. " if OPTED_OUT.exists() else "")
-        return (f"scrubscript is not redacting until you set up backups. {before}In a terminal no agent can "
+        return (f"scrubscript is not redacting, at a session's end or as text comes in, until you set up backups. "
+                f"{before}In a terminal no agent can "
                 f"read, run `{cmd} --setup`: it shows the recovery code that undoes every redaction.")
     if reason == BAD_KEY:
         return (f"scrubscript is not redacting: the key in {RECIPIENTS} cannot be used ({key_error()}). "
@@ -997,22 +1067,34 @@ def stretch(was, now, line, occurrence, secrets):
 
 
 def keep_changes(path, changes):
-    """Encrypt what puts each changed line back, before the rewrite; returns the backup.
+    """Encrypt what puts each changed line back, before the rewrite; returns the backup."""
+    return seal(path, changes)
 
-    The backup is encrypted to the public key the choice names, so this machine can
-    write it and only the holder of the secret key can read it. The records reach age on
-    its standard input: no readable copy of them touches the disk. A sidecar beside the
-    backups names the file, so the sweep can tell when it is gone without opening one.
+
+# The middle of a live backup's name: its records find their text, and hold no position.
+LIVE = "live"
+
+
+def seal(path, changes, kind=None):
+    """Encrypt these records, filed with one file; returns the backup.
+
+    The backup is encrypted to the public key in the recipients file, so this machine
+    can write it and only the holder of the secret key can read it. The records reach
+    age on its standard input: no readable copy of them touches the disk. A sidecar
+    beside the backups names the file, so the sweep can tell when it is gone without
+    opening one, and removes the file's backups of either kind with it.
     """
     recipient = backup_target()
     binary = age()
     if not binary:
         raise OSError("age is not installed, and it encrypts the backup")
+    if not recipient:
+        raise OSError("backups are not set up")
     folder = backup_folder()
     os.makedirs(folder, mode=0o700, exist_ok=True)
     name = path_key(path)
-    backup = folder / f"{name}.{time.time_ns()}.age"
-    records = [{"path": str(path.resolve()), "format": BACKUP_FORMAT}] + changes
+    backup = folder / f"{name}.{kind + '.' if kind else ''}{time.time_ns()}.age"
+    records = [{"path": str(path.resolve()), "format": BACKUP_FORMAT, **({"kind": kind} if kind else {})}] + changes
     fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as dst:
         run = subprocess.run([binary, "-R", recipient], input="".join(json.dumps(r) + "\n" for r in records).encode(),
@@ -1105,6 +1187,67 @@ def put_back(path, records):
             restored)
 
 
+def session_files(transcript):
+    """A transcript and every file under its session's folder: where live redaction's text lands."""
+    folder = transcript.with_suffix("")
+    return [transcript] + (sorted(p for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else [])
+
+
+def put_back_live(transcript, records):
+    """Put back what live redaction replaced, found by its text; (a report, the records put back, the files changed).
+
+    A record's text is looked for in the transcript and in each file under its
+    session's folder, as it was filtered and JSON-escaped once, and every place it
+    stands is put back. A file is replaced the way a scrub replaces one: not if it
+    changed meanwhile.
+    """
+    placed, changed = [], []
+    forms = []
+    for record in records:
+        shown = record["before"] + record["now"] + record["after"]
+        back = record["before"] + record["was"] + record["after"]
+        pairs = [(shown, back)] + [(escape(shown), escape(back))] * (escape(shown) != shown)
+        forms.append([(a.encode(errors="surrogateescape"), b.encode(errors="surrogateescape")) for a, b in pairs])
+    # A record with almost no context around [redacted] would match other redactions.
+    forms = [pairs if len(record["before"]) + len(record["after"]) >= MIN_LIVE_CONTEXT else []
+             for record, pairs in zip(records, forms)]
+    hits = [False] * len(records)
+    for path in session_files(transcript):
+        before = stamp(path)
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        new = data
+        for i, pairs in enumerate(forms):
+            for shown, back in pairs:
+                if shown in new:
+                    new, hits[i] = new.replace(shown, back), True
+        if new == data:
+            continue
+        if stamp(path) != before:
+            return f"SKIP {transcript}: {path} changed while restoring", [], []
+        st = path.stat()
+        partial = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+        with partial:
+            partial.write(new)
+        os.chmod(partial.name, st.st_mode & 0o7777)
+        os.replace(partial.name, path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        changed.append(path)
+    placed = [record for record, hit in zip(records, hits) if hit]
+    if not placed:
+        return f"SKIP {transcript}: none of the text live redaction replaced is there", [], []
+    missing = len(records) - len(placed)
+    return (f"restored {len(placed)} live redaction(s) in {len(changed)} file(s) of {transcript}"
+            + (f"; {missing} no longer there" if missing else ""), placed, changed)
+
+
+def escape(text):
+    """Text as it stands inside a JSON string in a transcript line."""
+    return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
 def restore(paths, identity):
     """Undo the redactions of these files from their encrypted backups, newest first; 1 when one could not be.
 
@@ -1119,7 +1262,7 @@ def restore(paths, identity):
         sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({install_hint("age")}).")
     live, failed, todo, values = live_sessions(), False, [], {}
     for path in paths:
-        backups = backups_of(path)
+        backups = backups_of(path) + live_backups_of(path)
         if not path.is_file() or not backups:
             print(f"SKIP {path}: no backup of it in {backup_folder()}, so nothing to put back")
             failed = True
@@ -1176,8 +1319,18 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
                 failed = True
                 break
             records = [json.loads(line) for line in lines[1:]]
-            report, put = put_back(path, records)
-            print(report)
+            if header.get("kind") == LIVE:
+                report, put, changed = put_back_live(path, records)
+                restored.update(changed)
+                print(report)
+                if not put:
+                    # Each live backup stands alone, so one not found stops no other.
+                    os.replace(backup, backup.with_name(backup.name + ".unplaced"))
+                    failed = True
+                    continue
+            else:
+                report, put = put_back(path, records)
+                print(report)
             if not report.startswith("restored"):
                 failed = True
                 break
@@ -1948,6 +2101,9 @@ def main():
                         help="turn backups on: make a key, keep its public half, show the recovery code once")
     parser.add_argument("--filter", action="store_true",
                         help="print standard input with its secrets redacted, for text not yet in a transcript")
+    parser.add_argument("--live", metavar="TRANSCRIPT",
+                        help="with --filter, as live redaction runs it: back up what is replaced, filed with "
+                        "this transcript, and replace nothing without a backup")
     parser.add_argument("--session-end", action="store_true",
                         help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
     parser.add_argument("--session-start", action="store_true",
@@ -1973,7 +2129,7 @@ def main():
     if args.sweep:
         sys.exit(sweep())
     if args.filter:
-        filter_text()
+        filter_text(args.live)
         return
     if args.restore:
         if not args.targets:

@@ -12,6 +12,8 @@ scrubscript --restore path/to/file
 
 It asks for the recovery code and hands it to `age` on its standard input. It refuses to ask without a terminal or inside Claude Code. Each redacted stretch gets its original bytes back where its line is now, so a session you resumed and added turns to keeps the new turns. A backup that was put back is removed. When a redacted line has changed since, its stretch cannot be placed: the restore says so, and that part of the backup is kept until the file is gone. `--identity FILE` opens the backups with an age identity file instead. A public key of your own, age or SSH, goes in the recipients file (`~/.config/scrubscript/backup-recipients.txt`), and `--restore --identity FILE` opens its backups.
 
+**What live redaction replaced** is backed up too, filed with the session's transcript, and `scrubscript --restore <transcript>` puts it back in the transcript, in the session's subagent transcripts and in the over-long output files beside them. A restore cannot change what the model saw: it read `[redacted]`. The line a typed prompt left in the prompt history stays redacted. A backup whose text is no longer there, because the file was rewritten since, or whose text is too short to tell from other redactions (a secret that was the whole piece), is not put back: it is kept for as long as the transcript exists, and the restore says so.
+
 **Keeping a restored value.** A restore lists each value it put back by its rule and first four characters, and asks which to keep. A value you keep is not redacted again, in any file, by any scrub or by live redaction. Every other restored value is redacted again by the next sweep, with a new backup. The kept values are listed in `~/.config/scrubscript/kept.jsonl` by rule, first four characters and SHA-256, never by value. Four characters and a digest together nearly give a short value away, so keep only values that are not secret, such as a hash read as a key. Delete a line to have that value redacted again; files already scrubbed are reached by the next `--all --full --apply`.
 
 Backups live in `~/.local/state/scrubscript/backups`. A backup lasts as long as its file: the sweep removes the backups of a file that is gone, and none expires by age. A backup made by an earlier scrubscript, which kept whole lines, is not read, and the sweep removes it 14 days after it was made, as that version did. One recovery code opens every backup made since its setup, so a code that leaks exposes every redacted secret whose file still exists: rotate the keys that leaked anyway.
@@ -22,7 +24,6 @@ An earlier scrubscript offered `--no-backups`, to redact with no undo. It is gon
 
 ## What cannot be undone
 
-- **Live redaction.** It replaces text on its way in, and keeps no backup. A secret that a command prints once and nowhere else is replaced before anyone can read it. This includes the file Claude Code saves an over-long tool output in, which live redaction rewrites.
 - **A scrub made after `--no-backups`**, by an earlier scrubscript.
 - **A lost recovery code.**
 - **A file deleted since.** Its backups go with it.

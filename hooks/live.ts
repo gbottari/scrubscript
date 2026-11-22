@@ -7,10 +7,16 @@ const DOORS = new Set(['prompt', 'command', 'tool-result', 'tool-message', 'deli
 const SHORTEST = 16
 
 // Text that cannot be scanned goes on as it was: the scrub when the session ends is the layer behind.
+// So does text whose redaction cannot be backed up: with no backup key, no age, or no
+// transcript to file the backup with, scrubscript replaces nothing, and the
+// session-start notice says why.
 async function redact($: any, text: string): Promise<string> {
   if (text.length < SHORTEST) return text
   try {
-    const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter'], { stdin: text, timeoutMs: 20000 })
+    const { transcriptPath } = await $.session.info()
+    if (!transcriptPath) return text
+    const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath],
+      { stdin: text, timeoutMs: 20000 })
     return ran.exitCode === 0 && !ran.isStdoutTruncated ? ran.stdout : text
   } catch {
     return text
