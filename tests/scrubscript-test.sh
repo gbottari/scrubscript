@@ -23,7 +23,9 @@ unset SCRUBSCRIPT_RULES CLAUDECODE
 mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
 mkdir -p "$tmp/registry"
 
-sid=11111111-2222-4333-8444-555555555555
+# Ends in this run's process id: a suite running beside this one must not hold a
+# session of the same name, or each sees the other's as in use.
+sid=$(printf '11111111-2222-4333-8444-%012d' "$$")
 proj="$tmp/projects/-home-someone"
 mkdir -p "$proj/$sid/tool-results"
 

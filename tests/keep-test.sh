@@ -24,7 +24,9 @@ code=$(at_terminal --answer 'Press Enter' '' -- "$here/scrubscript.py" --setup 2
 
 # A transcript holding a token and a build hash that the generic rule reads as a key.
 # Both are made at run time, so this file holds no credential-shaped literal.
-sid=11111111-2222-4333-8444-555555555555
+# Ends in this run's process id: a suite running beside this one must not hold a
+# session of the same name, or each sees the other's as in use.
+sid=$(printf '11111111-2222-4333-8444-%012d' "$$")
 transcript="$tmp/claude/projects/-x/$sid.jsonl"
 token=$(python3 -c 'import hashlib, os; print("gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36])')
 # A random hex value, redrawn until it and its first 32 characters clear the entropy

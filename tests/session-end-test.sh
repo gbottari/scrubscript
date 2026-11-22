@@ -22,7 +22,9 @@ export SCRUBSCRIPT_REGISTRY="$tmp/registry" XDG_CONFIG_HOME="$tmp/config"
 unset SCRUBSCRIPT_RULES SCRUBSCRIPT_PROJECTS CLAUDECODE
 # As a user who opted out of backups: until a choice is made, no scrub rewrites a file.
 mkdir -p "$tmp/config/scrubscript" && : > "$tmp/config/scrubscript/no-backups"
-sid=11111111-2222-4333-8444-555555555555
+# Ends in this run's process id: a suite running beside this one must not hold a
+# session of the same name, or each sees the other's as in use.
+sid=$(printf '11111111-2222-4333-8444-%012d' "$$")
 mkdir -p "$tmp/projects/-x" && : > "$tmp/projects/-x/$sid.jsonl"
 tp="$tmp/projects/-x/$sid.jsonl"
 

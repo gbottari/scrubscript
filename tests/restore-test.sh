@@ -33,7 +33,9 @@ code1=$(setup)
 
 # One session's files of every kind scrubscript rewrites, each holding secrets of every
 # shape it redacts. The planted values are listed apart, to check none is left.
-sid=11111111-2222-4333-8444-555555555555
+# Ends in this run's process id: a suite running beside this one must not hold a
+# session of the same name, or each sees the other's as in use.
+sid=$(printf '11111111-2222-4333-8444-%012d' "$$")
 python3 - "$tmp/claude" "$sid" "$tmp/planted.json" <<'EOF'
 import base64, hashlib, json, os, sys
 from pathlib import Path
