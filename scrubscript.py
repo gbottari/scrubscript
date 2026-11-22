@@ -931,7 +931,7 @@ def not_redacting_message(reason):
         return (f"scrubscript is not redacting: the key in {RECIPIENTS} cannot be used ({key_error()}). "
                 f"Fix the key in that file, or run `{cmd} --setup` in a terminal for a new key.")
     return (f"scrubscript is not redacting: age, which encrypts the backups, is not installed. "
-            f"Install it ({install_hint("age")}).")
+            f"Install it ({install_hint('age')}).")
 
 
 def not_redacting_short(reason):
@@ -985,7 +985,7 @@ def setup():
     binary, keygen = age(), age_keygen()
     if not binary or not keygen:
         sys.exit(f"scrubscript: age is not installed, and it encrypts the backups. Install it "
-                 f"({install_hint("age")}), then run --setup again. Nothing was changed.")
+                 f"({install_hint('age')}), then run --setup again. Nothing was changed.")
     made = subprocess.run([keygen], capture_output=True)
     secret = next((line for line in made.stdout.decode(errors="replace").splitlines()
                    if line.startswith("AGE-SECRET-KEY-")), None)
@@ -1259,7 +1259,7 @@ def restore(paths, identity):
     """
     binary = age()
     if not binary:
-        sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({install_hint("age")}).")
+        sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({install_hint('age')}).")
     live, failed, todo, values = live_sessions(), False, [], {}
     for path in paths:
         backups = backups_of(path) + live_backups_of(path)
