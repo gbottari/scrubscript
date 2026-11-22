@@ -182,6 +182,14 @@ else fail "a dry run over every session ends with the count, and changes nothing
 if tail -1 "$tmp/count2.out" | grep -qx 'no secrets found in 0 sessions; the 1 unchanged since the last full scrub were not read, --full reads them'; then
     pass "the count says which sessions it did not read"
 else fail "the count says which sessions it did not read: $(cat "$tmp/count2.out")"; fi
+# A run killed while it lists its secrets leaves a cut-off last line. The count is made
+# from the whole lines, so the full scrub is still recorded after it.
+mkdir -p "$tmp/tally"
+printf '{"rule": "github-pat", "sha256": "aa"}\n{"rule": "gitl' > "$tmp/tally/0.jsonl"
+if PYTHONPATH="$here" python3 -c 'import scrubscript, sys; print(scrubscript.closing_count(sys.argv[1], 1, True, 0))' "$tmp/tally" > "$tmp/cut.out" 2>&1 \
+    && grep -qx 'redacted 1 secret in 1 session: 1 github-pat' "$tmp/cut.out"; then
+    pass "a cut-off line in a run's list of secrets does not stop the count"
+else fail "a cut-off line in a run's list of secrets does not stop the count: $(tail -1 "$tmp/cut.out")"; fi
 
 # A session in use during a full scrub is pinned, however old its files are.
 restore && rm -f "$SCRUBSCRIPT_STATE"

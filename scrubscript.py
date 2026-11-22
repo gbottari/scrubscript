@@ -1754,7 +1754,14 @@ def closing_count(tally, n_sessions, apply, unscanned):
     are the prompt history, the paste cache and the files no transcript owns."""
     rule_of, sessions, others = {}, 0, 0
     for path in Path(tally).glob("*.jsonl"):
-        records = [json.loads(line) for line in path.read_text().splitlines()]
+        records = []
+        for line in path.read_text().splitlines():
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                # Cut off by a kill while its run wrote it. That run exited non-zero, so
+                # scrub_each already counts it as unfinished.
+                continue
         if not records:
             continue
         if int(path.stem) < n_sessions:
