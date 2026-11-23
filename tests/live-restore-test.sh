@@ -151,4 +151,24 @@ for path in sys.argv[1:]: os.utime(path, (t, t))' "$backups/$name".live.*.age
 [ -z "$(ls "$backups/$name".* 2> /dev/null)" ] && ok "a live backup whose transcript never appeared is removed after the grace period" \
     || bad "a live backup whose transcript never appeared is removed after the grace period: $(ls "$backups")"
 
+# A live backup in the record form of an earlier development version opens, and is not
+# read. The restore says that, and does not send the user looking for another key.
+fresh_session 46
+printf '{"m":"GITHUB_TOKEN=[redacted] end"}\n' > "$transcript"
+name=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$transcript")
+python3 -c 'import json, sys
+print(json.dumps({"path": sys.argv[1], "format": 2, "kind": "live"}))
+print(json.dumps({"before": "GITHUB_TOKEN=", "now": "[redacted]", "after": " end", "was": "old-form-value", "secrets": []}))' "$transcript" \
+    | age -R "$tmp/config/scrubscript/backup-recipients.txt" > "$backups/$name.live.1.age"
+printf '%s\n' "$transcript" > "$backups/$name.path"
+rc=0; restore || rc=$?
+if [ $rc = 1 ] && grep -q 'earlier development version' "$tmp/json.out" && ! grep -q 'cannot be opened' "$tmp/json.out" \
+    && ! grep -q old-form-value "$transcript" && [ -e "$backups/$name.live.1.age" ]; then
+    ok "a backup in an older form is named as such, and left alone"
+else bad "a backup in an older form is named as such, and left alone: exit $rc $(cat "$tmp/json.out")"; fi
+age-keygen -o "$tmp/wrong.key" 2> /dev/null
+rc=0; "$here/scrubscript.py" --restore --identity "$tmp/wrong.key" "$transcript" < /dev/null > "$tmp/wrong.out" 2>&1 || rc=$?
+[ $rc = 1 ] && grep -q 'cannot be opened' "$tmp/wrong.out" && ! grep -q 'earlier development version' "$tmp/wrong.out" \
+    && ok "a key that does not open it is still reported as that" || bad "a key that does not open it is still reported as that: exit $rc $(cat "$tmp/wrong.out")"
+
 [ $fail = 0 ] && echo "all passed" || exit 1

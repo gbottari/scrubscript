@@ -1336,18 +1336,21 @@ def restore_live(path, binary, opener, code, values, restored):
     A backup the key does not open keeps its markers, and no other backup depends on
     it. One is removed once every marker it holds has been put back.
     """
-    opened, closed = [], 0
+    opened, closed, older = [], 0, 0
     for backup in live_backups_of(path):
         run = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         lines = run.stdout.splitlines() if run.returncode == 0 else []
-        if not lines or json.loads(lines[0]).get("format") != LIVE_FORMAT:
+        if not lines:
             closed += 1
             continue
+        if json.loads(lines[0]).get("format") != LIVE_FORMAT:
+            older += 1
+            continue
         opened.append((backup, [json.loads(line) for line in lines[1:]]))
-    if not opened and not closed:
+    if not opened and not closed and not older:
         return False
-    failed = closed > 0
+    failed = closed > 0 or older > 0
     if opened:
         report, placed, stopped, clashing = put_back_live(path, [r for _, records in opened for r in records], restored)
         print(report)
@@ -1364,6 +1367,9 @@ def restore_live(path, binary, opener, code, values, restored):
         failed = failed or stopped or bool(clashing) or not placed
     if closed:
         print(f"  {closed} live backup(s) cannot be opened with this key, and their markers stay")
+    if older:
+        print(f"  {older} live backup(s) were written by an earlier development version, which this version does "
+              "not read, so what they hold stays redacted")
     return failed
 
 
