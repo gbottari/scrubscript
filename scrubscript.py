@@ -262,6 +262,25 @@ def live_sessions():
     return ids
 
 
+def sessions_of(path):
+    """The session ids a path belongs to.
+
+    Claude Code names a project's folder after its working directory, which can hold
+    another session's id, as a scratch folder does, so what lies above a file in the
+    config folder says nothing about whose it is.
+    """
+    resolved = Path(path).resolve()
+    for root, skip in ((PROJECTS, 1), (PROJECTS.parent, 0)):
+        try:
+            parts = resolved.relative_to(root.resolve()).parts[skip:]
+            break
+        except ValueError:
+            continue
+    else:
+        parts = resolved.parts
+    return {found for part in parts for found in SESSION_ID.findall(part)}
+
+
 def started_at(sid):
     """When a SessionStart hook last saw the session start, or 0."""
     try:
@@ -1414,7 +1433,7 @@ def restore(paths, identity):
         if not path.is_file() or not backups:
             print(f"SKIP {path}: no backup of it in {backup_folder()}, so nothing to put back")
             failed = True
-        elif live & set(SESSION_ID.findall(str(path.resolve()))):
+        elif live & sessions_of(path):
             print(f"SKIP {path}: a process still names its session")
             failed = True
         else:
@@ -2195,7 +2214,7 @@ def sweep():
     # A file of a session started a moment ago also waits: the start may be the resume
     # that rewinds from the copies just restored.
     present = sorted(path for path in queued if os.path.isfile(path)
-                     and all(started - started_at(sid) >= QUIET_SECONDS for sid in SESSION_ID.findall(path)))
+                     and all(started - started_at(sid) >= QUIET_SECONDS for sid in sessions_of(path)))
     unfinished_restored, skipped_restored, failed_restored = scrub_each(present, True, scope, show_skips=False)
     # One whose scrub failed stays queued too: nothing else would reach it again.
     for path, entry in queued.items():
@@ -2296,7 +2315,7 @@ def main():
     targets, sessions = [], []
     for arg in args.targets:
         t, is_session = resolve(arg)
-        named = live & set(SESSION_ID.findall(arg if is_session else str(Path(arg).resolve())))
+        named = live & ({arg} if is_session else sessions_of(arg))
         if named:
             print(f"SKIP session {' '.join(sorted(named))}: a process still names it")
             continue
