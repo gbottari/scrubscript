@@ -204,4 +204,27 @@ rc=0; restore || rc=$?
 [ $rc = 1 ] && grep -q '1 no longer there' "$tmp/json.out" && ok "a scrub's backup with one line gone: exit 1" \
     || bad "a scrub's backup with one line gone: exit 1: exit $rc $(cat "$tmp/json.out")"
 
+# A session file that cannot be read may hold a marker, so the backup stays for another try.
+for shape in file folder; do
+    [ $shape = file ] && fresh_session 50 || fresh_session 51
+    held="${transcript%.jsonl}/tool-results/held.txt"
+    mkdir -p "$(dirname "$held")"
+    value=$(fresh)
+    printf 'export GITHUB_TOKEN=%s and the rest\n' "$value" | live > "$tmp/piece"
+    store "$tmp/piece"
+    cp "$tmp/piece" "$held"
+    name=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$transcript")
+    [ $shape = file ] && locked="$held" || locked="$(dirname "$held")"
+    chmod 000 "$locked"
+    rc=0; restore || rc=$?
+    chmod 700 "$locked"; [ $shape = file ] && chmod 600 "$held"
+    if [ $rc = 1 ] && grep -qF "$value" "$transcript" && ! grep -qF "$value" "$held" && [ -n "$(ls "$backups/$name".live.*.age 2> /dev/null)" ]; then
+        ok "an unreadable $shape: the transcript comes back, exit 1, and the backup stays"
+    else bad "an unreadable $shape: the transcript comes back, exit 1, and the backup stays: exit $rc $(cat "$tmp/json.out")"; fi
+    rc=0; restore || rc=$?
+    if [ $rc = 0 ] && grep -qF "$value" "$held" && [ -z "$(ls "$backups/$name".live.*.age 2> /dev/null)" ]; then
+        ok "and once the $shape is readable a second restore finishes"
+    else bad "and once the $shape is readable a second restore finishes: exit $rc $(cat "$tmp/json.out")"; fi
+done
+
 [ $fail = 0 ] && echo "all passed" || exit 1

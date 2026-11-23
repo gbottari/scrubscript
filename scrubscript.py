@@ -1246,9 +1246,17 @@ def put_back(path, records):
 
 
 def session_files(transcript):
-    """A transcript and every file under its session's folder: where live redaction's text lands."""
-    folder = transcript.with_suffix("")
-    return [transcript] + (sorted(p for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else [])
+    """(a transcript and every file under its session's folder, the folders that could not be listed)."""
+    found, unread = [], []
+
+    def note(error):
+        # A session with no folder of its own is the usual case.
+        if not isinstance(error, FileNotFoundError):
+            unread.append(error.filename)
+
+    for root, _, names in os.walk(transcript.with_suffix(""), onerror=note):
+        found += [path for name in names if (path := Path(root) / name).is_file()]
+    return [transcript] + sorted(found), unread
 
 
 def put_back_live(transcript, records, restored):
@@ -1269,11 +1277,15 @@ def put_back_live(transcript, records, restored):
         if values.setdefault(record["id"], value) != value:
             clashing.add(record["id"])
     placed, changed = set(), []
-    for path in session_files(transcript):
-        before = stamp(path)
+    files, unread = session_files(transcript)
+    for path in files:
         try:
+            before = stamp(path)
             data = path.read_bytes()
+        except FileNotFoundError:
+            continue
         except OSError:
+            unread.append(path)
             continue
         if b"[redacted:" not in data:
             continue
@@ -1323,6 +1335,11 @@ def put_back_live(transcript, records, restored):
         if why:
             return (f"SKIP {transcript}: stopped at {path}: {why}. The {len(changed)} file(s) already put back are "
                     "redacted again by the next sweep, and the backups are kept", placed, True, clashing)
+    if unread:
+        # It may hold a marker of a backup whose other places all came back.
+        names = ", ".join(str(path) for path in unread)
+        return (f"SKIP {transcript}: could not read {names}. The {len(changed)} file(s) already put back are "
+                "redacted again by the next sweep, and the backups are kept", placed, True, clashing)
     if not placed:
         return f"SKIP {transcript}: no marker of these backups is in its files", placed, False, clashing
     missing = len(values) - len(placed) - len(clashing)
