@@ -149,6 +149,10 @@ TALLY = os.environ.get("SCRUBSCRIPT_TALLY")
 # rescans them however old their files are.
 UNFINISHED = ("FAILED", "SKIP", "found only after decoding")
 REDACTED = b"[redacted]"
+# What live redaction leaves: a random id per replaced span, which is what a restore finds.
+MARKER_ID_HEX = 12
+MARKER = re.compile(rb"\[redacted:([0-9a-f]{%d})\]" % MARKER_ID_HEX)
+MARKER_TEXT = re.compile(r"\[redacted:[0-9a-f]{%d}\]" % MARKER_ID_HEX)
 # Shorter values are left alone: replacing every occurrence of a short string
 # would hit ordinary text.
 MIN_SECRET_LEN = 8
@@ -373,12 +377,36 @@ def scan(targets, workdir, text=None):
         )
         if proc.returncode != 0:
             sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr.decode(errors='replace')}")
-        findings += json.loads(report.read_text() or "[]")
+        findings += around_markers(json.loads(report.read_text() or "[]"))
         report.unlink()
     kept = kept_digests()
     for f in findings:
         f["Kept"] = bool(kept) and digest_of(f["Secret"].encode()) in kept
     return findings
+
+
+def around_markers(findings):
+    """The findings with every marker taken out of them, so nothing ever redacts one.
+
+    A finding that lies inside a marker goes. One that runs through a marker becomes a
+    finding per stretch of text around it, a line at a time, so each is still redacted.
+    """
+    kept = []
+    for finding in findings:
+        secret, match = finding["Secret"], finding.get("Match", "")
+        if any(secret in marker for marker in MARKER_TEXT.findall(match)) and secret not in MARKER_TEXT.sub("", match):
+            continue
+        if not MARKER_TEXT.search(secret):
+            kept.append(finding)
+            continue
+        line = finding["StartLine"]
+        # A plain [redacted] beside it is what an earlier pass already cut from the match.
+        for piece in re.split(f"({MARKER_TEXT.pattern}|\\[redacted\\]|\n)", secret):
+            if piece == "\n":
+                line += 1
+            elif piece and piece != REDACTED.decode() and not MARKER_TEXT.fullmatch(piece):
+                kept.append({**finding, "Secret": piece, "StartLine": line})
+    return kept
 
 
 def unkept(findings):
@@ -601,6 +629,7 @@ def guarded_spans(line, secrets, kept):
     """
     values, digests = kept
     guarded = [span for value in values for span in spans_of(line, value)]
+    guarded += [marker.span() for marker in MARKER.finditer(line)]
     if digests:
         for secret in secrets:
             for a, b in spans_of(line, trimmed(secret)):
