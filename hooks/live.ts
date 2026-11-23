@@ -61,22 +61,28 @@ const MARKER = /\[redacted:[0-9a-f]{12}\]/g
 // Why a write of this text over this file is refused, or undefined. Text the model
 // read with a marker in it, written back whole, puts the marker where the file on
 // disk holds the value, and the value is lost: the model was never shown it. So a
-// marker may go into a file only where the file already holds that marker. A new file
-// loses nothing, and neither does a file over 4 MiB, which no model writes whole.
+// marker may go into a file only where the file already holds that marker, and a file
+// that is there but cannot be read, as one over 4 MiB cannot, takes none. A new file
+// loses nothing. The way out named to the model also serves a marker that is only an
+// example in a document.
 async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<string | undefined> {
   if (typeof path !== 'string' || typeof text !== 'string') return undefined
   const marks = text.match(MARKER)
   if (!marks) return undefined
-  let onDisk: string
+  let onDisk: string | undefined
   try {
     onDisk = await $.fs.read(path)
   } catch {
-    return undefined
+    if (!await $.fs.exists(path).catch(() => true)) return undefined
   }
-  const missing = marks.find(mark => !onDisk.includes(mark))
-  return missing && `scrubscript refused this write. ${missing} is a redaction marker, not a value: it stands for a ` +
-    `secret that ${path} still holds on disk, and writing the marker over it would lose that secret. Change the file ` +
-    'with an Edit that leaves the marker out of its old and new text, or ask the user to make the change.'
+  const held = onDisk
+  const missing = held === undefined ? marks[0] : marks.find(mark => !held.includes(mark))
+  if (!missing) return undefined
+  const risk = held === undefined
+    ? `${path} could not be read to see whether it already holds that marker, so this write may put the marker where a secret is.`
+    : `${path} does not hold it: if it stands for a secret read from that file, the secret is still on disk, and this write would put the marker in its place.`
+  return `scrubscript refused this write. ${missing} is a redaction marker, not a value, and ${risk} ` +
+    'Use Edit instead, with the marker left out of the old text: an Edit changes only the text it names, so it cannot take a secret out. Or ask the user to make the change.'
 }
 
 // Output too long for the transcript is saved whole in a file of its own, before any hook runs.

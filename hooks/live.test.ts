@@ -120,15 +120,17 @@ const ON_DISK = 'APP_NAME=demo\nDEPLOY_KEY=the-real-value\nAPP_PORT=8080\n'
 const AS_READ = `APP_NAME=demo\nDEPLOY_KEY=${MARKER}\nAPP_PORT=8080\n`
 
 // Answers the engine's side of a file write, and counts the writes that reached it.
-function disk(on: any, files: Record<string, string>) {
+// A file given as undefined is there, but too long to be read.
+function disk(on: any, files: Record<string, string | undefined>) {
   const written: string[] = []
   const reads: string[] = []
   session(on, e => ({ ...filterRan(0), stdout: e.init.stdin }))
   on('fs.read', (_: unknown, e: any) => {
     reads.push(e.path)
-    if (!(e.path in files)) throw new Error('ENOENT')
+    if (files[e.path] === undefined) throw new Error(e.path in files ? 'the answer would be over 4 MiB' : 'ENOENT')
     return { value: files[e.path] }
   })
+  on('fs.exists', (_: unknown, e: any) => ({ value: e.path in files }))
   on('tool.call', (_: unknown, e: any) => {
     written.push(e.file_path ?? e.notebook_path)
     return { result: {} }
@@ -182,6 +184,15 @@ test('a notebook cell rewritten with a marker the notebook does not hold is refu
 
   expect(written.length).toBe(0)
   expect(ran.deny).toContain(MARKER)
+})
+
+test('a notebook too long to be checked takes no marker', ON, async ($, on) => {
+  const { written } = disk(on, { '/work/long.ipynb': undefined })
+
+  const ran: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: '/work/long.ipynb', new_source: `key = "${MARKER}"` })
+
+  expect(written.length).toBe(0)
+  expect(ran.deny).toContain('could not be read')
 })
 
 test('an Edit is left alone: it cannot match a value the model never read', ON, async ($, on) => {
