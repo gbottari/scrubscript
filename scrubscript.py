@@ -1364,7 +1364,8 @@ def restore_live(path, binary, opener, code, values, restored):
         if clashing:
             print(f"  {len(clashing)} marker(s) share an id with a different value, so none of them was put back; "
                   "their backups are kept")
-        failed = failed or stopped or bool(clashing) or not placed
+        everything = {record["id"] for _, records in opened for record in records}
+        failed = failed or stopped or bool(everything - placed)
     if closed:
         print(f"  {closed} live backup(s) cannot be opened with this key, and their markers stay")
     if older:
@@ -1379,7 +1380,7 @@ def escape(text):
 
 
 def restore(paths, identity):
-    """Undo the redactions of these files from their encrypted backups, newest first; 1 when one could not be.
+    """Undo the redactions of these files from their encrypted backups, newest first; 0 only when all came back.
 
     Without an identity file the recovery code is asked for at the terminal, and goes
     to age on its standard input: it is never written to a file. With one, age reads
@@ -1462,6 +1463,7 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
                 kept = backup.with_name(backup.name + ".unplaced")
                 os.replace(backup, kept)
                 print(f"  kept the backup of the {len(records) - len(put)} stretch(es) not placed, in {kept}")
+                failed = True
             else:
                 backup.unlink()
             restored.add(path)

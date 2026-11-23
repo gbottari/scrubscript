@@ -171,4 +171,37 @@ rc=0; "$here/scrubscript.py" --restore --identity "$tmp/wrong.key" "$transcript"
 [ $rc = 1 ] && grep -q 'cannot be opened' "$tmp/wrong.out" && ! grep -q 'earlier development version' "$tmp/wrong.out" \
     && ok "a key that does not open it is still reported as that" || bad "a key that does not open it is still reported as that: exit $rc $(cat "$tmp/wrong.out")"
 
+# A restore that puts back only part of what its backups hold exits 1, for a live backup
+# and for a scrub's, so a caller can tell it from a complete one.
+fresh_session 47
+one=$(fresh); two=$(fresh)
+printf 'first GITHUB_TOKEN=%s then GITHUB_TOKEN=%s end' "$one" "$two" | live > "$tmp/piece"
+store "$tmp/piece"
+python3 -c 'import re, sys
+path = sys.argv[1]; text = open(path).read()
+marks = re.findall(r"\[redacted:[0-9a-f]{12}\]", text)
+open(path, "w").write(text.replace(marks[1], "edited out"))' "$transcript"
+rc=0; restore || rc=$?
+name=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$transcript")
+if [ $rc = 1 ] && grep -qF "$one" "$transcript" && grep -q '1 not in any file' "$tmp/json.out" && [ -n "$(ls "$backups/$name".live.*.age 2> /dev/null)" ]; then
+    ok "a live backup with one marker gone: the rest comes back, exit 1, and the backup stays"
+else bad "a live backup with one marker gone: the rest comes back, exit 1, and the backup stays: exit $rc $(cat "$tmp/json.out")"; fi
+
+fresh_session 48
+one=$(fresh); two=$(fresh)
+printf 'first GITHUB_TOKEN=%s end' "$one" | live > "$tmp/piece"; store "$tmp/piece"
+printf 'second GITHUB_TOKEN=%s end' "$two" | live > "$tmp/piece"; store "$tmp/piece"
+sed -i.bak '2d' "$transcript" && rm -f "$transcript.bak"
+rc=0; restore || rc=$?
+[ $rc = 1 ] && grep -qF "$one" "$transcript" && ok "one backup's markers all gone while another's come back: exit 1" \
+    || bad "one backup's markers all gone while another's come back: exit 1: exit $rc $(cat "$tmp/json.out")"
+
+fresh_session 49
+printf '{"m":"GITHUB_TOKEN=%s"}\n{"m":"GITHUB_TOKEN=%s"}\n' "$(fresh)" "$(fresh)" > "$transcript"
+"$here/scrubscript.py" --apply --ended "$sid" > /dev/null 2>&1
+printf '{"m":"edited"}\n' > "$tmp/line"; sed -i.bak '2d' "$transcript" && rm -f "$transcript.bak"; cat "$tmp/line" >> "$transcript"
+rc=0; restore || rc=$?
+[ $rc = 1 ] && grep -q '1 no longer there' "$tmp/json.out" && ok "a scrub's backup with one line gone: exit 1" \
+    || bad "a scrub's backup with one line gone: exit 1: exit $rc $(cat "$tmp/json.out")"
+
 [ $fail = 0 ] && echo "all passed" || exit 1
