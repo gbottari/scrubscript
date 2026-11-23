@@ -89,6 +89,7 @@ import argparse
 import base64
 import binascii
 import fcntl
+import functools
 import getpass
 import hashlib
 import itertools
@@ -355,17 +356,25 @@ OLD_GITLEAKS_SAYS = (b'unknown command "dir"', b"flag accessed but not defined")
 
 
 def gitleaks_too_old():
-    """Whether the gitleaks found is older than 8.19.1, the first that scans a folder.
+    """Whether the gitleaks found is older than 8.19.1, the first that scans a folder."""
+    return scans_no_folder(gitleaks())
+
+
+@functools.lru_cache(maxsize=None)
+def scans_no_folder(binary):
+    """Whether this gitleaks is one of the old ones that cannot scan a folder.
 
     Its version cannot be read: a distribution's build may print no number. So it is
     asked to scan an empty folder, which takes about 50 ms, and an old one is known by
     what it prints: seen on 8.16.0, 8.18.4 and 8.19.0, against 8.19.1 and 8.30.1. A
     gitleaks that fails any other way, or cannot be run at all, is not called old.
+    Asked once in a run and given one second, because the hook that runs when a session
+    ends asks too, and has about that long to start the scrub.
     """
     with tempfile.TemporaryDirectory(prefix="scrubscript-") as empty:
         try:
-            run = subprocess.run([gitleaks(), "dir", empty, "--no-banner", "--exit-code", "0"],
-                                 capture_output=True, timeout=3)
+            run = subprocess.run([binary, "dir", empty, "--no-banner", "--exit-code", "0"],
+                                 capture_output=True, timeout=1)
         except (OSError, subprocess.TimeoutExpired):
             return False
     return run.returncode != 0 and any(said in run.stderr for said in OLD_GITLEAKS_SAYS)

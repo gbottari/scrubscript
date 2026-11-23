@@ -61,6 +61,15 @@ p=$(payload other)
 [ "$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" run "$p")" = 0 ] \
     && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (gitleaks is not installed)" "$tmp/log" \
     && ok "no gitleaks: nothing scheduled, logged, exit 0" || bad "no gitleaks: nothing scheduled, logged, exit 0"
+# Stands for a gitleaks older than 8.19, which has no dir command, and counts its runs:
+# the hook has about a second and a half, so it asks the question once.
+printf '#!/bin/sh\necho run >> "%s"\necho "Error: unknown command \\"$1\\" for \\"gitleaks\\"" >&2\nexit 1\n' "$tmp/old-runs" > "$tmp/old-gitleaks"
+chmod +x "$tmp/old-gitleaks"
+[ "$(SCRUBSCRIPT_GITLEAKS="$tmp/old-gitleaks" run "$p")" = 0 ] \
+    && [ ! -e "$tmp/args" ] && grep -q "reason=other session=$sid: not scheduled (gitleaks is older than 8.19.1)" "$tmp/log" \
+    && [ "$(wc -l < "$tmp/old-runs")" -eq 1 ] \
+    && ok "a gitleaks older than 8.19.1: nothing scheduled, logged, asked once" \
+    || bad "a gitleaks older than 8.19.1: nothing scheduled, logged, asked once: $(cat "$tmp/old-runs" 2> /dev/null | wc -l) run(s)"
 
 # No user manager: the scrub runs from a detached process. The token is joined from
 # two pieces so this file holds no credential-shaped literal.
