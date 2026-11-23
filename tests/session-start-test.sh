@@ -76,6 +76,15 @@ p=$(payload cccccccc startup)
 said=$(SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" hook "$p")
 [ "${said##*$'\n'}" = "exit=0" ] && [ ! -e "$tmp/args" ] && grep -q "not redacting (gitleaks is not installed)" "$tmp/log" \
     && ok "no gitleaks: no sweep, the reason logged, exit 0" || bad "no gitleaks: no sweep, the reason logged, exit 0: $said $(cat "$tmp/log")"
+# Stands for a gitleaks older than 8.19, which has neither the dir nor the stdin command.
+printf '#!/bin/sh\necho "Error: unknown command \\"$1\\" for \\"gitleaks\\"" >&2\nexit 1\n' > "$tmp/old-gitleaks"
+chmod +x "$tmp/old-gitleaks"
+: > "$tmp/log"; rm -f "$tmp/state/waiting-since"
+said=$(SCRUBSCRIPT_GITLEAKS="$tmp/old-gitleaks" hook "$p")
+[ "${said##*$'\n'}" = "exit=0" ] && [ ! -e "$tmp/args" ] && grep -q "$tmp/old-gitleaks is older than 8.19.1" <<< "$said" \
+    && grep -q "not redacting (gitleaks is older than 8.19.1)" "$tmp/log" && [ -e "$tmp/state/waiting-since" ] \
+    && ok "a gitleaks older than 8.19.1: named at session start, no sweep, the wait marked" \
+    || bad "a gitleaks older than 8.19.1: named at session start, no sweep, the wait marked: $said $(cat "$tmp/log")"
 
 # Stands in for a Claude Code process: it lists itself in the registry as running the
 # session, runs the hook, and exits.

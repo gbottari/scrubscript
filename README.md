@@ -40,7 +40,7 @@ It lists each file that holds a secret, never the secret itself, and ends with t
 
 ## 🚀 Install
 
-You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19 or later, which finds the secrets, and [age](https://github.com/FiloSottile/age), which encrypts the backup every redaction keeps: `brew install gitleaks age`, or your package manager. Without age, scrubscript redacts nothing.
+You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19.1 or later, which finds the secrets, and [age](https://github.com/FiloSottile/age), which encrypts the backup every redaction keeps: `brew install gitleaks age`, or your package manager. Without age, scrubscript redacts nothing.
 
 1. Install the plugin, in a terminal:
 

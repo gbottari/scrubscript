@@ -349,6 +349,28 @@ def gitleaks():
     return shutil.which(os.environ.get("SCRUBSCRIPT_GITLEAKS", "gitleaks"))
 
 
+# What a gitleaks that cannot scan a folder prints: before 8.19 it has no dir command,
+# and 8.19.0 has one that fails on a flag of its own.
+OLD_GITLEAKS_SAYS = (b'unknown command "dir"', b"flag accessed but not defined")
+
+
+def gitleaks_too_old():
+    """Whether the gitleaks found is older than 8.19.1, the first that scans a folder.
+
+    Its version cannot be read: a distribution's build may print no number. So it is
+    asked to scan an empty folder, which takes about 50 ms, and an old one is known by
+    what it prints: seen on 8.16.0, 8.18.4 and 8.19.0, against 8.19.1 and 8.30.1. A
+    gitleaks that fails any other way, or cannot be run at all, is not called old.
+    """
+    with tempfile.TemporaryDirectory(prefix="scrubscript-") as empty:
+        try:
+            run = subprocess.run([gitleaks(), "dir", empty, "--no-banner", "--exit-code", "0"],
+                                 capture_output=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return run.returncode != 0 and any(said in run.stderr for said in OLD_GITLEAKS_SAYS)
+
+
 def need_gitleaks():
     binary = gitleaks()
     if not binary:
@@ -398,6 +420,10 @@ def scan(targets, workdir, text=None):
             input=text, capture_output=True,
         )
         if proc.returncode != 0:
+            # Asked only now, so that a scan that works pays nothing for the question.
+            if gitleaks_too_old():
+                print(not_redacting_message(OLD_GITLEAKS), file=sys.stderr)
+                sys.exit(NOT_REDACTING)
             sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr.decode(errors='replace')}")
         findings += around_markers(json.loads(report.read_text() or "[]"))
         report.unlink()
@@ -918,7 +944,7 @@ def install_hint(package):
         if shutil.which(manager):
             # Checked 2026-11-22: Ubuntu 24.04 to 26.04 and Debian 13 package gitleaks 8.16.
             if package == "gitleaks" and manager == "apt-get":
-                return (f"{command} {package} only if your release packages 8.19 or later, which Ubuntu 24.04 "
+                return (f"{command} {package} only if your release packages 8.19.1 or later, which Ubuntu 24.04 "
                         "and Debian 13 do not; otherwise https://github.com/gitleaks/gitleaks/releases")
             return f"{command} {package}"
     return f"see {INSTALL_PAGES[package]}"
@@ -930,9 +956,9 @@ def backup_target():
 
 
 # Why no scrub may rewrite a file.
-NO_GITLEAKS, NO_SETUP, NO_AGE, BAD_KEY = "no gitleaks", "no setup", "no age", "bad key"
+NO_GITLEAKS, OLD_GITLEAKS, NO_SETUP, NO_AGE, BAD_KEY = "no gitleaks", "old gitleaks", "no setup", "no age", "bad key"
 # The reasons a fresh install has, which leave no sweep record to catch up from.
-WAITS = (NO_GITLEAKS, NO_SETUP)
+WAITS = (NO_GITLEAKS, OLD_GITLEAKS, NO_SETUP)
 
 
 def key_error():
@@ -953,7 +979,9 @@ def key_error():
 
 def not_redacting():
     """Why no scrub may rewrite a file, or None: nothing to find secrets with, or no backup to keep."""
-    return NO_GITLEAKS if not gitleaks() else backup_problem()
+    if not gitleaks():
+        return NO_GITLEAKS
+    return OLD_GITLEAKS if gitleaks_too_old() else backup_problem()
 
 
 def backup_problem():
@@ -977,7 +1005,11 @@ def not_redacting_message(reason):
     cmd = own_command()
     if reason == NO_GITLEAKS:
         return (f"scrubscript is not redacting: gitleaks, which finds the secrets, is not installed. "
-                f"Install it ({install_hint('gitleaks')}), version 8.19 or later.")
+                f"Install it ({install_hint('gitleaks')}), version 8.19.1 or later.")
+    if reason == OLD_GITLEAKS:
+        return (f"scrubscript is not redacting: the gitleaks at {gitleaks()} is older than 8.19.1, the first "
+                f"version that scans the way scrubscript asks. Install a newer one ({install_hint('gitleaks')}), or name a newer "
+                f"binary in SCRUBSCRIPT_GITLEAKS.")
     if reason == NO_SETUP:
         before = ("Redacting with no backup is no longer offered, so the --no-backups choice made here "
                   "no longer applies. " if OPTED_OUT.exists() else "")
@@ -993,7 +1025,8 @@ def not_redacting_message(reason):
 
 def not_redacting_short(reason):
     """The refusal in a few words, for the hook log."""
-    return {NO_GITLEAKS: "gitleaks is not installed", NO_SETUP: "backups not set up", NO_AGE: "age is not installed",
+    return {NO_GITLEAKS: "gitleaks is not installed", OLD_GITLEAKS: "gitleaks is older than 8.19.1",
+            NO_SETUP: "backups not set up", NO_AGE: "age is not installed",
             BAD_KEY: "the key in the recipients file cannot be used"}[reason]
 
 
@@ -1727,6 +1760,8 @@ def doctor():
     binary = gitleaks()
     if not binary:
         report("FAIL", not_redacting_message(NO_GITLEAKS))
+    elif gitleaks_too_old():
+        report("FAIL", not_redacting_message(OLD_GITLEAKS))
     else:
         # Planted at run time, so this file holds no credential-shaped literal.
         token = "gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36]
@@ -1739,7 +1774,7 @@ def doctor():
             try:
                 found = scan([planted.parent], Path(workdir) / "work")
             except SystemExit as e:
-                report("FAIL", f"{str(e.code).strip()}\n      scrubscript needs gitleaks 8.19 or later")
+                report("FAIL", str(e.code).strip())
             else:
                 if any(f.get("RuleID") == "github-pat" for f in found):
                     report("ok", f"gitleaks at {binary} finds a planted GitHub token")

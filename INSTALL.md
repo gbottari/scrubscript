@@ -1,6 +1,6 @@
 # Installing without the plugin
 
-Requirements are the same as for the plugin: Linux or macOS, Python 3.9 or later, gitleaks 8.19 or later, and age, which encrypts the backups: without it, scrubscript redacts nothing.
+Requirements are the same as for the plugin: Linux or macOS, Python 3.9 or later, gitleaks 8.19.1 or later, and age, which encrypts the backups: without it, scrubscript redacts nothing.
 
 Install the `scrubscript` command:
 

@@ -641,6 +641,31 @@ doc=0
 SCRUBSCRIPT_GITLEAKS="$tmp/no-gitleaks" "$here/scrubscript.py" --doctor > "$tmp/doctor2.out" 2>&1 || doc=$?
 if [[ $doc == 1 ]] && grep -q '^FAIL .*gitleaks, which finds the secrets, is not installed' "$tmp/doctor2.out"; then pass "--doctor fails without gitleaks"
 else fail "--doctor fails without gitleaks: exit $doc"; cat "$tmp/doctor2.out"; fi
+# A gitleaks older than 8.19 has neither the dir nor the stdin command; this stands for one.
+printf '#!/bin/sh\necho "Error: unknown command \\"$1\\" for \\"gitleaks\\"" >&2\nexit 1\n' > "$tmp/old-gitleaks"
+chmod +x "$tmp/old-gitleaks"
+doc=0
+SCRUBSCRIPT_GITLEAKS="$tmp/old-gitleaks" "$here/scrubscript.py" --doctor > "$tmp/doctor3.out" 2>&1 || doc=$?
+if [[ $doc == 1 ]] && grep -q "^FAIL .*$tmp/old-gitleaks is older than 8.19.1" "$tmp/doctor3.out"; then pass "--doctor names a gitleaks older than 8.19.1"
+else fail "--doctor names a gitleaks older than 8.19.1: exit $doc"; cat "$tmp/doctor3.out"; fi
+# 8.19.0 has a dir command that fails on a flag of its own; this stands for it.
+printf '#!/bin/sh\necho "FTL flag accessed but not defined: source" >&2\nexit 1\n' > "$tmp/gitleaks-8.19.0"
+chmod +x "$tmp/gitleaks-8.19.0"
+doc=0
+SCRUBSCRIPT_GITLEAKS="$tmp/gitleaks-8.19.0" "$here/scrubscript.py" --doctor > "$tmp/doctor4.out" 2>&1 || doc=$?
+if [[ $doc == 1 ]] && grep -q "^FAIL .*$tmp/gitleaks-8.19.0 is older than 8.19.1" "$tmp/doctor4.out"; then pass "--doctor names gitleaks 8.19.0, whose folder scan fails"
+else fail "--doctor names gitleaks 8.19.0, whose folder scan fails: exit $doc"; cat "$tmp/doctor4.out"; fi
+# A gitleaks that fails some other way is not called old: nobody knows that it is.
+printf '#!/bin/sh\necho "FTL some other trouble" >&2\nexit 1\n' > "$tmp/gitleaks-broken"
+chmod +x "$tmp/gitleaks-broken"
+doc=0
+SCRUBSCRIPT_GITLEAKS="$tmp/gitleaks-broken" "$here/scrubscript.py" --doctor > "$tmp/doctor5.out" 2>&1 || doc=$?
+if [[ $doc == 1 ]] && grep -q "^FAIL .*gitleaks failed on" "$tmp/doctor5.out" && ! grep -q "older than" "$tmp/doctor5.out"; then pass "--doctor does not call a gitleaks old for another failure"
+else fail "--doctor does not call a gitleaks old for another failure: exit $doc"; cat "$tmp/doctor5.out"; fi
+oldfilter=0
+printf 'token %s' "$key1" | SCRUBSCRIPT_GITLEAKS="$tmp/old-gitleaks" "$here/scrubscript.py" --filter > "$tmp/filter6.out" 2> "$tmp/filter6.err" || oldfilter=$?
+if [[ $oldfilter == 4 && ! -s "$tmp/filter6.out" ]] && grep -q 'is older than 8.19.1' "$tmp/filter6.err"; then pass "--filter says a gitleaks is too old, and prints nothing"
+else fail "--filter says a gitleaks is too old, and prints nothing: exit $oldfilter $(cat "$tmp/filter6.err")"; fi
 
 # With no SCRUBSCRIPT_STATE, the records and the hook log go under XDG_STATE_HOME.
 # The interpreter is resolved first: a version manager's python3 shim may keep its own
