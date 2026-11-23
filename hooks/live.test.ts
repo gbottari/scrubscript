@@ -113,3 +113,81 @@ test('a tool\'s saved output that cannot be read is reported', ON, async ($, on)
   expect(shown.length).toBe(1)
   expect(shown[0]).toContain('saved in a file of its own')
 })
+
+// A file a session read with live redaction on: the model saw the marker, the disk holds the value.
+const MARKER = '[redacted:' + '3f2a9c1e7b04' + ']'
+const ON_DISK = 'APP_NAME=demo\nDEPLOY_KEY=the-real-value\nAPP_PORT=8080\n'
+const AS_READ = `APP_NAME=demo\nDEPLOY_KEY=${MARKER}\nAPP_PORT=8080\n`
+
+// Answers the engine's side of a file write, and counts the writes that reached it.
+function disk(on: any, files: Record<string, string>) {
+  const written: string[] = []
+  const reads: string[] = []
+  session(on, e => ({ ...filterRan(0), stdout: e.init.stdin }))
+  on('fs.read', (_: unknown, e: any) => {
+    reads.push(e.path)
+    if (!(e.path in files)) throw new Error('ENOENT')
+    return { value: files[e.path] }
+  })
+  on('tool.call', (_: unknown, e: any) => {
+    written.push(e.file_path ?? e.notebook_path)
+    return { result: {} }
+  })
+  return { written, reads }
+}
+
+for (const options of [{ live_redaction: true }, { live_redaction: false }]) {
+  const when = options.live_redaction ? 'with the option on' : 'with the option off, as after a session turned it off'
+
+  test(`a Write that would put a marker where the file holds a value is refused, ${when}`, { options }, async ($, on) => {
+    const { written } = disk(on, { '/work/config.env': ON_DISK })
+
+    const ran: any = await $.tool.call({ tool: 'Write', file_path: '/work/config.env', content: `${AS_READ}DEBUG=1\n` })
+
+    expect(written.length).toBe(0)
+    expect(ran.deny).toContain(MARKER)
+    expect(ran.deny).toContain('/work/config.env')
+  })
+}
+
+test('a Write that keeps a marker the file already holds goes through', ON, async ($, on) => {
+  const { written } = disk(on, { '/work/notes.md': `An example marker: ${MARKER}\n` })
+
+  await $.tool.call({ tool: 'Write', file_path: '/work/notes.md', content: `An example marker: ${MARKER}\nMore.\n` })
+
+  expect(written.length).toBe(1)
+})
+
+test('a Write of a new file goes through, marker or not', ON, async ($, on) => {
+  const { written } = disk(on, {})
+
+  await $.tool.call({ tool: 'Write', file_path: '/work/copy.env', content: AS_READ })
+
+  expect(written.length).toBe(1)
+})
+
+test('a Write with no marker reads nothing and goes through', ON, async ($, on) => {
+  const { written, reads } = disk(on, {})
+
+  await $.tool.call({ tool: 'Write', file_path: '/work/config.env', content: 'APP_NAME=demo\n' })
+
+  expect(written.length).toBe(1)
+  expect(reads.length).toBe(0)
+})
+
+test('a notebook cell rewritten with a marker the notebook does not hold is refused', ON, async ($, on) => {
+  const { written } = disk(on, { '/work/run.ipynb': '{"cells":[{"source":["key = \\"the-real-value\\""]}]}' })
+
+  const ran: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: '/work/run.ipynb', new_source: `key = "${MARKER}"` })
+
+  expect(written.length).toBe(0)
+  expect(ran.deny).toContain(MARKER)
+})
+
+test('an Edit is left alone: it cannot match a value the model never read', ON, async ($, on) => {
+  const { written } = disk(on, { '/work/config.env': ON_DISK })
+
+  await $.tool.call({ tool: 'Edit', file_path: '/work/config.env', old_string: 'APP_PORT=8080', new_string: `APP_PORT=8080\nCOPY=${MARKER}` })
+
+  expect(written.length).toBe(1)
+})

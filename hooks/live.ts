@@ -55,6 +55,30 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
   }
 }
 
+// What live redaction leaves where a secret stood. MARKER in scrubscript.py.
+const MARKER = /\[redacted:[0-9a-f]{12}\]/g
+
+// Why a write of this text over this file is refused, or undefined. Text the model
+// read with a marker in it, written back whole, puts the marker where the file on
+// disk holds the value, and the value is lost: the model was never shown it. So a
+// marker may go into a file only where the file already holds that marker. A new file
+// loses nothing, and neither does a file over 4 MiB, which no model writes whole.
+async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<string | undefined> {
+  if (typeof path !== 'string' || typeof text !== 'string') return undefined
+  const marks = text.match(MARKER)
+  if (!marks) return undefined
+  let onDisk: string
+  try {
+    onDisk = await $.fs.read(path)
+  } catch {
+    return undefined
+  }
+  const missing = marks.find(mark => !onDisk.includes(mark))
+  return missing && `scrubscript refused this write. ${missing} is a redaction marker, not a value: it stands for a ` +
+    `secret that ${path} still holds on disk, and writing the marker over it would lose that secret. Change the file ` +
+    'with an Edit that leaves the marker out of its old and new text, or ask the user to make the change.'
+}
+
 // Output too long for the transcript is saved whole in a file of its own, before any hook runs.
 async function redactFile($: any, path: unknown): Promise<void> {
   if (typeof path !== 'string') return
@@ -78,6 +102,18 @@ async function redactBlock($: any, block: any): Promise<any> {
 }
 
 export const register: Register = (on, options) => {
+  // Whatever the option says: the markers a session was shown outlive its being turned off.
+  // An Edit needs no such guard, because its old text must match the disk, so it cannot
+  // take out a value the model never read.
+  on('tool.call', { tool: 'Write' }, async ($, e: any, next) => {
+    const refusal = await wouldLoseValue($, e.file_path, e.content)
+    return refusal ? { deny: refusal } : next(e)
+  })
+  on('tool.call', { tool: 'NotebookEdit' }, async ($, e: any, next) => {
+    const refusal = await wouldLoseValue($, e.notebook_path, e.new_source)
+    return refusal ? { deny: refusal } : next(e)
+  })
+
   if (options.live_redaction !== true) return
 
   on('prompt.submit', async ($, e, next) =>
