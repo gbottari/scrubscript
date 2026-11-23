@@ -2,7 +2,9 @@
 # Tests the marker live redaction leaves, [redacted:<id>]. A marker already in text is
 # not a secret: filtering or scrubbing that text again leaves it byte for byte, even
 # when a rule's match runs through it, across a line break, or lands on its id, and
-# what stands around it in such a match is still redacted.
+# what stands around it in such a match is still redacted. Live redaction writes one
+# random marker per replaced span, and a restore replaces only a record's own marker:
+# never text that merely looks like its place, and never another value's marker.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd); fail=0
 tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
@@ -69,5 +71,129 @@ print(json.dumps({"type": "user", "message": {"content": "GITHUB_TOKEN=" + sys.a
 "$here/scrubscript.py" --apply --ended "$sid" > "$tmp/scrub.out" 2>&1
 grep -qF "$marker" "$transcript" && ! grep -qF "$token" "$transcript" && ok "a scrub redacts the token and leaves the marker" \
     || bad "a scrub redacts the token and leaves the marker: $(cat "$tmp/scrub.out")"
+
+# From here on, a session per case, with its own backups.
+backups="$tmp/state/backups"
+key="$tmp/backup.key"
+new_session() {
+    sid=$(printf '%08d-2222-4333-8444-%012d' "$1" "$$")
+    transcript="$tmp/claude/projects/-x/$sid.jsonl"
+    : > "$transcript"
+}
+# Filters the text in $1 as live redaction does, and stores it as a message's text.
+piece() {
+    printf '%s' "$1" | "$here/scrubscript.py" --filter --live "$transcript" > "$tmp/piece"
+    python3 -c 'import json, sys
+print(json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": open(sys.argv[1]).read()}]}},
+                 ensure_ascii=False, separators=(",", ":")))' "$tmp/piece" >> "$transcript"
+}
+# A line of the transcript as literal text, as a model's reply would hold it.
+said() { python3 -c 'import json, sys
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": sys.argv[1]}]}}, separators=(",", ":")))' "$1" >> "$transcript"; }
+restored() { rc=0; "$here/scrubscript.py" --restore --identity "${1:-$key}" "$transcript" < /dev/null > "$tmp/restore.out" 2>&1 || rc=$?; }
+line_has() { sed -n "$1p" "$transcript" | grep -qF -- "$2"; }
+no_unplaced() { [ -z "$(ls "$backups"/*.unplaced 2> /dev/null)" ]; }
+markers_in() { grep -oE '\[redacted:[0-9a-f]{12}\]' "$1" | wc -l | tr -d ' '; }
+
+# One random marker per span: the same value twice in a piece gets two, and neither
+# holds anything of the value.
+new_session 60
+v=$(fresh)
+printf 'a %s b %s c\n' "$v" "$v" | "$here/scrubscript.py" --filter --live "$transcript" > "$tmp/twice"
+ids=$(grep -oE '\[redacted:[0-9a-f]{12}\]' "$tmp/twice" | sort -u | wc -l | tr -d ' ')
+[ "$ids" = 2 ] && ! grep -qF "$v" "$tmp/twice" && ok "each replaced span gets a marker of its own" || bad "each replaced span gets a marker of its own: $ids"
+
+# Two different values in identical text: each comes back in its own place.
+new_session 61
+a=$(fresh); b=$(fresh)
+piece "GITHUB_TOKEN=$a"; piece "GITHUB_TOKEN=$b"
+restored
+if [ $rc = 0 ] && line_has 1 "$a" && line_has 2 "$b" && ! line_has 1 "$b" && ! line_has 2 "$a" && no_unplaced; then
+    ok "two values in identical text each come back in their own place"
+else bad "two values in identical text each come back in their own place: exit $rc $(cat "$tmp/restore.out")"; fi
+
+# A value live-redacted twice: both places come back, and the restore exits 0.
+new_session 62
+v=$(fresh)
+piece "export GITHUB_TOKEN=$v and more"; piece "export GITHUB_TOKEN=$v and more"
+restored
+if [ $rc = 0 ] && line_has 1 "$v" && line_has 2 "$v" && no_unplaced && ! grep -q SKIP "$tmp/restore.out" \
+    && [ -z "$(find "$backups" -name "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$transcript").live.*")" ]; then
+    ok "a value redacted twice comes back twice, exits 0 and leaves no backup"
+else bad "a value redacted twice comes back twice, exits 0 and leaves no backup: exit $rc $(cat "$tmp/restore.out")"; fi
+
+# Text that only looks like the redacted place is left alone, in the transcript and beside it.
+new_session 63
+v=$(fresh)
+piece "export GITHUB_TOKEN=$v"
+said 'I ran export GITHUB_TOKEN=[redacted] for you'
+mkdir -p "${transcript%.jsonl}/tool-results"
+printf 'export GITHUB_TOKEN=[redacted]\n' > "${transcript%.jsonl}/tool-results/other.txt"
+restored
+if [ $rc = 0 ] && line_has 1 "$v" && ! line_has 2 "$v" && line_has 2 'GITHUB_TOKEN=[redacted]' \
+    && ! grep -qF "$v" "${transcript%.jsonl}/tool-results/other.txt"; then
+    ok "text that only looks like the place is left alone"
+else bad "text that only looks like the place is left alone: exit $rc $(cat "$tmp/restore.out")"; fi
+
+# A later piece holds a literal [redacted] beside a new secret, in the same words.
+new_session 64
+a=$(fresh); b=$(fresh); c=$(fresh)
+piece "GITHUB_TOKEN_A=$a GITHUB_TOKEN_B=$b"
+piece "GITHUB_TOKEN_A=[redacted] GITHUB_TOKEN_B=$c"
+restored
+if [ $rc = 0 ] && line_has 1 "$a" && line_has 1 "$b" && line_has 2 'GITHUB_TOKEN_A=[redacted]' && line_has 2 "$c" \
+    && ! line_has 1 "$c" && ! line_has 2 "$a" && ! line_has 2 "$b" && no_unplaced; then
+    ok "a literal [redacted] in the same words keeps every value in its place"
+else bad "a literal [redacted] in the same words keeps every value in its place: exit $rc $(cat "$tmp/restore.out")"; fi
+
+# After a second --setup: the newer key puts back only its own, and the older key the rest.
+new_session 65
+old_recipient=$(cat "$tmp/config/scrubscript/backup-recipients.txt")
+a=$(fresh); b=$(fresh)
+piece "GITHUB_TOKEN=$a"
+age-keygen -o "$tmp/newer.key" 2> /dev/null
+age-keygen -y "$tmp/newer.key" > "$tmp/config/scrubscript/backup-recipients.txt"
+piece "GITHUB_TOKEN=$b"
+printf '%s\n' "$old_recipient" > "$tmp/config/scrubscript/backup-recipients.txt"
+restored "$tmp/newer.key"
+if [ $rc = 1 ] && ! line_has 1 "$a" && ! line_has 1 "$b" && line_has 2 "$b" && [ "$(markers_in "$transcript")" = 1 ]; then
+    ok "a key that opens one backup leaves the other's marker"
+else bad "a key that opens one backup leaves the other's marker: exit $rc $(cat "$tmp/restore.out")"; fi
+restored
+if [ $rc = 0 ] && line_has 1 "$a" && line_has 2 "$b" && [ "$(markers_in "$transcript")" = 0 ] && no_unplaced; then
+    ok "and the older key then puts back the rest"
+else bad "and the older key then puts back the rest: exit $rc $(cat "$tmp/restore.out")"; fi
+
+# Two records that share an id with different values: neither is written.
+new_session 66
+shared=$(hex 6); other=$(hex 6)
+printf '{"m":"one [redacted:%s] two [redacted:%s]"}\n' "$shared" "$other" > "$transcript"
+python3 - "$here" "$transcript" "$shared" "$other" <<'EOF'
+import base64, os, sys
+from pathlib import Path
+here, transcript, shared, other = sys.argv[1:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, here)
+import scrubscript as s
+def record(mark, was):
+    return {"id": mark, "was": was, "secrets": [{"rule": "fake", "value": base64.b64encode(was.encode()).decode()}]}
+s.seal(Path(transcript), [record(shared, "first-value-" + os.urandom(4).hex())], s.LIVE)
+s.seal(Path(transcript), [record(shared, "second-value-" + os.urandom(4).hex()), record(other, "third-value-" + os.urandom(4).hex())], s.LIVE)
+EOF
+restored
+if [ $rc = 1 ] && grep -qF "[redacted:$shared]" "$transcript" && ! grep -q 'first-value\|second-value' "$transcript" \
+    && grep -q 'third-value' "$transcript" && grep -q 'share an id' "$tmp/restore.out"; then
+    ok "two records with one id and different values are refused, and the others placed"
+else bad "two records with one id and different values are refused, and the others placed: exit $rc $(cat "$tmp/restore.out")"; fi
+
+# A secret gitleaks finds only inside base64: the whole blob becomes one marker and comes back.
+new_session 67
+v=$(fresh)
+blob=$(python3 -c 'import base64, sys; print(base64.b64encode(("some words GITHUB_TOKEN=" + sys.argv[1] + " more words here").encode()).decode())' "$v")
+piece "before $blob after"
+if ! grep -qF "$blob" "$transcript" && [ "$(markers_in "$transcript")" = 1 ]; then ok "a blob holding a secret becomes one marker"
+else bad "a blob holding a secret becomes one marker: $(markers_in "$transcript")"; fi
+restored
+[ $rc = 0 ] && line_has 1 "before $blob after" && ok "and comes back whole" || bad "and comes back whole: exit $rc $(cat "$tmp/restore.out")"
 
 [ $fail = 0 ] && echo "all passed" || exit 1

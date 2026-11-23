@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests the backups live redaction keeps, through `--filter --live <transcript>`, the
 # way hooks/live.ts runs it. What it replaces is kept encrypted, filed with the
-# transcript, and holds nothing readable. A restore finds each piece by its text, in the
+# transcript, and holds nothing readable. A restore finds each piece by its marker, in the
 # transcript as a message and as a tool's record, and in an over-long output file
 # beside it, puts the token back in all three, and offers to keep it; a kept value is
 # never replaced again. Without a backup key, without age, with a key age cannot use or
@@ -70,7 +70,7 @@ with open(path, "w") as f:
     f.write(json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": said}]}}, ensure_ascii=False, separators=(",", ":")) + "\n")
     f.write(json.dumps({"type": "user", "toolUseResult": json.loads(record)}, separators=(",", ":")) + "\n")
 EOF
-if ! grep -qF -e "$t1" -e "$t2" -e "$t3" "$transcript" "$long" && [ "$(grep -c '\[redacted\]' "$long")" = 3 ] \
+if ! grep -qF -e "$t1" -e "$t2" -e "$t3" "$transcript" "$long" && [ "$(grep -cE '\[redacted:[0-9a-f]{12}\]' "$long")" = 3 ] \
     && [ "$(ls "$backups"/*.live.*.age | wc -l)" = 3 ]; then ok "each piece is redacted, with one live backup each"
 else bad "each piece is redacted, with one live backup each: $(ls "$backups")"; fi
 readable=0
@@ -100,10 +100,9 @@ out=$(printf 'token %s\n' "$kept" | live)
 [ "$out" = "token $kept" ] && ok "a kept value is not replaced by live redaction again" || bad "a kept value is not replaced by live redaction again"
 other=$(fresh)
 out=$(printf 'token %s\n' "$other" | live)
-[ "$out" = "token [redacted]" ] && ok "another value still is" || bad "another value still is: $out"
+case "$out" in "token [redacted:"????????????"]") ok "another value still is" ;; *) bad "another value still is: $out" ;; esac
 
-# Two different tokens in identical text cannot be told apart: a restore puts neither
-# in the other's place. A piece whose longer text is its own is still put back.
+# Two different tokens in identical text each come back in their own place.
 same=22222222-2222-4333-8444-555555555555
 twin="$tmp/claude/projects/-x/$same.jsonl"
 a=$(fresh); b=$(fresh); c=$(fresh)
@@ -115,13 +114,13 @@ printf 'a line of its own GITHUB_TOKEN=%s and its tail' "$c" | "$here/scrubscrip
 python3 -c 'import json, sys; print(json.dumps({"text": open(sys.argv[1]).read()}))' "$tmp/piece" >> "$twin"
 at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '' \
     -- "$here/scrubscript.py" --restore "$twin" > "$tmp/twin.out" 2>&1
-if ! grep -qF -e "$a" -e "$b" "$twin" && [ "$(grep -c 'GITHUB_TOKEN=\[redacted\]"' "$twin")" = 2 ]; then
-    ok "two tokens in identical text: neither is written in the other's place"
-else bad "two tokens in identical text: neither is written in the other's place: $(cat "$tmp/twin.out")"; fi
-grep -qF "$c" "$twin" && ok "a piece with text of its own is still put back" || bad "a piece with text of its own is still put back: $(cat "$tmp/twin.out")"
-grep -q 'cannot be told apart' "$tmp/twin.out" && [ "$(ls "$backups"/*.unplaced 2> /dev/null | wc -l)" = 2 ] \
-    && ok "the restore says so, and keeps both backups" || bad "the restore says so, and keeps both backups: $(cat "$tmp/twin.out")"
-[ "$(grep -cE '^ +[0-9]+  github-pat' "$tmp/twin.out")" = 3 ] && ok "and still offers each value to keep" || bad "and still offers each value to keep: $(cat "$tmp/twin.out")"
+if [ "$(sed -n 1p "$twin" | grep -cF "$a")" = 1 ] && [ "$(sed -n 2p "$twin" | grep -cF "$b")" = 1 ] \
+    && ! sed -n 1p "$twin" | grep -qF "$b" && ! sed -n 2p "$twin" | grep -qF "$a"; then
+    ok "two tokens in identical text each come back in their own place"
+else bad "two tokens in identical text each come back in their own place: $(cat "$tmp/twin.out")"; fi
+grep -qF "$c" "$twin" && ok "a piece with text of its own is put back too" || bad "a piece with text of its own is put back too: $(cat "$tmp/twin.out")"
+[ -z "$(ls "$backups"/*.unplaced 2> /dev/null)" ] && ok "no backup is left unplaced" || bad "no backup is left unplaced: $(ls "$backups")"
+[ "$(grep -cE '^ +[0-9]+  github-pat' "$tmp/twin.out")" = 3 ] && ok "and each value is offered to keep" || bad "and each value is offered to keep: $(cat "$tmp/twin.out")"
 rm -f "$twin"
 
 # The sweep removes the live backups once the transcript is gone.

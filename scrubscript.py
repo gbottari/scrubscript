@@ -153,6 +153,9 @@ REDACTED = b"[redacted]"
 MARKER_ID_HEX = 12
 MARKER = re.compile(rb"\[redacted:([0-9a-f]{%d})\]" % MARKER_ID_HEX)
 MARKER_TEXT = re.compile(r"\[redacted:[0-9a-f]{%d}\]" % MARKER_ID_HEX)
+# While a live filter runs, the bytes each of its markers replaced, by id; otherwise None,
+# and a redaction writes the plain REDACTED.
+MARKS = None
 # Shorter values are left alone: replacing every occurrence of a short string
 # would hit ordinary text.
 MIN_SECRET_LEN = 8
@@ -385,6 +388,16 @@ def scan(targets, workdir, text=None):
     return findings
 
 
+def replacement(value):
+    """What goes where these bytes stood: a new marker in a live filter, else REDACTED."""
+    if MARKS is None:
+        return REDACTED
+    while (mark := os.urandom(MARKER_ID_HEX // 2).hex()) in MARKS:
+        pass
+    MARKS[mark] = value
+    return b"[redacted:%s]" % mark.encode()
+
+
 def around_markers(findings):
     """The findings with every marker taken out of them, so nothing ever redacts one.
 
@@ -421,20 +434,23 @@ def filter_text(live=None, as_json=False):
     whether it then goes on as it was is the caller's choice.
 
     live names the transcript of the session the text goes into, as live redaction
-    runs it. Then what is replaced is kept encrypted, filed with that transcript, before
-    the text is printed, and without a backup nothing is: with no backup key, no age or
-    no transcript the text is not printed and the exit status is NOT_REDACTING. Only
-    files are checked for first, so no age run is added to text with nothing to replace.
+    runs it. Then each replaced span becomes a marker with a random id, what stood there
+    is kept encrypted under that id, filed with that transcript, before the text is
+    printed, and without a backup nothing is: with no backup key, no age or no
+    transcript the text is not printed and the exit status is NOT_REDACTING. Only files
+    are checked for first, so no age run is added to text with nothing to replace.
     as_json says the text is JSON the transcript stores as JSON, already escaped there.
     """
+    global MARKS
     if live is not None:
+        MARKS = {}
         reason = (NO_GITLEAKS if not gitleaks() else NO_SETUP if backup_target() is None
                   else NO_AGE if not age() else None)
         if reason or not live:
             print(not_redacting_message(reason) if reason else
                   "scrubscript: no transcript to file the backup with, so nothing is replaced", file=sys.stderr)
             sys.exit(NOT_REDACTING)
-    original, found = sys.stdin.buffer.read(), {}
+    original, found, owners = sys.stdin.buffer.read(), {}, {}
     text = original
     for _ in range(MAX_PASSES):
         with tempfile.TemporaryDirectory(prefix="scrubscript-") as workdir:
@@ -448,61 +464,42 @@ def filter_text(live=None, as_json=False):
             out = []
             for line, _, present in redacted(lines, findings, None):
                 out.append(line)
-                found.update((value, rule_of.get(value, "?")) for value in present)
+                here = {value: rule_of.get(value, "?") for value in present}
+                found.update(here)
+                for mark in MARKER.findall(line):
+                    owners.setdefault(mark.decode(), here)
             new = b"".join(out)
         except Unclean:
             sys.exit("scrubscript: a secret could not be redacted cleanly")
         if new == text:
             break
         text = new
-    if live and text != original:
+    records = live_records(text, found, owners, as_json) if live else []
+    if records:
         try:
-            seal(Path(live), live_changes(original, text, found, as_json), LIVE)
+            seal(Path(live), records, LIVE)
         except OSError as error:
             print(f"scrubscript: the backup could not be made, so nothing is replaced: {error}", file=sys.stderr)
             sys.exit(NOT_REDACTING)
     sys.stdout.buffer.write(text)
 
 
-# How much of the redacted text on each side of a live change its record keeps, to find it
-# by; a restore does not place a record with less than the minimum on both sides together.
-LIVE_CONTEXT, MIN_LIVE_CONTEXT = 32, 8
+def live_records(text, found, owners, as_json):
+    """One record per marker this filter left in the text: its id and what stood there.
 
-
-def live_changes(was, now, secrets, as_json=False):
-    """The records of one piece of text live redaction changed, one per changed line.
-
-    One record per line keeps the cost to what the secrets cost, however far apart
-    they are; when a match over line breaks changed the line count, the whole changed
-    span is one record. Live redaction runs before the text is in any file, so a record
-    holds no position: the changed span of the redacted text with some context on each
-    side, and what stood there. The context runs across line breaks but stops at the
-    next change, so putting one record back leaves the context of the others as it was.
-    Cut on characters, so either can be JSON-escaped to match a transcript line. Each
-    record carries the secrets found anywhere in the piece.
+    A span cut out of a value over several JSON lines has no secret of its own on the
+    line, so it carries those of the whole piece, for the choice of which to keep.
     """
-    was, now = was.decode(errors="surrogateescape"), now.decode(errors="surrogateescape")
-    old, new = was.split("\n"), now.split("\n")
-    pairs, at = [(was, now, 0)] if len(old) != len(new) else [], 0
-    if not pairs:
-        for a, b in zip(old, new):
-            if a != b:
-                pairs.append((a, b, at))
-            at += len(b) + 1
-    spans = []
-    for a, b, lo in pairs:
-        start = common_prefix(a, b)
-        tail = common_prefix(a[start:][::-1], b[start:][::-1])
-        spans.append((lo + start, lo + len(b) - tail, a[start:len(a) - tail]))
-    held = [{"rule": rule, "value": base64.b64encode(value).decode()} for value, rule in sorted(secrets.items())]
     records = []
-    for n, (start, end, stood) in enumerate(spans):
-        floor = spans[n - 1][1] if n else 0
-        ceiling = spans[n + 1][0] if n + 1 < len(spans) else len(now)
-        records.append({"before": now[max(floor, start - LIVE_CONTEXT):start], "now": now[start:end],
-                        "after": now[end:min(ceiling, end + LIVE_CONTEXT)], "was": stood, "secrets": held,
-                        **({"json": True} if as_json else {})})
+    for mark in dict.fromkeys(m.decode() for m in MARKER.findall(text)):
+        if mark in MARKS:
+            held = owners.get(mark) or found
+            records.append({"id": mark, "was": MARKS[mark].decode(errors="surrogateescape"),
+                            "secrets": [{"rule": rule, "value": base64.b64encode(value).decode()}
+                                        for value, rule in sorted(held.items())],
+                            **({"json": True} if as_json else {})})
     return records
+
 
 def parses(line):
     try:
@@ -562,7 +559,7 @@ def cut_spans(line, spans):
         else:
             merged.append((s, e))
     for s, e in reversed(merged):
-        line = line[:s] + REDACTED + line[e:]
+        line = line[:s] + replacement(line[s:e]) + line[e:]
     return line
 
 
@@ -603,7 +600,7 @@ def replace_outside(line, secrets, guarded):
             else:
                 start = k + 1
     for a, b in sorted(cuts, reverse=True):
-        line = line[:a] + REDACTED + line[b:]
+        line = line[:a] + replacement(line[a:b]) + line[b:]
     return line
 
 
@@ -654,7 +651,8 @@ def redact_line(line, secrets, check_json, kept=((), frozenset())):
     present = [s for s in secrets if outside(spans_of(line, trimmed(s)), guarded)]
     if not present:
         return line, present
-    if guarded:
+    # Each span of a live filter gets its own marker, which only the spans can give.
+    if guarded or MARKS is not None:
         new = replace_outside(line, [trimmed(s) for s in present], guarded)
     else:
         new = line
@@ -708,9 +706,14 @@ def redact_base64(line, secrets):
             hit = [s for s in secrets if raw is not None and s in raw]
             if not hit:
                 continue
+            done.update(hit)
+            if MARKS is not None:
+                # A marker inside the encoding could not be found again: the run is its span.
+                tokens = re.split(rb"((?:\\r)?\\n)", match.group(0))
+                return (b"".join(tokens[:2 * start]) + replacement(b"".join(tokens[2 * start:2 * end - 1]))
+                        + b"".join(tokens[2 * end - 1:]))
             for secret in sorted(hit, key=len, reverse=True):
                 raw = raw.replace(secret, REDACTED)
-            done.update(hit)
             encoded = base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)
             if not parts[end - 1].endswith(b"="):
                 encoded = encoded.rstrip(b"=")
@@ -790,7 +793,7 @@ def redact_spanning(block, pieces, check_json):
         return None
     start = len(texts[0]) - len(pieces[0])
     if not check_json:
-        return [block[0][:start] + REDACTED + block[-1][len(pieces[-1]):]]
+        return [block[0][:start] + replacement(b"\n".join(pieces)) + block[-1][len(pieces[-1]):]]
     return [cut_spans(block[0], [(start, len(texts[0]))]),
             *(cut_spans(line, [(0, len(text))]) for line, text in zip(block[1:-1], texts[1:-1])),
             cut_spans(block[-1], [(0, len(pieces[-1]))])]
@@ -1106,8 +1109,8 @@ def keep_changes(path, changes):
     return seal(path, changes)
 
 
-# The middle of a live backup's name: its records find their text, and hold no position.
-LIVE = "live"
+# The middle of a live backup's name, and its format: each record names one marker.
+LIVE, LIVE_FORMAT = "live", 3
 
 
 def seal(path, changes, kind=None):
@@ -1129,7 +1132,8 @@ def seal(path, changes, kind=None):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     name = path_key(path)
     backup = folder / f"{name}.{kind + '.' if kind else ''}{time.time_ns()}.age"
-    records = [{"path": str(path.resolve()), "format": BACKUP_FORMAT, **({"kind": kind} if kind else {})}] + changes
+    records = [{"path": str(path.resolve()), "format": LIVE_FORMAT if kind == LIVE else BACKUP_FORMAT,
+                **({"kind": kind} if kind else {})}] + changes
     fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as dst:
         run = subprocess.run([binary, "-R", recipient], input="".join(json.dumps(r) + "\n" for r in records).encode(),
@@ -1247,68 +1251,53 @@ def session_files(transcript):
     return [transcript] + (sorted(p for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else [])
 
 
-def live_key(record):
-    return record["before"], record["now"], record["after"], record["was"]
+def put_back_live(transcript, records, restored):
+    """Replace each record's own marker with what stood there; (a report, the ids put back, stopped, clashing ids).
 
-
-def blocked_live(records):
-    """The keys of the records whose text also stands for a different value.
-
-    A record is found by its text alone, so one whose text equals, or lies inside, the
-    text of a record holding another value could write its value in that one's place.
+    Markers are looked for in the transcript and in each file under its session's
+    folder, and every place one stands is put back, since one piece can be stored more
+    than once. Two records with one id and different values are refused. In a JSONL file
+    plain text is escaped, a tool's record stands as it was filtered, and a line that
+    would not parse keeps its markers. A file is replaced the way a scrub replaces one:
+    not if it changed meanwhile. Each file is added to restored as soon as it holds a
+    value again, because a restore keeps its modification time and only that queue
+    leads a sweep to it. A restore that stops at a file keeps what it already put back.
     """
-    forms = {}
+    values, clashing = {}, set()
     for record in records:
-        shown = record["before"] + record["now"] + record["after"]
-        forms[live_key(record)] = (shown, escape(shown))
-    keys = list(forms)
-    return {key for key in keys
-            if any(other[3] != key[3] and any(mine in theirs for mine in forms[key] for theirs in forms[other])
-                   for other in keys)}
-
-
-def live_records_of(path, binary, opener, code):
-    """Every record in the live backups of one transcript that this key opens."""
-    records = []
-    for backup in live_backups_of(path):
-        opened = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if opened.returncode == 0:
-            records += [json.loads(line) for line in opened.stdout.splitlines()[1:]]
-    return records
-
-
-def put_back_live(transcript, records, restored, blocked=frozenset()):
-    """Put back what live redaction replaced, found by its text; (a report, the records put back, whether it stopped).
-
-    A record's text is looked for in the transcript and in each file under its
-    session's folder, as it was filtered and JSON-escaped once, and every place it
-    stands is put back, since one piece can be stored more than once. A record in
-    blocked is left out. A file is replaced the way a scrub replaces one: not if it
-    changed meanwhile. Each file is added to restored as soon as it holds a value again,
-    because a restore keeps its modification time and only that queue leads a sweep to
-    it. A restore that stops at a file keeps what it already put back.
-    """
-    changed = []
-    # A record with almost no context around [redacted] would match other redactions.
-    usable = [len(record["before"]) + len(record["after"]) >= MIN_LIVE_CONTEXT and live_key(record) not in blocked
-              for record in records]
-    hits = [False] * len(records)
+        value = (record["was"], bool(record.get("json")))
+        if values.setdefault(record["id"], value) != value:
+            clashing.add(record["id"])
+    placed, changed = set(), []
     for path in session_files(transcript):
         before = stamp(path)
         try:
             data = path.read_bytes()
         except OSError:
             continue
-        new, found, is_jsonl = data, set(), path.suffix == ".jsonl"
-        for i, record in enumerate(records):
-            if not usable[i]:
-                continue
-            shown, back = live_texts(record, is_jsonl)
-            if shown in new and (not is_jsonl or all(parses(line.replace(shown, back))
-                                                     for line in new.split(b"\n") if shown in line)):
-                new = new.replace(shown, back)
-                found.add(i)
+        if b"[redacted:" not in data:
+            continue
+        is_jsonl, found = path.suffix == ".jsonl", set()
+
+        def fill(match, into):
+            mark = match.group(1).decode()
+            if mark not in values or mark in clashing:
+                return match.group(0)
+            into.add(mark)
+            was, is_json = values[mark]
+            return (escape(was) if is_jsonl and not is_json else was).encode(errors="surrogateescape")
+
+        if is_jsonl:
+            lines = data.split(b"\n")
+            for n, line in enumerate(lines):
+                here = set()
+                filled = MARKER.sub(lambda match: fill(match, here), line)
+                if here and parses(filled):
+                    lines[n] = filled
+                    found |= here
+            new = b"\n".join(lines)
+        else:
+            new = MARKER.sub(lambda match: fill(match, found), data)
         if new == data:
             continue
         why = "it changed while restoring" if stamp(path) != before else None
@@ -1323,8 +1312,7 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
                 os.replace(partial.name, path)
                 restored.add(path)
                 changed.append(path)
-                for i in found:
-                    hits[i] = True
+                placed |= found
                 os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
             except OSError as error:
                 why = error.strerror or str(error)
@@ -1334,26 +1322,49 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
                     os.unlink(partial.name)
         if why:
             return (f"SKIP {transcript}: stopped at {path}: {why}. The {len(changed)} file(s) already put back are "
-                    "redacted again by the next sweep, and the backup is kept",
-                    [record for record, hit in zip(records, hits) if hit], True)
-    placed = [record for record, hit in zip(records, hits) if hit]
+                    "redacted again by the next sweep, and the backups are kept", placed, True, clashing)
     if not placed:
-        return f"SKIP {transcript}: none of the text live redaction replaced is there", [], False
-    missing = len(records) - len(placed)
+        return f"SKIP {transcript}: no marker of these backups is in its files", placed, False, clashing
+    missing = len(values) - len(placed) - len(clashing)
     return (f"restored {len(placed)} live redaction(s) in {len(changed)} file(s) of {transcript}"
-            + (f"; {missing} no longer there" if missing else ""), placed, False)
+            + (f"; {missing} not in any file" if missing else ""), placed, False, clashing)
 
 
-def live_texts(record, is_jsonl):
-    """A record's redacted text and original text, in the encoding of the file they are looked for in.
+def restore_live(path, binary, opener, code, values, restored):
+    """Put back the live backups of one transcript this key opens; True when something stayed redacted.
 
-    Plain text is escaped in a JSONL file. A tool's record was filtered as JSON and is
-    stored as JSON, so it stands there as it was.
+    A backup the key does not open keeps its markers, and no other backup depends on
+    it. One is removed once every marker it holds has been put back.
     """
-    shown, back = (record["before"] + middle + record["after"] for middle in (record["now"], record["was"]))
-    if is_jsonl and not record.get("json"):
-        shown, back = escape(shown), escape(back)
-    return shown.encode(errors="surrogateescape"), back.encode(errors="surrogateescape")
+    opened, closed = [], 0
+    for backup in live_backups_of(path):
+        run = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        lines = run.stdout.splitlines() if run.returncode == 0 else []
+        if not lines or json.loads(lines[0]).get("format") != LIVE_FORMAT:
+            closed += 1
+            continue
+        opened.append((backup, [json.loads(line) for line in lines[1:]]))
+    if not opened and not closed:
+        return False
+    failed = closed > 0
+    if opened:
+        report, placed, stopped, clashing = put_back_live(path, [r for _, records in opened for r in records], restored)
+        print(report)
+        for backup, records in opened:
+            for record in records:
+                if record["id"] in placed:
+                    for secret in record.get("secrets", []):
+                        values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
+            if not stopped and all(record["id"] in placed for record in records):
+                backup.unlink()
+        if clashing:
+            print(f"  {len(clashing)} marker(s) share an id with a different value, so none of them was put back; "
+                  "their backups are kept")
+        failed = failed or stopped or bool(clashing) or not placed
+    if closed:
+        print(f"  {closed} live backup(s) cannot be opened with this key, and their markers stay")
+    return failed
 
 
 def escape(text):
@@ -1411,14 +1422,15 @@ def restore(paths, identity):
 
 
 def put_back_all(todo, binary, opener, code, identity, values, restored):
-    """Put back each file's backups, newest first; True when one could not be.
+    """Put back each file's backups, the scrub's newest first and then live redaction's; True when one could not be.
 
-    The values put back are gathered in values, and the files restored in restored.
+    A scrub's backup finds its line by what the line holds, so one that cannot be put
+    back stops what would change those lines: the older ones, and the live markers. The
+    values put back are gathered in values, and the files restored in restored.
     """
     failed = False
-    for path, backups in todo:
-        blocked = blocked_live(live_records_of(path, binary, opener, code))
-        for backup in backups:
+    for path, _ in todo:
+        for backup in backups_of(path):
             opened = subprocess.run([binary, "--decrypt", *opener, str(backup)], input=code,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if code else None)
             if opened.returncode != 0:
@@ -1433,31 +1445,8 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
                 failed = True
                 break
             records = [json.loads(line) for line in lines[1:]]
-            if header.get("kind") == LIVE:
-                report, put, stopped = put_back_live(path, records, restored, blocked)
-                print(report)
-                if stopped:
-                    failed = True
-                    for record in put:
-                        for secret in record.get("secrets", []):
-                            values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
-                    continue
-                unsure = [record for record in records if live_key(record) in blocked]
-                if unsure:
-                    print(f"  {len(unsure)} stretch(es) cannot be told apart from another value in identical "
-                          "text, so they were not put back; they stay encrypted, and can still be kept below")
-                    failed = True
-                    for record in unsure:
-                        for secret in record.get("secrets", []):
-                            values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
-                if not put:
-                    # Each live backup stands alone, so one not found stops no other.
-                    os.replace(backup, backup.with_name(backup.name + ".unplaced"))
-                    failed = True
-                    continue
-            else:
-                report, put = put_back(path, records)
-                print(report)
+            report, put = put_back(path, records)
+            print(report)
             if not report.startswith("restored"):
                 failed = True
                 break
@@ -1473,6 +1462,8 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
             for record in put:
                 for secret in record.get("secrets", []):
                     values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
+        else:
+            failed = restore_live(path, binary, opener, code, values, restored) or failed
         if not any(p.suffix != ".path" for p in backup_folder().glob(f"{path_key(path)}.*")):
             (backup_folder() / f"{path_key(path)}.path").unlink(missing_ok=True)
     return failed
