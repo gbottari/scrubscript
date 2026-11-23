@@ -71,7 +71,7 @@ with open(path, "w") as f:
     f.write(json.dumps({"type": "user", "toolUseResult": json.loads(record)}, separators=(",", ":")) + "\n")
 EOF
 if ! grep -qF -e "$t1" -e "$t2" -e "$t3" "$transcript" "$long" && [ "$(grep -cE '\[redacted:[0-9a-f]{12}\]' "$long")" = 3 ] \
-    && [ "$(ls "$backups"/*.live.*.age | wc -l)" = 3 ]; then ok "each piece is redacted, with one live backup each"
+    && [ "$(ls "$backups"/*.live.*.age | wc -l)" -eq 3 ]; then ok "each piece is redacted, with one live backup each"
 else bad "each piece is redacted, with one live backup each: $(ls "$backups")"; fi
 readable=0
 for f in "$backups"/*; do grep -qF -e "$t1" -e "$t2" -e "$t3" -e 'GITHUB_TOKEN' -e 'filler' "$f" && readable=1; done
