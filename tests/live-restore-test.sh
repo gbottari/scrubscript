@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests how a restore of live redaction's backups fails and what it leaves behind. A
 # restore that stops partway keeps every file it already put back in the queue the next
-# sweep redacts from, and keeps the backup for another try.
+# sweep redacts from, and keeps the backup for another try. A value that needs JSON
+# escaping comes back in the encoding of what holds it: a transcript line still parses
+# and reads as the original text, and a later scrub can redact it.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd); fail=0
 tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
@@ -63,5 +65,65 @@ grep -q 'restored value(s)' "$tmp/stopped.out" && ok "and its value is offered t
     || bad "a failed write leaves no temporary copy of the file: $(find "$tmp/claude" -name '.long.txt.*')"
 "$here/scrubscript.py" --sweep > "$tmp/sweep.out" 2>&1
 ! grep -qF "$token" "$transcript" && ok "the next sweep redacts the file put back" || bad "the next sweep redacts the file put back: $(cat "$tmp/sweep.out")"
+
+# A fresh session of its own for each value below, with its backups apart.
+fresh_session() {
+    sid=$(printf '%08d-2222-4333-8444-%012d' "$1" "$$")
+    transcript="$tmp/claude/projects/-x/$sid.jsonl"
+}
+parses() { python3 -c 'import json, sys
+for line in open(sys.argv[1]): json.loads(line)' "$transcript" 2> /dev/null; }
+# The text of the transcript's first message.
+message() { python3 -c 'import json, sys
+sys.stdout.write(json.loads(open(sys.argv[1]).readline())["message"]["content"][0]["text"])' "$transcript"; }
+restore() { "$here/scrubscript.py" --restore --identity "$tmp/backup.key" "$transcript" < /dev/null > "$tmp/json.out" 2>&1; }
+
+# A private key printed over several lines, with plain text on each side of it.
+fresh_session 41
+python3 -c 'import base64, os
+body = "\n".join(base64.b64encode(os.urandom(48)).decode() for _ in range(6))
+print("PRIVATE_KEY=-----BEGIN " + "RSA PRIVATE KEY-----\n" + body + "\n-----END " + "RSA PRIVATE KEY----- done", end="")' > "$tmp/key.orig"
+live < "$tmp/key.orig" > "$tmp/piece"
+store "$tmp/piece"
+body=$(sed -n 2p "$tmp/key.orig")
+grep -qF "$body" "$transcript" && bad "the multi-line key is redacted before the restore"
+restore
+if parses && [ "$(message)" = "$(cat "$tmp/key.orig")" ]; then ok "a multi-line key comes back with every line parsing"
+else bad "a multi-line key comes back with every line parsing: $(cat "$tmp/json.out")"; fi
+"$here/scrubscript.py" --apply --ended "$sid" > "$tmp/rescrub.out" 2>&1
+if ! grep -qF "${body:0:40}" "$transcript" && parses; then ok "and a later scrub redacts it again"
+else bad "and a later scrub redacts it again: $(cat "$tmp/rescrub.out")"; fi
+
+# A value holding a literal backslash and n: raw in a JSON string it would read as a line break.
+cat > "$tmp/config/scrubscript/rules.toml" <<'EOF'
+[[rules]]
+id = "fake-escaped"
+regex = '''FAKEVALUE=(\S{24,})'''
+secretGroup = 1
+EOF
+fresh_session 42
+python3 -c 'import hashlib, os
+h = hashlib.sha256(os.urandom(16)).hexdigest()
+print("plain words FAKEVALUE=" + h[:16] + chr(92) + "n" + h[16:40] + " and more words", end="")' > "$tmp/slash.orig"
+live < "$tmp/slash.orig" > "$tmp/piece"
+store "$tmp/piece"
+restore
+if parses && [ "$(message)" = "$(cat "$tmp/slash.orig")" ]; then ok "a value with a literal backslash reads as it did"
+else bad "a value with a literal backslash reads as it did: $(cat "$tmp/json.out")"; fi
+
+# A tool's record is JSON text already, and the transcript stores it as JSON: its escapes stay single.
+fresh_session 43
+python3 -c 'import hashlib, json, os
+h = hashlib.sha256(os.urandom(16)).hexdigest()
+print(json.dumps({"stdout": "line one", "note": "FAKEVALUE=" + h[:16] + chr(92) + "n" + h[16:40] + " end"}, separators=(",", ":")), end="")' > "$tmp/record.orig"
+live --json < "$tmp/record.orig" > "$tmp/piece"
+python3 -c 'import json, sys
+print(json.dumps({"type": "user", "toolUseResult": json.load(open(sys.argv[1]))}, separators=(",", ":")))' "$tmp/piece" > "$transcript"
+restore
+if parses && python3 -c 'import json, sys
+assert json.loads(open(sys.argv[1]).readline())["toolUseResult"] == json.load(open(sys.argv[2]))' "$transcript" "$tmp/record.orig" 2> /dev/null
+then ok "a tool's record comes back with its escapes as they were"
+else bad "a tool's record comes back with its escapes as they were: $(cat "$tmp/json.out")"; fi
+rm -f "$tmp/config/scrubscript/rules.toml"
 
 [ $fail = 0 ] && echo "all passed" || exit 1

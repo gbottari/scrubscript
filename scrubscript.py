@@ -5,7 +5,7 @@
     scrubscript [--apply] [--rules FILE] --all
     scrubscript --setup
     scrubscript --restore [--identity FILE] <path>...
-    scrubscript --filter [--live TRANSCRIPT] < text
+    scrubscript --filter [--live TRANSCRIPT [--json]] < text
     scrubscript --status | --doctor
     scrubscript --session-end | --session-start | --sweep
 
@@ -385,7 +385,7 @@ def unkept(findings):
     return [f for f in findings if not f.get("Kept")]
 
 
-def filter_text(live=None):
+def filter_text(live=None, as_json=False):
     """--filter: standard input with its secrets redacted, on standard output.
 
     For text on its way into a transcript, before it is stored. Text that cannot be
@@ -397,6 +397,7 @@ def filter_text(live=None):
     the text is printed, and without a backup nothing is: with no backup key, no age or
     no transcript the text is not printed and the exit status is NOT_REDACTING. Only
     files are checked for first, so no age run is added to text with nothing to replace.
+    as_json says the text is JSON the transcript stores as JSON, already escaped there.
     """
     if live is not None:
         reason = (NO_GITLEAKS if not gitleaks() else NO_SETUP if backup_target() is None
@@ -428,7 +429,7 @@ def filter_text(live=None):
         text = new
     if live and text != original:
         try:
-            seal(Path(live), live_changes(original, text, found), LIVE)
+            seal(Path(live), live_changes(original, text, found, as_json), LIVE)
         except OSError as error:
             print(f"scrubscript: the backup could not be made, so nothing is replaced: {error}", file=sys.stderr)
             sys.exit(NOT_REDACTING)
@@ -440,7 +441,7 @@ def filter_text(live=None):
 LIVE_CONTEXT, MIN_LIVE_CONTEXT = 32, 8
 
 
-def live_changes(was, now, secrets):
+def live_changes(was, now, secrets, as_json=False):
     """The records of one piece of text live redaction changed, one per changed line.
 
     One record per line keeps the cost to what the secrets cost, however far apart
@@ -471,7 +472,8 @@ def live_changes(was, now, secrets):
         floor = spans[n - 1][1] if n else 0
         ceiling = spans[n + 1][0] if n + 1 < len(spans) else len(now)
         records.append({"before": now[max(floor, start - LIVE_CONTEXT):start], "now": now[start:end],
-                        "after": now[end:min(ceiling, end + LIVE_CONTEXT)], "was": stood, "secrets": held})
+                        "after": now[end:min(ceiling, end + LIVE_CONTEXT)], "was": stood, "secrets": held,
+                        **({"json": True} if as_json else {})})
     return records
 
 def parses(line):
@@ -1239,16 +1241,10 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
     because a restore keeps its modification time and only that queue leads a sweep to
     it. A restore that stops at a file keeps what it already put back.
     """
-    changed, forms = [], []
-    for record in records:
-        shown = record["before"] + record["now"] + record["after"]
-        back = record["before"] + record["was"] + record["after"]
-        pairs = [(shown, back)] + [(escape(shown), escape(back))] * (escape(shown) != shown)
-        forms.append([(a.encode(errors="surrogateescape"), b.encode(errors="surrogateescape")) for a, b in pairs])
+    changed = []
     # A record with almost no context around [redacted] would match other redactions.
-    forms = [pairs if len(record["before"]) + len(record["after"]) >= MIN_LIVE_CONTEXT
-             and live_key(record) not in blocked else []
-             for record, pairs in zip(records, forms)]
+    usable = [len(record["before"]) + len(record["after"]) >= MIN_LIVE_CONTEXT and live_key(record) not in blocked
+              for record in records]
     hits = [False] * len(records)
     for path in session_files(transcript):
         before = stamp(path)
@@ -1256,12 +1252,15 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
             data = path.read_bytes()
         except OSError:
             continue
-        new, found = data, set()
-        for i, pairs in enumerate(forms):
-            for shown, back in pairs:
-                if shown in new:
-                    new = new.replace(shown, back)
-                    found.add(i)
+        new, found, is_jsonl = data, set(), path.suffix == ".jsonl"
+        for i, record in enumerate(records):
+            if not usable[i]:
+                continue
+            shown, back = live_texts(record, is_jsonl)
+            if shown in new and (not is_jsonl or all(parses(line.replace(shown, back))
+                                                     for line in new.split(b"\n") if shown in line)):
+                new = new.replace(shown, back)
+                found.add(i)
         if new == data:
             continue
         why = "it changed while restoring" if stamp(path) != before else None
@@ -1295,6 +1294,18 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
     missing = len(records) - len(placed)
     return (f"restored {len(placed)} live redaction(s) in {len(changed)} file(s) of {transcript}"
             + (f"; {missing} no longer there" if missing else ""), placed, False)
+
+
+def live_texts(record, is_jsonl):
+    """A record's redacted text and original text, in the encoding of the file they are looked for in.
+
+    Plain text is escaped in a JSONL file. A tool's record was filtered as JSON and is
+    stored as JSON, so it stands there as it was.
+    """
+    shown, back = (record["before"] + middle + record["after"] for middle in (record["now"], record["was"]))
+    if is_jsonl and not record.get("json"):
+        shown, back = escape(shown), escape(back)
+    return shown.encode(errors="surrogateescape"), back.encode(errors="surrogateescape")
 
 
 def escape(text):
@@ -2172,6 +2183,8 @@ def main():
     parser.add_argument("--live", metavar="TRANSCRIPT",
                         help="with --filter, as live redaction runs it: back up what is replaced, filed with "
                         "this transcript, and replace nothing without a backup")
+    parser.add_argument("--json", action="store_true",
+                        help="with --live, the text is JSON that the transcript stores as JSON")
     parser.add_argument("--session-end", action="store_true",
                         help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
     parser.add_argument("--session-start", action="store_true",
@@ -2197,7 +2210,7 @@ def main():
     if args.sweep:
         sys.exit(sweep())
     if args.filter:
-        filter_text(args.live)
+        filter_text(args.live, args.json)
         return
     if args.restore:
         if not args.targets:

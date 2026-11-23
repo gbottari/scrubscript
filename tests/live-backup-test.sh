@@ -61,7 +61,7 @@ t1=$(fresh); t2=$(fresh); t3=$(fresh)
 printf 'line one\n"quoted" GITHUB_TOKEN=%s and more\n' "$t1" | live > "$tmp/said"
 # Compact, as JSON.stringify writes it.
 python3 -c 'import json, sys; sys.stdout.write(json.dumps({"stdout": "export GITHUB_TOKEN=" + sys.argv[1] + "\n", "stderr": ""}, separators=(",", ":")))' "$t2" \
-    | live > "$tmp/record"
+    | "$here/scrubscript.py" --filter --live "$transcript" --json > "$tmp/record"
 for _ in 1 2 3; do printf 'filler GITHUB_TOKEN=%s filler\n' "$t3"; done | live > "$long"
 python3 - "$transcript" "$tmp/said" "$tmp/record" <<'EOF'
 import json, sys

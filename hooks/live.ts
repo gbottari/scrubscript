@@ -10,12 +10,12 @@ const SHORTEST = 16
 // So does text whose redaction cannot be backed up: with no backup key, no age, or no
 // transcript to file the backup with, scrubscript replaces nothing, and the
 // session-start notice says why.
-async function redact($: any, text: string): Promise<string> {
+async function redact($: any, text: string, isJson = false): Promise<string> {
   if (text.length < SHORTEST) return text
   try {
     const { transcriptPath } = await $.session.info()
     if (!transcriptPath) return text
-    const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath],
+    const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath, ...(isJson ? ['--json'] : [])],
       { stdin: text, timeoutMs: 20000 })
     return ran.exitCode === 0 && !ran.isStdoutTruncated ? ran.stdout : text
   } catch {
@@ -73,7 +73,7 @@ export const register: Register = (on, options) => {
     }
     await redactFile($, ran.result?.persistedOutputPath)
     const record = JSON.stringify(ran.result)
-    const cleaned = await redact($, record)
+    const cleaned = await redact($, record, true)
     return cleaned === record ? ran : { result: JSON.parse(cleaned), context: ran.context }
   })
 }
