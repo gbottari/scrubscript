@@ -1228,17 +1228,18 @@ def live_records_of(path, binary, opener, code):
     return records
 
 
-def put_back_live(transcript, records, blocked=frozenset()):
-    """Put back what live redaction replaced, found by its text; (a report, the records put back, the files changed).
+def put_back_live(transcript, records, restored, blocked=frozenset()):
+    """Put back what live redaction replaced, found by its text; (a report, the records put back, whether it stopped).
 
     A record's text is looked for in the transcript and in each file under its
     session's folder, as it was filtered and JSON-escaped once, and every place it
     stands is put back, since one piece can be stored more than once. A record in
     blocked is left out. A file is replaced the way a scrub replaces one: not if it
-    changed meanwhile.
+    changed meanwhile. Each file is added to restored as soon as it holds a value again,
+    because a restore keeps its modification time and only that queue leads a sweep to
+    it. A restore that stops at a file keeps what it already put back.
     """
-    placed, changed = [], []
-    forms = []
+    changed, forms = [], []
     for record in records:
         shown = record["before"] + record["now"] + record["after"]
         back = record["before"] + record["was"] + record["after"]
@@ -1255,29 +1256,40 @@ def put_back_live(transcript, records, blocked=frozenset()):
             data = path.read_bytes()
         except OSError:
             continue
-        new = data
+        new, found = data, set()
         for i, pairs in enumerate(forms):
             for shown, back in pairs:
                 if shown in new:
-                    new, hits[i] = new.replace(shown, back), True
+                    new = new.replace(shown, back)
+                    found.add(i)
         if new == data:
             continue
-        if stamp(path) != before:
-            return f"SKIP {transcript}: {path} changed while restoring", [], []
-        st = path.stat()
-        partial = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
-        with partial:
-            partial.write(new)
-        os.chmod(partial.name, st.st_mode & 0o7777)
-        os.replace(partial.name, path)
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-        changed.append(path)
+        why = "it changed while restoring" if stamp(path) != before else None
+        if not why:
+            try:
+                st = path.stat()
+                partial = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+                with partial:
+                    partial.write(new)
+                os.chmod(partial.name, st.st_mode & 0o7777)
+                os.replace(partial.name, path)
+                restored.add(path)
+                changed.append(path)
+                for i in found:
+                    hits[i] = True
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError as error:
+                why = error.strerror or str(error)
+        if why:
+            return (f"SKIP {transcript}: stopped at {path}: {why}. The {len(changed)} file(s) already put back are "
+                    "redacted again by the next sweep, and the backup is kept",
+                    [record for record, hit in zip(records, hits) if hit], True)
     placed = [record for record, hit in zip(records, hits) if hit]
     if not placed:
-        return f"SKIP {transcript}: none of the text live redaction replaced is there", [], []
+        return f"SKIP {transcript}: none of the text live redaction replaced is there", [], False
     missing = len(records) - len(placed)
     return (f"restored {len(placed)} live redaction(s) in {len(changed)} file(s) of {transcript}"
-            + (f"; {missing} no longer there" if missing else ""), placed, changed)
+            + (f"; {missing} no longer there" if missing else ""), placed, False)
 
 
 def escape(text):
@@ -1358,9 +1370,14 @@ def put_back_all(todo, binary, opener, code, identity, values, restored):
                 break
             records = [json.loads(line) for line in lines[1:]]
             if header.get("kind") == LIVE:
-                report, put, changed = put_back_live(path, records, blocked)
-                restored.update(changed)
+                report, put, stopped = put_back_live(path, records, restored, blocked)
                 print(report)
+                if stopped:
+                    failed = True
+                    for record in put:
+                        for secret in record.get("secrets", []):
+                            values.setdefault(base64.b64decode(secret["value"]), secret["rule"])
+                    continue
                 unsure = [record for record in records if live_key(record) in blocked]
                 if unsure:
                     print(f"  {len(unsure)} stretch(es) cannot be told apart from another value in identical "

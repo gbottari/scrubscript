@@ -50,6 +50,7 @@ jobs:
       - run: tests/restore-test.sh
       - run: tests/keep-test.sh
       - run: tests/live-backup-test.sh
+      - run: tests/live-restore-test.sh
 
   # The one-line audit a visitor runs: the built package through uvx, with only
   # gitleaks installed.
