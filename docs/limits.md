@@ -9,4 +9,5 @@
 - **The prompt history's lock is not a documented interface.** In Claude Code 2.1.325 a session was seen to take the `history.jsonl.lock` folder to save a prompt, and to wait while another process held it. If a later version locks another way, a prompt typed in the instant a redacted history is put in place could be lost from the history. It would still be in the transcript.
 - **A redacted paste no longer matches its name.** A `paste-cache` file is named for a hash of its content. What Claude Code does when it recalls a paste whose file was redacted was not tested.
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
+- **A marker the model quotes is restored too.** A restore replaces a live redaction's marker wherever it stands, so a reply that repeats `[redacted:3f2a9c1e7b04]` gets the value there.
 - **Whatever Claude Code sent to the model has already left your machine.** Live redaction is the only part of scrubscript that acts before that.

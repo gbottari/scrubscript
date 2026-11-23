@@ -9,7 +9,7 @@ By default a secret sits in the transcript until the session ends. With the plug
 
 It is off by default because it changes the session, where the scrub at the end does not:
 
-- A false positive changes what the model reads, or what you typed. A hash that looks like a key reaches the model as `[redacted]`.
+- A false positive changes what the model reads, or what you typed. A hash that looks like a key reaches the model as a marker such as `[redacted:3f2a9c1e7b04]`. The id is random and says nothing about the value; it is how a restore finds that one place.
 - The model cannot reuse a secret it was shown, such as a token one command printed for the next.
 - Each piece of text waits for a gitleaks scan on its way in: 0.12 to 0.18 seconds per piece on a laptop, measured with `scrubscript --filter`.
 
