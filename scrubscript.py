@@ -1266,6 +1266,7 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
             continue
         why = "it changed while restoring" if stamp(path) != before else None
         if not why:
+            partial = None
             try:
                 st = path.stat()
                 partial = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
@@ -1280,6 +1281,10 @@ def put_back_live(transcript, records, restored, blocked=frozenset()):
                 os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
             except OSError as error:
                 why = error.strerror or str(error)
+            finally:
+                # It holds the restored values in clear text, where no scrub looks.
+                if partial and os.path.exists(partial.name):
+                    os.unlink(partial.name)
         if why:
             return (f"SKIP {transcript}: stopped at {path}: {why}. The {len(changed)} file(s) already put back are "
                     "redacted again by the next sweep, and the backup is kept",

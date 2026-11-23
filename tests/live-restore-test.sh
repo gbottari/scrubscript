@@ -59,6 +59,8 @@ grep -rqxF "$transcript" "$tmp/state/restored" 2> /dev/null && ok "the file alre
     || bad "the file already put back is queued for the next sweep"
 grep -q 'restored value(s)' "$tmp/stopped.out" && ok "and its value is offered to keep" || bad "and its value is offered to keep: $(cat "$tmp/stopped.out")"
 [ -n "$(ls "$backups"/*.live.*.age 2> /dev/null)" ] && ok "the backup stays for another try" || bad "the backup stays for another try: $(ls "$backups")"
+[ -z "$(find "$tmp/claude" -name '.long.txt.*')" ] && ok "a failed write leaves no temporary copy of the file" \
+    || bad "a failed write leaves no temporary copy of the file: $(find "$tmp/claude" -name '.long.txt.*')"
 "$here/scrubscript.py" --sweep > "$tmp/sweep.out" 2>&1
 ! grep -qF "$token" "$transcript" && ok "the next sweep redacts the file put back" || bad "the next sweep redacts the file put back: $(cat "$tmp/sweep.out")"
 
