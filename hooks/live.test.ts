@@ -12,10 +12,10 @@ function filterRan(exitCode: number, stderr = '') {
 }
 
 // Answers the engine's side of a prompt, and collects the lines shown to the user.
-function session(on: any, filter: () => unknown, transcriptPath: string | undefined = TRANSCRIPT) {
+function session(on: any, filter: (e: any) => unknown, transcriptPath: string | undefined = TRANSCRIPT) {
   const shown: string[] = []
   on('session.info', () => ({ value: { transcriptPath } }))
-  on('process.run', () => ({ value: filter() }))
+  on('process.run', (_: unknown, e: any) => ({ value: filter(e) }))
   on('ui.log', (_: unknown, e: any) => {
     if (e.to !== 'debug') shown.push(e.text)
     return { value: undefined }
@@ -58,6 +58,19 @@ test('a second cause gets a notice of its own', ON, async ($, on) => {
   expect(shown.length).toBe(2)
 })
 
+test('each of scrubscript\'s reasons gets a notice of its own', ON, async ($, on) => {
+  let reason = 'scrubscript is not redacting until you set up backups.'
+  const shown = session(on, () => filterRan(4, reason))
+
+  await $.prompt.submit(TYPED)
+  await $.prompt.submit(TYPED)
+  reason = 'scrubscript: the backup could not be made, so nothing is replaced: no space left'
+  await $.prompt.submit(TYPED)
+
+  expect(shown.length).toBe(2)
+  expect(shown[1]).toContain('no space left')
+})
+
 test('a filter that never starts is reported too', ON, async ($, on) => {
   const shown = session(on, () => {
     throw new Error('spawn python3 ENOENT')
@@ -85,4 +98,18 @@ test('a filter that ran says nothing', ON, async ($, on) => {
 
   expect(sent.text).toBe('the text, redacted')
   expect(shown.length).toBe(0)
+})
+
+test('a tool\'s saved output that cannot be read is reported', ON, async ($, on) => {
+  // The tool's record has nothing to replace, so the filter gives it back as it came.
+  const shown = session(on, e => ({ ...filterRan(0), stdout: e.init.stdin }))
+  on('fs.read', () => {
+    throw new Error('the answer would be over 4 MiB')
+  })
+  on('tool.call', () => ({ result: { persistedOutputPath: '/sessions/example/tool-results/long.txt' } }))
+
+  await $.tool.call({ tool: 'Bash', command: 'cat long.txt' })
+
+  expect(shown.length).toBe(1)
+  expect(shown[0]).toContain('saved in a file of its own')
 })

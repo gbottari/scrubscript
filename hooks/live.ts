@@ -44,9 +44,10 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
     const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath, ...(isJson ? ['--json'] : [])],
       { stdin: text, timeoutMs: TIMEOUT_MS })
     if (ran.exitCode === 0 && !ran.isStdoutTruncated) return ran.stdout
-    if (ran.exitCode === NOT_REDACTING && ran.stderr.trim()) warn($, 'not redacting', ran.stderr.trim().slice(0, 1000))
+    // Each of scrubscript's reasons opens with words of its own, and any path or error in it comes later.
+    if (ran.exitCode === NOT_REDACTING && ran.stderr.trim()) warn($, `not redacting: ${ran.stderr.trim().slice(0, 60)}`, ran.stderr.trim().slice(0, 1000))
     else if (ran.exitCode !== 0) warn($, `exit ${ran.exitCode}`, `The scan failed: python3 exited ${ran.exitCode}. ${SCRUB_STAYS} ${doctor}`, ran.stderr)
-    else warn($, 'too long', `A piece of text over 4 MiB cannot be scanned. ${SCRUB_STAYS}`)
+    else warn($, 'too long', `The scan of one piece of text printed over 4 MiB, more than can be read back. ${SCRUB_STAYS}`)
     return text
   } catch {
     warn($, 'not run', `The scan did not start, or did not finish in ${TIMEOUT_MS / 1000} seconds. ${SCRUB_STAYS} ${doctor}`)
@@ -62,7 +63,7 @@ async function redactFile($: any, path: unknown): Promise<void> {
     const cleaned = await redact($, text)
     if (cleaned !== text) await $.fs.write(path, cleaned)
   } catch {
-    // Left for the scrub when the session ends.
+    warn($, 'saved output', `A tool's output saved in a file of its own could not be read or rewritten; one over 4 MiB cannot be. ${SCRUB_STAYS}`)
   }
 }
 
