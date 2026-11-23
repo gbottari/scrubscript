@@ -115,6 +115,10 @@ jobs:
         run: npm install -g "@anthropic-ai/claude-code@${{ matrix.claude }}"
       - run: claude --version
       - run: tests/real-session-test.sh
+      # hooks/live.test.ts, which needs a Claude Code that runs hooks modules, and no login.
+      - name: The hooks module passes its tests
+        if: matrix.claude == 'latest'
+        run: claude plugin test .
 
   lint:
     runs-on: ubuntu-latest

@@ -6,19 +6,50 @@ const DOORS = new Set(['prompt', 'command', 'tool-result', 'tool-message', 'deli
 // Shorter text is not worth a scan: the shortest key shapes are longer.
 const SHORTEST = 16
 
+// The filter's exit status when scrubscript itself declines to replace anything; its
+// standard error then says why, and how to fix it. NOT_REDACTING in scrubscript.py.
+const NOT_REDACTING = 4
+const TIMEOUT_MS = 20000
+const SCRUB_STAYS = 'The scrub when the session ends still runs.'
+// The causes already told to the user, in this load of the module.
+const told = new Set<string>()
+
+// Says, once per cause, that text went on unredacted. The option still reads on, so
+// nothing else tells the user that this session is not protected. The line is drawn
+// in the transcript under the plugin's name and is not sent to the model. What the
+// filter printed may quote the text it was given, so it goes to the debug log alone.
+function warn($: any, cause: string, why: string, printed = ''): void {
+  if (told.has(cause)) return
+  told.add(cause)
+  try {
+    $.ui.log(`Live redaction is letting text through unredacted (said once). ${why}`)
+    if (printed) $.ui.log(`scrubscript --filter, ${cause}: ${printed.slice(0, 2000)}`, { to: 'debug' })
+  } catch {
+    // A Claude Code with nowhere to write the line.
+  }
+}
+
 // Text that cannot be scanned goes on as it was: the scrub when the session ends is the layer behind.
 // So does text whose redaction cannot be backed up: with no backup key, no age, or no
-// transcript to file the backup with, scrubscript replaces nothing, and the
-// session-start notice says why.
+// transcript to file the backup with, scrubscript replaces nothing. warn tells the user of each.
 async function redact($: any, text: string, isJson = false): Promise<string> {
   if (text.length < SHORTEST) return text
+  const doctor = `To see why, run \`python3 ${$.plugin.root}/scrubscript.py --doctor\`.`
   try {
     const { transcriptPath } = await $.session.info()
-    if (!transcriptPath) return text
+    if (!transcriptPath) {
+      warn($, 'no transcript', 'This session saves no transcript to file a backup with, and nothing is replaced without a backup.')
+      return text
+    }
     const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath, ...(isJson ? ['--json'] : [])],
-      { stdin: text, timeoutMs: 20000 })
-    return ran.exitCode === 0 && !ran.isStdoutTruncated ? ran.stdout : text
+      { stdin: text, timeoutMs: TIMEOUT_MS })
+    if (ran.exitCode === 0 && !ran.isStdoutTruncated) return ran.stdout
+    if (ran.exitCode === NOT_REDACTING && ran.stderr.trim()) warn($, 'not redacting', ran.stderr.trim().slice(0, 1000))
+    else if (ran.exitCode !== 0) warn($, `exit ${ran.exitCode}`, `The scan failed: python3 exited ${ran.exitCode}. ${SCRUB_STAYS} ${doctor}`, ran.stderr)
+    else warn($, 'too long', `A piece of text over 4 MiB cannot be scanned. ${SCRUB_STAYS}`)
+    return text
   } catch {
+    warn($, 'not run', `The scan did not start, or did not finish in ${TIMEOUT_MS / 1000} seconds. ${SCRUB_STAYS} ${doctor}`)
     return text
   }
 }
