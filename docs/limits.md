@@ -11,3 +11,4 @@
 - **The memory cap on each scrub needs systemd.** On macOS scrubs run uncapped.
 - **A marker the model quotes is restored too.** A restore replaces a live redaction's marker wherever it stands, so a reply that repeats `[redacted:3f2a9c1e7b04]` gets the value there.
 - **Whatever Claude Code sent to the model has already left your machine.** Live redaction is the only part of scrubscript that acts before that.
+- **A plain `claude -p` run shows no notice when live redaction cannot scan.** In a session on screen, a line in the transcript says so the first time text goes through unredacted. A `claude -p` run prints that line nowhere: it is a `ui_log` event in `--output-format stream-json` and a line in the debug log, so a script or a scheduled run whose scan cannot run sends its text to the model with no warning. The scrub at the end of the session still redacts the transcript.
