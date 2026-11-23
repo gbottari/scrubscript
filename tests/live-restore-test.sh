@@ -3,7 +3,8 @@
 # restore that stops partway keeps every file it already put back in the queue the next
 # sweep redacts from, and keeps the backup for another try. A value that needs JSON
 # escaping comes back in the encoding of what holds it: a transcript line still parses
-# and reads as the original text, and a later scrub can redact it.
+# and reads as the original text, and a later scrub can redact it. A sweep keeps a live
+# backup filed before its transcript exists, until the transcript has had time to appear.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd); fail=0
 tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
@@ -125,5 +126,29 @@ assert json.loads(open(sys.argv[1]).readline())["toolUseResult"] == json.load(op
 then ok "a tool's record comes back with its escapes as they were"
 else bad "a tool's record comes back with its escapes as they were: $(cat "$tmp/json.out")"; fi
 rm -f "$tmp/config/scrubscript/rules.toml"
+
+# Live redaction files a backup before Claude Code has written the transcript.
+fresh_session 44
+early=$(fresh)
+printf 'export GITHUB_TOKEN=%s and the rest of the line\n' "$early" | live > "$tmp/piece"
+"$here/scrubscript.py" --sweep > "$tmp/early.out" 2>&1
+name=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$transcript")
+[ -n "$(ls "$backups/$name".live.*.age 2> /dev/null)" ] && [ -e "$backups/$name.path" ] \
+    && ok "a sweep keeps a live backup whose transcript is not written yet" \
+    || bad "a sweep keeps a live backup whose transcript is not written yet: $(ls "$backups")"
+store "$tmp/piece"
+restore
+grep -qF "$early" "$transcript" && ok "and the restore finds it once the transcript exists" || bad "and the restore finds it once the transcript exists: $(cat "$tmp/json.out")"
+
+# A transcript that never appears: its backup goes once it is older than the grace period.
+fresh_session 45
+printf 'export GITHUB_TOKEN=%s and the rest of the line\n' "$(fresh)" | live > /dev/null
+name=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$transcript")
+python3 -c 'import os, sys, time
+t = time.time() - 3700
+for path in sys.argv[1:]: os.utime(path, (t, t))' "$backups/$name".live.*.age
+"$here/scrubscript.py" --sweep > "$tmp/late.out" 2>&1
+[ -z "$(ls "$backups/$name".* 2> /dev/null)" ] && ok "a live backup whose transcript never appeared is removed after the grace period" \
+    || bad "a live backup whose transcript never appeared is removed after the grace period: $(ls "$backups")"
 
 [ $fail = 0 ] && echo "all passed" || exit 1

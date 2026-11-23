@@ -126,6 +126,10 @@ rm -f "$twin"
 
 # The sweep removes the live backups once the transcript is gone.
 rm -rf "$transcript" "$tmp/claude/projects/-x/$sid"
+# Past the hour a live backup waits for a transcript that has not appeared yet.
+python3 -c 'import glob, os, sys, time
+t = time.time() - 7200
+for path in glob.glob(sys.argv[1] + "/*.age"): os.utime(path, (t, t))' "$backups"
 "$here/scrubscript.py" --sweep > /dev/null 2>&1
 [ -z "$(ls "$backups" 2> /dev/null)" ] && ok "the sweep removes the live backups of a transcript that is gone" \
     || bad "the sweep removes the live backups of a transcript that is gone: $(ls "$backups")"

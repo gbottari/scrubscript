@@ -1121,11 +1121,18 @@ def seal(path, changes, kind=None):
 OLD_BACKUP_SECONDS = 14 * 86400
 
 
+# How long a live backup waits for its transcript to appear. The file is made seconds
+# after a session's first record; an hour also covers a clock step or a slow first turn.
+LIVE_GRACE_SECONDS = 3600
+
+
 def prune_backups():
     """Remove the backups of each file that is gone: they can put nothing back.
 
-    A backup in the older format has no sidecar and is not read any more, so it is
-    removed once it is as old as that format kept a backup.
+    A live backup is filed before Claude Code has written its transcript, so one younger
+    than LIVE_GRACE_SECONDS stays, with its sidecar, while the file is missing. A backup
+    in the older format has no sidecar and is not read any more, so it is removed once
+    it is as old as that format kept a backup.
     """
     folder, now = backup_folder(), time.time()
     for sidecar in folder.glob("*.path"):
@@ -1134,8 +1141,20 @@ def prune_backups():
                 continue
         except OSError:
             continue
+        waiting = False
         for backup in folder.glob(f"{sidecar.stem}.*"):
+            if backup == sidecar:
+                continue
+            try:
+                if backup.name.startswith(f"{sidecar.stem}.{LIVE}.") and backup.suffix == ".age" \
+                        and now - backup.stat().st_mtime < LIVE_GRACE_SECONDS:
+                    waiting = True
+                    continue
+            except OSError:
+                continue
             backup.unlink(missing_ok=True)
+        if not waiting:
+            sidecar.unlink(missing_ok=True)
     for backup in folder.glob("*.age"):
         try:
             if not (folder / f"{backup.name.split('.')[0]}.path").exists() \
