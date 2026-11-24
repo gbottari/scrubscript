@@ -486,6 +486,8 @@ else fail "the history keeps its lines, each still JSON, and its lock is release
 
 plant_history
 mkdir "$hist.lock"
+# Dated ahead, so it stays a held lock however long the run takes: a lock is taken over by age.
+aged -5 "$hist.lock"
 "$here/scrubscript.py" --apply "$sid" > "$tmp/hist-held.out"
 if grep -q 'SKIP .*history.jsonl' "$tmp/hist-held.out" && cmp -s "$hist" "$tmp/hist.orig" && [[ -d "$hist.lock" ]]; then pass "a history locked by Claude Code is left alone, with its lock"
 else fail "a history locked by Claude Code is left alone, with its lock: $(cat "$tmp/hist-held.out")"; fi
