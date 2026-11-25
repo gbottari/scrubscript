@@ -546,10 +546,18 @@ def filter_text(live=None, as_json=False):
         except OSError as error:
             print(f"scrubscript: the backup could not be made, so nothing is replaced: {error}", file=sys.stderr)
             sys.exit(NOT_REDACTING)
-        # For the hooks module to tell the model what each marker stands for: the rule, never the value.
-        print(json.dumps({"issued": {r["id"]: sorted({s["rule"] for s in r["secrets"]}) for r in records}}),
-              file=sys.stderr)
+        # For the hooks module to tell the model what each marker stands for: the rule, never
+        # the value. A line per marker, so standard error cut short loses only the last.
+        for r in records:
+            print(json.dumps({"issued": {r["id"]: rules_of(MARKS[r["id"]], r["secrets"])}}), file=sys.stderr)
     sys.stdout.buffer.write(text)
+
+
+def rules_of(span, secrets):
+    """The rules of the secrets inside the span a marker replaced. A record carries every
+    secret on its line; a span holding none of them literally, such as a base64 run, has all."""
+    inside = {s["rule"] for s in secrets if base64.b64decode(s["value"]) in span}
+    return sorted(inside or {s["rule"] for s in secrets})
 
 
 def marker_sent(tool, transcript, ids):

@@ -196,17 +196,23 @@ else bad "a blob holding a secret becomes one marker: $(markers_in "$transcript"
 restored
 [ $rc = 0 ] && line_has 1 "before $blob after" && ok "and comes back whole" || bad "and comes back whole: exit $rc $(cat "$tmp/restore.out")"
 
-# The live filter names each marker it issued and the rule behind it, for the hook's
-# note to the model, and never the value.
+# The live filter names each marker it issued and the rule behind that marker alone, a
+# line each, for the hook's note to the model, and never the value.
 new_session 68
 v=$(fresh)
-printf 'GITHUB_TOKEN=%s\n' "$v" | "$here/scrubscript.py" --filter --live "$transcript" > "$tmp/issued.out" 2> "$tmp/issued.err"
-id=$(grep -oE '\[redacted:[0-9a-f]{12}\]' "$tmp/issued.out" | sed -E 's/.*:([0-9a-f]+)\]/\1/')
-if [ -n "$id" ] && python3 -c 'import json, sys
-issued = json.loads(open(sys.argv[1]).read())["issued"]
-sys.exit(0 if issued == {sys.argv[2]: ["github-pat"]} else 1)' "$tmp/issued.err" "$id" && ! grep -qF "$v" "$tmp/issued.err"; then
-    ok "the live filter names the markers it issued and their rules"
-else bad "the live filter names the markers it issued and their rules: $(cat "$tmp/issued.err")"; fi
+aws="AK""IA$(python3 -c 'import random; print("".join(random.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") for _ in range(16)))')"
+printf 'GITHUB_TOKEN=%s AWS_ACCESS_KEY_ID=%s\n' "$v" "$aws" | "$here/scrubscript.py" --filter --live "$transcript" > "$tmp/issued.out" 2> "$tmp/issued.err"
+ids=$(grep -oE '\[redacted:[0-9a-f]{12}\]' "$tmp/issued.out" | sed -E 's/.*:([0-9a-f]+)\]/\1/' | tr '\n' ' ')
+id=${ids%% *}
+if python3 -c 'import json, sys
+issued = {}
+for line in open(sys.argv[1]):
+    issued.update(json.loads(line)["issued"])
+first, second = sys.argv[2].split()
+sys.exit(0 if issued == {first: ["github-pat"], second: ["aws-access-token"]} else 1)' "$tmp/issued.err" "$ids" \
+    && [ "$(wc -l < "$tmp/issued.err" | tr -d ' ')" = 2 ] && ! grep -qF -e "$v" -e "$aws" "$tmp/issued.err"; then
+    ok "the live filter names each marker it issued with its own rule"
+else bad "the live filter names each marker it issued with its own rule: $(cat "$tmp/issued.err")"; fi
 printf 'nothing to replace in this text\n' | "$here/scrubscript.py" --filter --live "$transcript" > /dev/null 2> "$tmp/none.err"
 [ ! -s "$tmp/none.err" ] && ok "and says nothing when it issued none" || bad "and says nothing when it issued none: $(cat "$tmp/none.err")"
 

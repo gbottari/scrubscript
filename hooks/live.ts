@@ -20,7 +20,8 @@ const noted = new Set<string>()
 // Past this many, the note to the model counts the rest.
 const LISTED = 5
 
-// The filter names on standard error, as {"issued": {id: [rule, ...]}}, the markers it left.
+// The filter names on standard error the markers it left, a line {"issued": {id: [rule, ...]}}
+// each, so standard error cut short loses only the last.
 function remember(stderr: string): void {
   for (const line of stderr.split('\n')) {
     try {
@@ -39,13 +40,17 @@ function issuedIn(text: string): string[] {
 
 // What the model is told the first time it is shown markers: what they are, and that
 // using one in the value's place sends a placeholder on. The judgment is left to it.
+// Markers are named by bare id: a whole marker here would be one more place a restore
+// writes the value into. The model is not told to ask for the value, because a user who
+// pastes it alone, without the text a rule keys on, can get it past redaction.
 function note(ids: string[]): string {
-  const listed = ids.slice(0, LISTED).map(id => `[redacted:${id}] (${issued.get(id)?.join(', ') || 'rule unknown'})`)
+  const listed = ids.slice(0, LISTED).map(id => `${id} (${issued.get(id)?.join(', ') || 'rule unknown'})`)
   const more = ids.length > LISTED ? `, and ${ids.length - LISTED} more` : ''
-  return `scrubscript replaced ${ids.length === 1 ? 'a value' : `${ids.length} values`} in this text with redaction markers, ` +
-    `each followed here by the gitleaks rule that took it for a secret: ${listed.join(', ')}${more}. ` +
+  return `scrubscript replaced ${ids.length === 1 ? 'a value' : `${ids.length} values`} in this text with redaction markers. ` +
+    `By id, each with the gitleaks rule that took its value for a secret: ${listed.join(', ')}${more}. ` +
     'A marker is a placeholder, not the value: sent to a tool, a file or another system in its place, it arrives as the placeholder. ' +
-    'If the work needs the value, ask the user for it. A rule can mistake an identifier for a secret, such as an id after "key:".'
+    'If the work needs the value, ask the user to run that step themselves or to say where the value is kept, such as an environment variable, ' +
+    'rather than paste it into the conversation. A rule can mistake an identifier for a secret, such as an id after "key:"; the user can confirm which it is.'
 }
 
 // The note for the markers in text the model has not been told about yet, or undefined.
@@ -152,6 +157,7 @@ function withNote(block: any, said: string): any {
 // Logs a tool call that carries a marker this session issued, so how often the model
 // sends one on can be counted. The call goes ahead: what it means is the model's to judge.
 async function logSent($: any, e: any): Promise<void> {
+  if (!issued.size) return
   const ids = issuedIn(JSON.stringify(e))
   if (!ids.length) return
   try {
@@ -190,8 +196,9 @@ export const register: Register = (on, options) => {
   // A transcript line keeps a tool's result twice: as the text the model reads, which
   // session.append rewrites, and as the tool's own record, which only this reaches.
   on('tool.call', async ($, e: any, next) => {
-    await logSent($, e)
     const ran: any = await next(e)
+    // A refused call sent nothing on; one that ran, failed or not, did.
+    if (ran.deny === undefined) await logSent($, e)
     if (!live || ran.deny !== undefined) return ran
     if (ran.isError === true) {
       // A failed call's record is its error text, and only a refusal replaces that.
@@ -202,6 +209,13 @@ export const register: Register = (on, options) => {
     const record = JSON.stringify(ran.result)
     const cleaned = await redact($, record, true)
     return cleaned === record ? ran : { result: JSON.parse(cleaned), context: ran.context }
+  })
+
+  // A new session in the same load of the module, as after /clear, issued none of them.
+  on('session.end', async ($, e, next) => {
+    issued.clear()
+    noted.clear()
+    return next(e)
   })
 
   if (!live) return
