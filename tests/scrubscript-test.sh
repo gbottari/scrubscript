@@ -84,6 +84,14 @@ if grep -qF "KeyError: 'abcdefghijkl' Error:SomethingWentWrong Time:123456789012
     && grep -qF 'interleaved-thinking-2025-05-14' "$proj/$sid.jsonl"; then
     pass "near-misses left alone"
 else fail "near-misses left alone"; fi
+# Airtable's object ids are names, not keys, and its legacy API key has the same shape.
+body="Q7rTz2KpW9mXaB"
+printf '{"key": "%s"}\nAIRTABLE_BASE=%s\nairtable key: %s\n' "fld$body" "app$body" "key$body" \
+    | "$here/scrubscript.py" --filter > "$tmp/airtable.out"
+if grep -qF "\"key\": \"fld$body\"" "$tmp/airtable.out" && grep -qF "AIRTABLE_BASE=app$body" "$tmp/airtable.out" \
+    && grep -qF 'airtable key: [redacted]' "$tmp/airtable.out"; then
+    pass "Airtable ids left alone, its key still redacted"
+else fail "Airtable ids left alone, its key still redacted: $(cat "$tmp/airtable.out")"; fi
 if jq -c . "$proj/$sid.jsonl" > /dev/null 2>&1; then pass "JSONL still parses"; else fail "JSONL still parses"; fi
 if [[ $(mtime "$proj/$sid.jsonl") == "$before_mtime" ]]; then pass "mtime kept"; else fail "mtime kept"; fi
 if leaks "$tmp/dry.out" || leaks "$tmp/apply.out"; then fail "no key value printed"; else pass "no key value printed"; fi
