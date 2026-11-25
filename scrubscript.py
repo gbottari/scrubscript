@@ -175,6 +175,16 @@ description = "Anthropic API beta-flag names, such as interleaved-thinking-2025-
 targetRules = ["generic-api-key"]
 regexTarget = "secret"
 regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
+
+# Airtable names its bases, tables, fields, records, views and the rest with a
+# three-letter prefix and 14 letters and digits, which both rules read as a key after
+# "key:" or near "airtable". Its credentials take other prefixes, "pat" and the legacy
+# "key", so those are still caught.
+[[allowlists]]
+description = "Airtable object ids, such as a field id"
+targetRules = ["generic-api-key", "airtable-api-key"]
+regexTarget = "secret"
+regexes = ['''^(?:app|tbl|fld|rec|viw|sel|usr|wsp)[A-Za-z0-9]{14}$''']
 """
 DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
 # The public half of the key the backups are encrypted to, written by --setup beside
