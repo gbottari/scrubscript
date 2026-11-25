@@ -313,3 +313,20 @@ test('a session that ends takes its markers with it, so the next one in the same
 
   expect(runs.filter(argv => argv.includes('--marker-sent')).length).toBe(0)
 })
+
+test('markers past the note\'s list are named the next time they are seen', ON, async ($, on) => {
+  const ids = ['a1b2c3d4e5f6', 'b1b2c3d4e5f6', 'c1b2c3d4e5f6', 'd1b2c3d4e5f6', 'e1b2c3d4e5f6', 'f1b2c3d4e5f6', 'a0b2c3d4e5f6']
+  const marked = ids.map(id => `[redacted:${id}]`).join(' ')
+  session(on, e => ({
+    ...filterRan(0, ids.map(id => JSON.stringify({ issued: { [id]: ['github-pat'] } })).join('\n') + '\n'),
+    stdout: String(e.init?.stdin ?? '').replace('MANY', marked),
+  }))
+
+  const first: any = await $.prompt.submit({ ...TYPED, text: 'a prompt with MANY values in it' })
+  const again: any = await $.prompt.submit({ ...TYPED, text: `a prompt that repeats ${marked}` })
+
+  expect(first.context[0]).toContain('and 2 more')
+  expect(again.context?.length).toBe(1)
+  expect(again.context[0]).toContain('f1b2c3d4e5f6 (github-pat)')
+  expect(again.context[0]).not.toContain('a1b2c3d4e5f6')
+})

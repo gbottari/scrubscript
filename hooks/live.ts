@@ -42,22 +42,24 @@ function issuedIn(text: string): string[] {
 // using one in the value's place sends a placeholder on. The judgment is left to it.
 // Markers are named by bare id: a whole marker here would be one more place a restore
 // writes the value into. The model is not told to ask for the value, because a user who
-// pastes it alone, without the text a rule keys on, can get it past redaction.
+// pastes it alone, without the text a rule keys on, can get it past redaction. No word
+// a rule keys on (secret, key, token, ...) may stand before an id, or the scrub takes the id.
 function note(ids: string[]): string {
   const listed = ids.slice(0, LISTED).map(id => `${id} (${issued.get(id)?.join(', ') || 'rule unknown'})`)
   const more = ids.length > LISTED ? `, and ${ids.length - LISTED} more` : ''
   return `scrubscript replaced ${ids.length === 1 ? 'a value' : `${ids.length} values`} in this text with redaction markers. ` +
-    `By id, each with the gitleaks rule that took its value for a secret: ${listed.join(', ')}${more}. ` +
+    `The markers by id, each with the gitleaks rule that matched what it replaced: ${listed.join(', ')}${more}. ` +
     'A marker is a placeholder, not the value: sent to a tool, a file or another system in its place, it arrives as the placeholder. ' +
     'If the work needs the value, ask the user to run that step themselves or to say where the value is kept, such as an environment variable, ' +
     'rather than paste it into the conversation. A rule can mistake an identifier for a secret, such as an id after "key:"; the user can confirm which it is.'
 }
 
 // The note for the markers in text the model has not been told about yet, or undefined.
+// Only the ids the note lists count as told, so those past LISTED are named when next seen.
 function noteFor(text: string): string | undefined {
   const fresh = issuedIn(text).filter(id => !noted.has(id))
   if (!fresh.length) return undefined
-  for (const id of fresh) noted.add(id)
+  for (const id of fresh.slice(0, LISTED)) noted.add(id)
   return note(fresh)
 }
 

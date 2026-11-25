@@ -554,9 +554,14 @@ def filter_text(live=None, as_json=False):
 
 
 def rules_of(span, secrets):
-    """The rules of the secrets inside the span a marker replaced. A record carries every
-    secret on its line; a span holding none of them literally, such as a base64 run, has all."""
-    inside = {s["rule"] for s in secrets if base64.b64decode(s["value"]) in span}
+    """The rules of the secrets inside the span a marker replaced, read as it stands or, for
+    a base64 run, decoded. A record carries every secret on its line; a span that holds
+    none of them either way has all."""
+    try:
+        decoded = base64.b64decode(span)
+    except ValueError:
+        decoded = b""
+    inside = {s["rule"] for s in secrets if (value := base64.b64decode(s["value"])) in span or value in decoded}
     return sorted(inside or {s["rule"] for s in secrets})
 
 

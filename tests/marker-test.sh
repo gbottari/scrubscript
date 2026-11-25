@@ -216,6 +216,18 @@ else bad "the live filter names each marker it issued with its own rule: $(cat "
 printf 'nothing to replace in this text\n' | "$here/scrubscript.py" --filter --live "$transcript" > /dev/null 2> "$tmp/none.err"
 [ ! -s "$tmp/none.err" ] && ok "and says nothing when it issued none" || bad "and says nothing when it issued none: $(cat "$tmp/none.err")"
 
+# A base64 run holding one secret, beside a literal secret of another rule on its line:
+# each marker still names its own rule.
+v2=$(fresh)
+aws2="AK""IA$(python3 -c 'import random; print("".join(random.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") for _ in range(16)))')"
+blob2=$(python3 -c 'import base64, sys; print(base64.b64encode(("some words AWS_ACCESS_KEY_ID=" + sys.argv[1] + " more words here").encode()).decode())' "$aws2")
+printf 'GITHUB_TOKEN=%s then %s\n' "$v2" "$blob2" | "$here/scrubscript.py" --filter --live "$transcript" > "$tmp/b64.out" 2> "$tmp/b64.err"
+if python3 -c 'import json, sys
+rules = sorted(tuple(r) for line in open(sys.argv[1]) for r in json.loads(line)["issued"].values())
+sys.exit(0 if rules == [("aws-access-token",), ("github-pat",)] else 1)' "$tmp/b64.err"; then
+    ok "a base64 run beside a literal secret names its own rule"
+else bad "a base64 run beside a literal secret names its own rule: $(cat "$tmp/b64.err")"; fi
+
 # A tool call that carries a marker the session issued is logged, with no marker in the line.
 : > "$tmp/log"
 "$here/scrubscript.py" --marker-sent Bash --live "$transcript" "$id" > "$tmp/sent.out" 2>&1
