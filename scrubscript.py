@@ -8,6 +8,7 @@
     scrubscript --filter [--live TRANSCRIPT [--json]] < text
     scrubscript --status | --doctor
     scrubscript --session-end | --session-start | --sweep
+    scrubscript --marker-sent TOOL --live TRANSCRIPT <marker id>...
 
 A session id covers every file Claude Code keeps for that session under
 ~/.claude/projects: the <id>.jsonl transcript and the <id>/ folder (tool-results,
@@ -545,7 +546,16 @@ def filter_text(live=None, as_json=False):
         except OSError as error:
             print(f"scrubscript: the backup could not be made, so nothing is replaced: {error}", file=sys.stderr)
             sys.exit(NOT_REDACTING)
+        # For the hooks module to tell the model what each marker stands for: the rule, never the value.
+        print(json.dumps({"issued": {r["id"]: sorted({s["rule"] for s in r["secrets"]}) for r in records}}),
+              file=sys.stderr)
     sys.stdout.buffer.write(text)
+
+
+def marker_sent(tool, transcript, ids):
+    """--marker-sent: log that a tool call carried markers this session issued, by id alone."""
+    log_hook("MarkerSent", tool, Path(transcript).stem if transcript else "?",
+             f"{len(ids)} issued marker{'s' if len(ids) != 1 else ''} ({', '.join(ids)})")
 
 
 def live_records(text, found, owners, as_json):
@@ -2322,6 +2332,9 @@ def main():
                         "this transcript, and replace nothing without a backup")
     parser.add_argument("--json", action="store_true",
                         help="with --live, the text is JSON that the transcript stores as JSON")
+    parser.add_argument("--marker-sent", metavar="TOOL",
+                        help="log to hooks.log that a call to TOOL carried the marker ids given, which the session "
+                        "named with --live issued")
     parser.add_argument("--session-end", action="store_true",
                         help="as a Claude Code SessionEnd hook: schedule a scrub of the session on stdin")
     parser.add_argument("--session-start", action="store_true",
@@ -2348,6 +2361,9 @@ def main():
         sys.exit(sweep())
     if args.filter:
         filter_text(args.live, args.json)
+        return
+    if args.marker_sent:
+        marker_sent(args.marker_sent, args.live, args.targets)
         return
     if args.restore:
         if not args.targets:

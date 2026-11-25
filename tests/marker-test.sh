@@ -196,4 +196,25 @@ else bad "a blob holding a secret becomes one marker: $(markers_in "$transcript"
 restored
 [ $rc = 0 ] && line_has 1 "before $blob after" && ok "and comes back whole" || bad "and comes back whole: exit $rc $(cat "$tmp/restore.out")"
 
+# The live filter names each marker it issued and the rule behind it, for the hook's
+# note to the model, and never the value.
+new_session 68
+v=$(fresh)
+printf 'GITHUB_TOKEN=%s\n' "$v" | "$here/scrubscript.py" --filter --live "$transcript" > "$tmp/issued.out" 2> "$tmp/issued.err"
+id=$(grep -oE '\[redacted:[0-9a-f]{12}\]' "$tmp/issued.out" | sed -E 's/.*:([0-9a-f]+)\]/\1/')
+if [ -n "$id" ] && python3 -c 'import json, sys
+issued = json.loads(open(sys.argv[1]).read())["issued"]
+sys.exit(0 if issued == {sys.argv[2]: ["github-pat"]} else 1)' "$tmp/issued.err" "$id" && ! grep -qF "$v" "$tmp/issued.err"; then
+    ok "the live filter names the markers it issued and their rules"
+else bad "the live filter names the markers it issued and their rules: $(cat "$tmp/issued.err")"; fi
+printf 'nothing to replace in this text\n' | "$here/scrubscript.py" --filter --live "$transcript" > /dev/null 2> "$tmp/none.err"
+[ ! -s "$tmp/none.err" ] && ok "and says nothing when it issued none" || bad "and says nothing when it issued none: $(cat "$tmp/none.err")"
+
+# A tool call that carries a marker the session issued is logged, with no marker in the line.
+: > "$tmp/log"
+"$here/scrubscript.py" --marker-sent Bash --live "$transcript" "$id" > "$tmp/sent.out" 2>&1
+if grep -qF "MarkerSent Bash session=$sid: 1 issued marker ($id)" "$tmp/log" && ! grep -qF '[redacted:' "$tmp/log"; then
+    ok "a marker sent out in a tool call is logged"
+else bad "a marker sent out in a tool call is logged: $(cat "$tmp/log" "$tmp/sent.out")"; fi
+
 [ $fail = 0 ] && echo "all passed" || exit 1
