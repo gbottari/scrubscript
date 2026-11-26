@@ -13,6 +13,55 @@ const TIMEOUT_MS = 20000
 const SCRUB_STAYS = 'The scrub when the session ends still runs.'
 // The causes already told to the user, in this load of the module.
 const told = new Set<string>()
+// The markers the filter issued in this load of the module, by id, each with the rules
+// that found what it replaced; and those the model has been told about.
+const issued = new Map<string, string[]>()
+const noted = new Set<string>()
+// Past this many, the note to the model counts the rest.
+const LISTED = 5
+
+// The filter names on standard error the markers it left, a line {"issued": {id: [rule, ...]}}
+// each, so standard error cut short loses only the last.
+function remember(stderr: string): void {
+  for (const line of stderr.split('\n')) {
+    try {
+      const said = JSON.parse(line)
+      for (const [id, rules] of Object.entries(said?.issued ?? {})) issued.set(id, rules as string[])
+    } catch {
+      // A line of another kind.
+    }
+  }
+}
+
+// The ids of the markers in text that this session issued, each once.
+function issuedIn(text: string): string[] {
+  return [...new Set((text.match(MARKER) ?? []).map(mark => mark.slice('[redacted:'.length, -1)))].filter(id => issued.has(id))
+}
+
+// What the model is told the first time it is shown markers: what they are, and that
+// using one in the value's place sends a placeholder on. The judgment is left to it.
+// Markers are named by bare id: a whole marker here would be one more place a restore
+// writes the value into. The model is not told to ask for the value, because a user who
+// pastes it alone, without the text a rule keys on, can get it past redaction. No word
+// a rule keys on (secret, key, token, ...) may stand before an id, or the scrub takes the id.
+function note(ids: string[]): string {
+  const listed = ids.slice(0, LISTED).map(id => `${id} (${issued.get(id)?.join(', ') || 'rule unknown'})`)
+  const more = ids.length > LISTED ? `, and ${ids.length - LISTED} more` : ''
+  return `scrubscript replaced ${ids.length === 1 ? 'a value' : `${ids.length} values`} in this text with redaction markers. ` +
+    `The markers by id, each with the gitleaks rule that matched what it replaced: ${listed.join(', ')}${more}. ` +
+    'A marker is a placeholder, not the value: sent to a tool, a file or another system in its place, it arrives as the placeholder. ' +
+    'If the work needs the value, ask the user to run that step themselves or to say where the value is kept, such as an environment variable, ' +
+    'rather than paste it into the conversation. A rule can mistake an identifier for a secret, such as an id after "key:"; the user can confirm which it is.'
+}
+
+// The note for the markers in text the model has not been told about yet, or undefined.
+// Only the ids the note lists count as told, so those past LISTED are named when next seen.
+function noteFor(text: string): string | undefined {
+  const fresh = issuedIn(text).filter(id => !noted.has(id))
+  if (!fresh.length) return undefined
+  for (const id of fresh.slice(0, LISTED)) noted.add(id)
+  return note(fresh)
+}
 
 // Says, once per cause, that text went on unredacted. The option still reads on, so
 // nothing else tells the user that this session is not protected. The line is drawn
@@ -43,7 +92,10 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
     }
     const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath, ...(isJson ? ['--json'] : [])],
       { stdin: text, timeoutMs: TIMEOUT_MS })
-    if (ran.exitCode === 0 && !ran.isStdoutTruncated) return ran.stdout
+    if (ran.exitCode === 0 && !ran.isStdoutTruncated) {
+      remember(ran.stderr)
+      return ran.stdout
+    }
     // Each of scrubscript's reasons opens with words of its own, and any path or error in it comes later.
     if (ran.exitCode === NOT_REDACTING && ran.stderr.trim()) warn($, `not redacting: ${ran.stderr.trim().slice(0, 60)}`, ran.stderr.trim().slice(0, 1000))
     else if (ran.exitCode !== 0) warn($, `exit ${ran.exitCode}`, `The scan failed: python3 exited ${ran.exitCode}. ${SCRUB_STAYS} ${doctor}`, ran.stderr)
@@ -97,6 +149,28 @@ async function redactFile($: any, path: unknown): Promise<void> {
   }
 }
 
+// The block with the note added to its own text, where the model reads it beside the markers.
+function withNote(block: any, said: string): any {
+  if (block.type === 'text') return { ...block, text: `${block.text}\n\n${said}` }
+  if (typeof block.content === 'string') return { ...block, content: `${block.content}\n\n${said}` }
+  return { ...block, content: [...block.content, { type: 'text', text: said }] }
+}
+
+// Logs a tool call that carries a marker this session issued, so how often the model
+// sends one on can be counted. The call goes ahead: what it means is the model's to judge.
+async function logSent($: any, e: any): Promise<void> {
+  if (!issued.size) return
+  const ids = issuedIn(JSON.stringify(e))
+  if (!ids.length) return
+  try {
+    const { transcriptPath } = await $.session.info()
+    await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--marker-sent', String(e.tool), '--live', transcriptPath ?? '', ...ids],
+      { timeoutMs: TIMEOUT_MS })
+  } catch {
+    // A log line is not worth failing the call over.
+  }
+}
+
 async function redactBlock($: any, block: any): Promise<any> {
   if (block?.type === 'text') return { ...block, text: await redact($, block.text) }
   if (block?.type !== 'tool_result') return block
@@ -119,27 +193,15 @@ export const register: Register = (on, options) => {
     const refusal = await wouldLoseValue($, e.notebook_path, e.new_source)
     return refusal ? { deny: refusal } : next(e)
   })
-
-  if (options.live_redaction !== true) return
-
-  on('prompt.submit', async ($, e, next) =>
-    // A slash command's line is not rewritten by the engine, which would say so on every use.
-    e.command ? next(e) : next({ ...e, text: await redact($, e.text) }))
-
-  // A file the prompt mentions comes in here too. What the model reads of it is
-  // rewritten; the record of the file beside that is stored as it came, whatever a mod does.
-  on('session.append', async ($, e, next) => {
-    if (!DOORS.has(e.door)) return next(e)
-    const content = []
-    for (const block of e.message.content) content.push(await redactBlock($, block))
-    return next({ ...e, message: { ...e.message, content } })
-  })
+  const live = options.live_redaction === true
 
   // A transcript line keeps a tool's result twice: as the text the model reads, which
   // session.append rewrites, and as the tool's own record, which only this reaches.
-  on('tool.call', async ($, e, next) => {
+  on('tool.call', async ($, e: any, next) => {
     const ran: any = await next(e)
-    if (ran.deny !== undefined) return ran
+    // A refused call sent nothing on; one that ran, failed or not, did.
+    if (ran.deny === undefined) await logSent($, e)
+    if (!live || ran.deny !== undefined) return ran
     if (ran.isError === true) {
       // A failed call's record is its error text, and only a refusal replaces that.
       const said = typeof ran.text === 'string' ? await redact($, ran.text) : ran.text
@@ -149,5 +211,35 @@ export const register: Register = (on, options) => {
     const record = JSON.stringify(ran.result)
     const cleaned = await redact($, record, true)
     return cleaned === record ? ran : { result: JSON.parse(cleaned), context: ran.context }
+  })
+
+  // A new session in the same load of the module, as after /clear, issued none of them.
+  on('session.end', async ($, e, next) => {
+    issued.clear()
+    noted.clear()
+    return next(e)
+  })
+
+  if (!live) return
+
+  on('prompt.submit', async ($, e, next) => {
+    // A slash command's line is not rewritten by the engine, which would say so on every use.
+    if (e.command) return next(e)
+    const text = await redact($, e.text)
+    const said = noteFor(text)
+    return next({ ...e, text, ...(said ? { context: [...(e.context ?? []), said] } : {}) })
+  })
+
+  // A file the prompt mentions comes in here too. What the model reads of it is
+  // rewritten; the record of the file beside that is stored as it came, whatever a mod does.
+  on('session.append', async ($, e, next) => {
+    if (!DOORS.has(e.door)) return next(e)
+    const content = []
+    for (const block of e.message.content) {
+      const cleaned = await redactBlock($, block)
+      const said = cleaned?.type === 'text' || cleaned?.type === 'tool_result' ? noteFor(JSON.stringify(cleaned)) : undefined
+      content.push(said ? withNote(cleaned, said) : cleaned)
+    }
+    return next({ ...e, message: { ...e.message, content } })
   })
 }
