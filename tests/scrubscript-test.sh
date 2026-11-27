@@ -313,6 +313,29 @@ assert docs[0] == {"m": "before"} and docs[-1] == {"m": "after"} and len(docs) =
 EOF
 then pass "a key that runs over line breaks is redacted, in a plain file and across JSONL records"
 else fail "a key that runs over line breaks is redacted, in a plain file and across JSONL records: $(cat "$tmp/lines.out" "$tmp/lines2.out")"; fi
+# A JSON file can be one document over many lines, as Gemini CLI writes its chats, so
+# no line parses alone. Its secrets are redacted, one in a string value and a key whose
+# lines are entries of an array, and the document still parses.
+python3 - "$tmp/shapes/chat.json" "$key1" <<'EOF'
+import base64, json, sys
+path, token = sys.argv[1:]
+body = [base64.b64encode(bytes(range(i, i + 48))).decode() for i in (7, 60, 120)]
+dashes = "-" * 5
+lines = [dashes + "BEGIN RSA PRIVATE " + "KEY" + dashes, *body, dashes + "END RSA PRIVATE " + "KEY" + dashes]
+doc = {"sessionId": "x", "messages": [{"type": "user", "content": "export GITHUB_TOKEN=" + token},
+                                      {"type": "gemini", "content": "ok", "lines": lines}]}
+json.dump(doc, open(path, "w"), indent=2)
+EOF
+"$here/scrubscript.py" --apply "$tmp/shapes/chat.json" > "$tmp/document.out" 2>&1
+if ! leaks "$tmp/shapes/chat.json" && python3 - "$tmp/shapes/chat.json" <<'EOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["messages"][0]["content"] == "export GITHUB_TOKEN=[redacted]", doc
+assert doc["messages"][1]["content"] == "ok" and len(doc["messages"][1]["lines"]) == 5, doc
+assert not any("BEGIN RSA" in line or len(line) > 40 for line in doc["messages"][1]["lines"][1:-1]), doc
+EOF
+then pass "a JSON document over many lines is redacted and still parses"
+else fail "a JSON document over many lines is redacted and still parses: $(cat "$tmp/document.out")"; fi
 # The lines are cut by the line number gitleaks gave, so they must still hold the match.
 if python3 - "$here" <<'EOF'
 import sys
