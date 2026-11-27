@@ -733,6 +733,8 @@ def redact_line(line, secrets, check_json, kept=((), frozenset())):
     """(new line, secrets found on it, or None when it cannot be redacted cleanly).
 
     A kept value's occurrences are guarded: a shorter secret inside one is not cut out of it.
+    A DOCUMENT line is a piece of a JSON document that need not parse on its own, so its
+    secrets are always cut inside string values.
     """
     guarded = guarded_spans(line, secrets, kept)
     present = [s for s in secrets if outside(spans_of(line, trimmed(s)), guarded)]
@@ -747,11 +749,11 @@ def redact_line(line, secrets, check_json, kept=((), frozenset())):
             new = new.replace(trimmed(secret), REDACTED)
     # Replacing a match that crosses strings can still parse with a key cut out of it.
     straddles = check_json and any(crosses_strings(trimmed(s)) for s in present)
-    if not check_json or not new.strip() or (parses(new) and not straddles):
+    if not check_json or not new.strip() or (check_json is not DOCUMENT and parses(new) and not straddles):
         return new, present
     spans = outside([span for secret in present for span in spans_of(line, trimmed(secret))], guarded)
     new = cut_spans(line, spans)
-    return (new if parses(new) else None), present
+    return (new if check_json is DOCUMENT or parses(new) else None), present
 
 
 # A base64 run, possibly wrapped: inside a JSON string a line break is the two bytes \n.
@@ -895,11 +897,29 @@ class Unclean(Exception):
     """A line could not be redacted and stay valid."""
 
 
+# A JSON file that is one document over many lines, as Gemini CLI writes its chats:
+# its lines do not parse one by one, so the document is checked whole.
+DOCUMENT = "document"
+
+
+def json_layout(path):
+    """How a file's lines are JSON: True for one record per line, DOCUMENT, or None."""
+    if path.suffix == ".jsonl":
+        return True
+    if path.suffix != ".json":
+        return None
+    data = path.read_bytes()
+    if all(parses(line) for line in data.split(b"\n") if line.strip()):
+        return True
+    return DOCUMENT if parses(data) else None
+
+
 def redacted(lines, findings, check_json):
     """Each line with the findings' secrets redacted: (new line, what stood there, secrets redacted).
 
     check_json says every line is JSON and must stay so; None says it of each line that
-    is JSON as it stands. A match that runs over lines comes back as one line in plain
+    is JSON as it stands; DOCUMENT says the lines together are one JSON document that
+    must stay so. A match that runs over lines comes back as one line in plain
     text. Raises Unclean for a line that cannot be redacted cleanly.
     """
     kept = (sorted({f["Secret"].encode() for f in findings if f.get("Kept")}, key=len, reverse=True), kept_digests())
@@ -912,6 +932,7 @@ def redacted(lines, findings, check_json):
             if "\n" in f["Secret"]:
                 spanning[f["StartLine"]] = f["Secret"].encode().split(b"\n")
     numbered = enumerate(lines, 1)
+    document = [] if check_json is DOCUMENT else None
     for number, line in numbered:
         # (the line, what the text held where this line will stand, a match cut out of it already)
         block = [(line, line, [])]
@@ -931,9 +952,14 @@ def redacted(lines, findings, check_json):
             if new is not None and encoded:
                 new, done = redact_base64(new, encoded)
                 present = present + sorted(done)
-            if new is None or left_in(new, present, kept) or (as_json and new.strip() and not parses(new)):
+            if new is None or left_in(new, present, kept) or \
+                    (as_json and as_json is not DOCUMENT and new.strip() and not parses(new)):
                 raise Unclean
+            if document is not None:
+                document.append(new)
             yield new, held, present + cut_out
+    if document is not None and not parses(b"".join(document)):
+        raise Unclean
 
 
 def backup_folder():
@@ -1671,7 +1697,7 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     seen, kept, lock = set(), None, None
     changes, occurrences = [], Counter()
     rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
-    check_json = path.suffix in (".jsonl", ".json")
+    check_json = json_layout(path)
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
     try:
         with open(path, "rb") as src:
