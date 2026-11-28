@@ -95,17 +95,19 @@ else fail "Airtable ids left alone, its key still redacted: $(cat "$tmp/airtable
 # A PostHog personal key as an MCP server's config holds it: behind "Bearer ", and alone
 # inside a transcript's JSON. Each in a text of its own, since a value found once is
 # replaced everywhere. A project key of the same shape is public and stays.
-b62() { python3 -c 'import secrets, string; a = string.ascii_letters + string.digits; print("".join(secrets.choice(a) for _ in range(43)))'; }
-bearer="ph""x_$(b62)"; alone="ph""x_$(b62)"; project="ph""c_$(b62)"
-printf '[mcp_servers.posthog.env]\nPOSTHOG_AUTH_HEADER = "Bearer %s"\nPOSTHOG_PROJECT_KEY = "%s"\n' "$bearer" "$project" \
+# PostHog issues a personal key with 48 or 49 characters after the prefix; a shorter one must match too.
+b62() { python3 -c 'import secrets, string, sys; a = string.ascii_letters + string.digits; print("".join(secrets.choice(a) for _ in range(int(sys.argv[1]))))' "$1"; }
+bearer="ph""x_$(b62 48)"; alone="ph""x_$(b62 49)"; older="ph""x_$(b62 43)"; project="ph""c_$(b62 44)"
+printf '[mcp_servers.posthog.env]\nPOSTHOG_AUTH_HEADER = "Bearer %s"\nPOSTHOG_OLD_HEADER = "Bearer %s"\nPOSTHOG_PROJECT_KEY = "%s"\n' "$bearer" "$older" "$project" \
     | "$here/scrubscript.py" --filter > "$tmp/posthog.out"
 python3 -c 'import json, sys; print(json.dumps({"content": "[env]\nPOSTHOG_PERSONAL_KEY = \"%s\"\n" % sys.argv[1]}))' "$alone" \
     | "$here/scrubscript.py" --filter > "$tmp/posthog-json.out"
 if grep -qF 'POSTHOG_AUTH_HEADER = "Bearer [redacted]"' "$tmp/posthog.out" && ! grep -qF "$alone" "$tmp/posthog-json.out" \
+    && grep -qF 'POSTHOG_OLD_HEADER = "Bearer [redacted]"' "$tmp/posthog.out" \
     && grep -qF "POSTHOG_PROJECT_KEY = \"$project\"" "$tmp/posthog.out"; then
     pass "a PostHog personal key redacted behind Bearer and in JSON, a project key left alone"
 else fail "a PostHog personal key redacted behind Bearer and in JSON, a project key left alone:\
- behind Bearer $(grep -c "$bearer" "$tmp/posthog.out"), in JSON $(grep -c "$alone" "$tmp/posthog-json.out"), project key kept $(grep -c "$project" "$tmp/posthog.out")"; fi
+ behind Bearer $(grep -c "$bearer" "$tmp/posthog.out"), older $(grep -c "$older" "$tmp/posthog.out"), in JSON $(grep -c "$alone" "$tmp/posthog-json.out"), project key kept $(grep -c "$project" "$tmp/posthog.out")"; fi
 if jq -c . "$proj/$sid.jsonl" > /dev/null 2>&1; then pass "JSONL still parses"; else fail "JSONL still parses"; fi
 if [[ $(mtime "$proj/$sid.jsonl") == "$before_mtime" ]]; then pass "mtime kept"; else fail "mtime kept"; fi
 if leaks "$tmp/dry.out" || leaks "$tmp/apply.out"; then fail "no key value printed"; else pass "no key value printed"; fi

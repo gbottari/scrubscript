@@ -188,11 +188,12 @@ regexTarget = "secret"
 regexes = ['''^(?:app|tbl|fld|rec|viw|sel|usr|wsp)[A-Za-z0-9]{14}$''']
 
 # No stock rule knows PostHog's personal API keys, and generic-api-key misses one behind
-# "Bearer " or inside JSON-escaped quotes, as an MCP server's config holds it.
+# "Bearer " or inside JSON-escaped quotes, as an MCP server's config holds it. No upper
+# length: a ceiling set to the key's length today misses it when PostHog changes it.
 [[rules]]
 id = "posthog-personal-api-key"
 description = "PostHog personal API key"
-regex = '''\b(phx_[A-Za-z0-9]{40,44})\b'''
+regex = '''\b(phx_[A-Za-z0-9]{40,})\b'''
 entropy = 3.5
 keywords = ["phx_"]
 
