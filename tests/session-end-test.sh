@@ -75,18 +75,29 @@ chmod +x "$tmp/old-gitleaks"
 # two pieces so this file holds no credential-shaped literal.
 token="gh""p_R4nD0mT0k3nB0dyZ7xQ2mN6pL5vK3wJ8cYtH"
 printf '{"m":"token %s"}\n' "$token" > "$tp"
-export FAKE_PROBE_EXIT=1 SCRUBSCRIPT_DELAY_SECONDS=3
-: > "$tmp/log"
+export FAKE_PROBE_EXIT=1
 p=$(payload logout)
-first=$(run "$p")
-second=$(run "$p")
+# A second end inside the delay finds the first one pending and starts nothing. The
+# delay must outlast the second hook however slowly it starts, because the pending lock
+# is gone once the delay is over.
+: > "$tmp/log"
+first=$(SCRUBSCRIPT_DELAY_SECONDS=600 run "$p")
+second=$(SCRUBSCRIPT_DELAY_SECONDS=600 run "$p")
 if [ "$first$second" = 00 ] && [ ! -e "$tmp/args" ] && [ -s "$tmp/state/pending/$sid" ] \
-    && [ "$(grep -c 'scrub scheduled in 3 s (detached process)' "$tmp/log")" = 1 ] \
+    && [ "$(grep -c 'scrub scheduled in 600 s (detached process)' "$tmp/log")" = 1 ] \
     && grep -q 'not scheduled (one is already pending)' "$tmp/log"; then
     ok "no user manager: one detached scrub per session"
 else bad "no user manager: one detached scrub per session: $(cat "$tmp/log")"; fi
+# The process waiting out that delay is stopped here, and its lock with it.
+waiting=$(cat "$tmp/state/pending/$sid" 2> /dev/null)
+[ -n "$waiting" ] && kill "$waiting" 2> /dev/null
+rm -f "$tmp/state/pending/$sid"
+: > "$tmp/log"
+[ "$(SCRUBSCRIPT_DELAY_SECONDS=3 run "$p")" = 0 ] && grep -q 'scrub scheduled in 3 s (detached process)' "$tmp/log" \
+    || bad "no user manager: a session end starts a detached scrub: $(cat "$tmp/log")"
 if grep -qF "$token" "$tp"; then ok "the scrub waits out the delay"; else bad "the scrub waits out the delay"; fi
-for _ in $(seq 40); do grep -qF "$token" "$tp" || break; sleep 0.5; done
+# Polled, so a fast machine leaves as soon as the scrub is done and a slow one has time.
+for _ in $(seq 240); do grep -qF "$token" "$tp" || break; sleep 0.5; done
 if grep -qF '"token [redacted]"' "$tp" && [ ! -e "$tmp/state/pending/$sid" ]; then
     ok "the detached scrub redacts the session and clears its lock"
 else bad "the detached scrub redacts the session and clears its lock: $(cat "$tmp/log")"; fi
