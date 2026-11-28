@@ -1,8 +1,8 @@
 name: Release
 
 # Publishes to PyPI when a GitHub release is published, through PyPI's trusted
-# publishing: PyPI trusts this workflow, in the pypi environment, by its OIDC token, so
-# no API token is stored anywhere. The tag must be v plus the version in scrubscript.py.
+# publishing: PyPI trusts this workflow by its OIDC token, so no API token is stored
+# anywhere. The tag must be v plus the version in scrubscript.py.
 on:
   release:
     types: [published]
@@ -29,7 +29,6 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
       id-token: write
     steps:
