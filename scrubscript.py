@@ -1986,6 +1986,16 @@ def start_apart(name, args, projects, delay):
     return run.returncode == 0, "" if run.returncode == 0 else "systemd-run failed; one may already be pending"
 
 
+def projects_of(transcript):
+    """The projects folder a hook's transcript path names.
+
+    The prompt history and the other files beside the projects folder are found from
+    it, so it must not be resolved: a projects folder, or one project's folder, that
+    is a link into another volume would lead away from the config folder.
+    """
+    return Path(os.path.abspath(transcript)).parent.parent
+
+
 def schedule(sid, projects):
     """Start a scrub of one ended session after the delay; returns what was done."""
     reason = not_redacting()
@@ -2034,7 +2044,7 @@ def session_end():
             # A headless run that saves no transcript still ends a session.
             sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
         else:
-            sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
+            sid, result = named, schedule(named, projects_of(transcript))
         if not_redacting() in WAITS:
             mark_waiting()
     except Exception as error:  # noqa: BLE001 - see the docstring
@@ -2114,7 +2124,7 @@ def session_start():
             STARTED.mkdir(parents=True, exist_ok=True)
             (STARTED / sid).write_text(str(claude_process(sid) or ""))
         transcript = payload.get("transcript_path")
-        projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
+        projects = projects_of(transcript) if isinstance(transcript, str) else PROJECTS
         reason = not_redacting()
         if reason:
             if reason in WAITS:
