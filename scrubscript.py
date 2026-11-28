@@ -506,6 +506,30 @@ def unescaped(line, depth=1):
             yield from unescaped(text, depth + 1)
 
 
+# A line no rule matches across: generic-api-key reaches over line breaks, between a name
+# and its value, through whitespace, quotes, word characters and assignment operators.
+VIEW_SEPARATOR = b"~\n"
+
+
+def near_quotes(parts):
+    """The indices of the lines worth scanning decoded: each line holding a quote, with the
+    lines around it out to the nearest line that is not blank on each side. A line with no
+    quote reads as it does in the raw text, but a match can begin or end on it."""
+    keep = set()
+    for k, part in enumerate(parts):
+        if b'"' not in part:
+            continue
+        keep.add(k)
+        for step in (-1, 1):
+            j = k + step
+            while 0 <= j < len(parts):
+                keep.add(j)
+                if parts[j].strip():
+                    break
+                j += step
+    return sorted(keep)
+
+
 def stored_forms(secret, depth):
     """The forms a secret found at this depth can take in the raw line: JSON-escaped once
     per level, by a writer that keeps non-ASCII as it is, as Claude Code does, or not."""
@@ -541,11 +565,16 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
             if ESCAPED_QUOTE not in line:
                 continue
             for depth, piece in unescaped(line):
-                # A decoded line with no quote in it reads as it does in the raw text.
-                for part in piece.split(b"\n"):
-                    if b'"' in part:
+                parts = piece.split(b"\n")
+                previous = None
+                for k in near_quotes(parts):
+                    # Lines that are not neighbours in the piece must not read as neighbours.
+                    if previous != k - 1:
                         origin[i].append((number, depth))
-                        out(part + b"\n")
+                        out(VIEW_SEPARATOR)
+                    origin[i].append((number, depth))
+                    out(parts[k] + b"\n")
+                    previous = k
 
     def source_of(file):
         try:

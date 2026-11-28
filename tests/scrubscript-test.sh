@@ -430,6 +430,40 @@ assert not wrong, "\n".join(wrong)
 EOF
 then pass "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted"
 else fail "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted: $(cat "$tmp/quoted/dry.out")"; fi
+# generic-api-key matches over a line break, between a name at the end of one line and a
+# quoted value at the start of the next. Decoded strings are scanned as the plain text
+# they stand for, so a value is found inside JSON exactly where a plain scan of each
+# string finds it: not between lines another line stands between, nor across two strings,
+# and still from a name on a line of its own with no quote.
+if python3 - "$here/scrubscript.py" <<'EOF'
+import json, os, random, string, subprocess, sys
+pick = random.Random(os.urandom(8))
+w = "".join(pick.choice(string.ascii_letters) + pick.choice(string.digits) for _ in range(10))
+def found(text):
+    out = subprocess.run([sys.executable, sys.argv[1], "--filter"], input=text.encode(), capture_output=True, check=True).stdout
+    return w not in out.decode()
+def record(*texts):
+    return json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": t} for t in texts]}}) + "\n"
+asks = 'the "admin" console asks for the password:'
+cases = [  # (the strings, whether a plain scan of them finds w)
+    (['see "docs" for the api_key:\nthis line has no quote and stands between the two\n"%s" is the widget\n' % w], False),
+    # The middle line is too far from a quote to be scanned decoded.
+    (['"a" opens it\nthe api_key:\nno quote stands here\n%s is next\n"b" closes it\n' % w], False),
+    ([asks, '"%s" was created in the registry\n' % w], False),
+    ([asks, 'the registry answered\n"%s" was created\n' % w], False),
+    ([asks + '\n"%s" was created in the registry\n' % w], True),
+    (['api_key:\n "%s"\n' % w], True),
+]
+wrong = []
+for texts, plain in cases:
+    if any(found(t) for t in texts if w in t) != plain:
+        wrong.append("plain scan changed: %r" % texts)
+    if found(record(*texts)) != plain:
+        wrong.append("inside JSON %s: %r" % ("missed" if plain else "found", texts))
+assert not wrong, "\n".join(wrong).replace(w, "<w>")
+EOF
+then pass "inside JSON a value is found across lines only where a plain scan finds it"
+else fail "inside JSON a value is found across lines only where a plain scan finds it"; fi
 # gitleaks 8.19.1, the oldest that scans a folder, has no --max-decode-depth.
 printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --max-decode-depth ] && { echo "Error: unknown flag: --max-decode-depth" >&2; exit 1; }; done\nexec "%s" "$@"\n' \
     "$(command -v gitleaks)" > "$tmp/gitleaks-8.19.1" && chmod +x "$tmp/gitleaks-8.19.1"
