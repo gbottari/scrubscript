@@ -451,16 +451,20 @@ def scan(targets, workdir, text=None):
     config = workdir / "gitleaks.toml"
     config.write_text(gitleaks_config())
 
-    def run(target, n, view_text=None):
+    def run(target, n, view_text=None, decode=True):
         report = workdir / f"report-{n}.json"
         given = text if view_text is None else view_text
         proc = subprocess.run(
             [binary, *(["dir", str(target)] if given is None else ["stdin"]), "--config", str(config),
+             *([] if decode else ["--max-decode-depth", "0"]),
              "--gitleaks-ignore-path", str(workdir), "--no-banner", "--no-color",
              "--log-level", "error", "--exit-code", "0",
              "--report-format", "json", "--report-path", str(report)],
             input=given, capture_output=True,
         )
+        if proc.returncode != 0 and not decode and b"--max-decode-depth" in proc.stderr:
+            # A gitleaks before 8.20 has no such flag, and decodes nothing anyway.
+            return run(target, n, view_text)
         if proc.returncode != 0:
             # Asked only now, so that a scan that works pays nothing for the question.
             if gitleaks_too_old():
@@ -570,10 +574,11 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
             continue
     if not origin:
         return []
+    # Not decoded: a base64 run reads the same raw as decoded, and the raw scan decodes it.
     if text is not None:
-        found = run("standard input", "view", b"".join(view_text))
+        found = run("standard input", "view", b"".join(view_text), decode=False)
     else:
-        found = run(views, "view")
+        found = run(views, "view", decode=False)
 
     seen = {(f.get("File"), f["StartLine"], f["Secret"]) for f in raw_findings}
     placed = defaultdict(list)

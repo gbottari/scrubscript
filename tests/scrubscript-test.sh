@@ -430,6 +430,12 @@ assert not wrong, "\n".join(wrong)
 EOF
 then pass "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted"
 else fail "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted: $(cat "$tmp/quoted/dry.out")"; fi
+# gitleaks 8.19.1, the oldest that scans a folder, has no --max-decode-depth.
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --max-decode-depth ] && { echo "Error: unknown flag: --max-decode-depth" >&2; exit 1; }; done\nexec "%s" "$@"\n' \
+    "$(command -v gitleaks)" > "$tmp/gitleaks-8.19.1" && chmod +x "$tmp/gitleaks-8.19.1"
+SCRUBSCRIPT_GITLEAKS="$tmp/gitleaks-8.19.1" "$here/scrubscript.py" --filter < "$tmp/quoted/filter0.in" > "$tmp/quoted/old.out" 2>&1 || true
+if cmp -s "$tmp/quoted/old.out" "$tmp/quoted/filter0.out"; then pass "and by a gitleaks with no --max-decode-depth"
+else fail "and by a gitleaks with no --max-decode-depth: $(cat "$tmp/quoted/old.out")"; fi
 
 # --filter redacts text on its way into a transcript: standard input comes out with each
 # secret replaced and every other byte as it was, a line that is JSON stays JSON, a key
