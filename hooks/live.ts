@@ -102,7 +102,7 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
     else warn($, 'too long', `The scan of one piece of text printed over 4 MiB, more than can be read back. ${SCRUB_STAYS}`)
     return text
   } catch {
-    warn($, 'not run', `The scan did not start, or did not finish in ${TIMEOUT_MS / 1000} seconds. ${SCRUB_STAYS} ${doctor}`)
+    warn($, 'not run', `The scan did not start, or did not finish in ${TIMEOUT_MS / 1000} seconds. The scrub when the session ends needs the same python3, so it may not run either. ${doctor}`)
     return text
   }
 }
@@ -110,14 +110,20 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
 // What live redaction leaves where a secret stood. MARKER in scrubscript.py.
 const MARKER = /\[redacted:[0-9a-f]{12}\]/g
 
+function count(marks: string[], mark: string): number {
+  return marks.filter(m => m === mark).length
+}
+
 // Why a write of this text over this file is refused, or undefined. Text the model
 // read with a marker in it, written back whole, puts the marker where the file on
 // disk holds the value, and the value is lost: the model was never shown it. So a
-// marker may go into a file only where the file already holds that marker, and a file
+// marker may go into a file only as many times as the file already holds it, and a file
 // that is there but cannot be read, as one over 4 MiB cannot, takes none. A new file
-// loses nothing. The way out named to the model also serves a marker that is only an
-// example in a document.
-async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<string | undefined> {
+// loses nothing. A notebook cell is judged against the source of the cell it replaces,
+// found by its id; a cell that cannot be found, or a notebook that cannot be parsed, is
+// as unreadable as a file, and an inserted cell replaces nothing. The way out named to
+// the model also serves a marker that is only an example in a document.
+async function wouldLoseValue($: any, path: unknown, text: unknown, cellOf?: (raw: string) => string | undefined): Promise<string | undefined> {
   if (typeof path !== 'string' || typeof text !== 'string') return undefined
   const marks = text.match(MARKER)
   if (!marks) return undefined
@@ -127,14 +133,27 @@ async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<str
   } catch {
     if (!await $.fs.exists(path).catch(() => true)) return undefined
   }
-  const held = onDisk
-  const missing = held === undefined ? marks[0] : marks.find(mark => !held.includes(mark))
+  const held = onDisk === undefined || !cellOf ? onDisk : cellOf(onDisk)
+  const missing = held === undefined ? marks[0] : marks.find(mark => count(marks, mark) > count(held.match(MARKER) ?? [], mark))
   if (!missing) return undefined
   const risk = held === undefined
     ? `${path} could not be read to see whether it already holds that marker, so this write may put the marker where a secret is.`
     : `${path} does not hold it: if it stands for a secret read from that file, the secret is still on disk, and this write would put the marker in its place.`
   return `scrubscript refused this write. ${missing} is a redaction marker, not a value, and ${risk} ` +
     'Use Edit instead, with the marker left out of the old text: an Edit changes only the text it names, so it cannot take a secret out. Or ask the user to make the change.'
+}
+
+// The source of the cell with this id. By id alone, never by position: a cell picked
+// otherwise than NotebookEdit picks it would let a marker over that cell's value.
+function cellSource(raw: string, cellId: unknown): string | undefined {
+  try {
+    const cells = JSON.parse(raw).cells
+    if (typeof cellId !== 'string' || !Array.isArray(cells)) return undefined
+    const source = cells.find((c: any) => c?.id === cellId)?.source
+    return Array.isArray(source) ? source.join('') : typeof source === 'string' ? source : undefined
+  } catch {
+    return undefined
+  }
 }
 
 // Output too long for the transcript is saved whole in a file of its own, before any hook runs.
@@ -190,7 +209,7 @@ export const register: Register = (on, options) => {
     return refusal ? { deny: refusal } : next(e)
   })
   on('tool.call', { tool: 'NotebookEdit' }, async ($, e: any, next) => {
-    const refusal = await wouldLoseValue($, e.notebook_path, e.new_source)
+    const refusal = e.edit_mode === 'insert' ? undefined : await wouldLoseValue($, e.notebook_path, e.new_source, raw => cellSource(raw, e.cell_id))
     return refusal ? { deny: refusal } : next(e)
   })
   const live = options.live_redaction === true
