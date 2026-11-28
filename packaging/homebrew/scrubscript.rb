@@ -7,8 +7,8 @@ class Scrubscript < Formula
 
   desc "Keep secrets out of Claude Code transcripts"
   homepage "https://github.com/gbottari/scrubscript"
-  url "https://github.com/gbottari/scrubscript/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  url "https://github.com/gbottari/scrubscript/archive/refs/tags/v0.2.0.tar.gz"
+  sha256 "7be838f5cd3968d9a166e84bc581a9acf83c7fc5f1472bbbe05aaaf2732bb3a9"
   license "MIT"
 
   depends_on "age"
