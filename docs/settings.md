@@ -15,7 +15,7 @@ Each is an environment variable.
 
 ## Your own rules
 
-gitleaks' default rules do the detection. To add a shape they do not know, put gitleaks `[[rules]]` or `[[allowlists]]` tables in `~/.config/scrubscript/rules.toml`, or name a file with `--rules`:
+gitleaks' default rules do the detection, with the additions [How it works](how-it-works.md) lists. To add a shape they do not know, put gitleaks `[[rules]]` or `[[allowlists]]` tables in `~/.config/scrubscript/rules.toml`, or name a file with `--rules`:
 
 ```toml
 [[rules]]
