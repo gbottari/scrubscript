@@ -119,9 +119,11 @@ function count(marks: string[], mark: string): number {
 // disk holds the value, and the value is lost: the model was never shown it. So a
 // marker may go into a file only as many times as the file already holds it, and a file
 // that is there but cannot be read, as one over 4 MiB cannot, takes none. A new file
-// loses nothing. The way out named to the model also serves a marker that is only an
+// loses nothing. A notebook cell is judged against the source of the cell it replaces,
+// found by id or as cell-N; one that cannot be found or parsed is as unreadable as a
+// file, and an inserted cell replaces nothing. The way out named to the model also serves a marker that is only an
 // example in a document.
-async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<string | undefined> {
+async function wouldLoseValue($: any, path: unknown, text: unknown, cellOf?: (raw: string) => string | undefined): Promise<string | undefined> {
   if (typeof path !== 'string' || typeof text !== 'string') return undefined
   const marks = text.match(MARKER)
   if (!marks) return undefined
@@ -131,7 +133,7 @@ async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<str
   } catch {
     if (!await $.fs.exists(path).catch(() => true)) return undefined
   }
-  const held = onDisk
+  const held = onDisk === undefined || !cellOf ? onDisk : cellOf(onDisk)
   const missing = held === undefined ? marks[0] : marks.find(mark => count(marks, mark) > count(held.match(MARKER) ?? [], mark))
   if (!missing) return undefined
   const risk = held === undefined
@@ -139,6 +141,21 @@ async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<str
     : `${path} does not hold it: if it stands for a secret read from that file, the secret is still on disk, and this write would put the marker in its place.`
   return `scrubscript refused this write. ${missing} is a redaction marker, not a value, and ${risk} ` +
     'Use Edit instead, with the marker left out of the old text: an Edit changes only the text it names, so it cannot take a secret out. Or ask the user to make the change.'
+}
+
+// The current source of the notebook cell with this id, or the Nth for `cell-N`, which
+// is how NotebookEdit names a cell that has no id; undefined when there is none.
+function cellSource(raw: string, cellId: unknown): string | undefined {
+  try {
+    const cells = JSON.parse(raw).cells
+    if (typeof cellId !== 'string' || !Array.isArray(cells)) return undefined
+    const index = /^cell-(\d+)$/.exec(cellId)?.[1]
+    const cell = cells.find((c: any) => c?.id === cellId) ?? (index === undefined ? undefined : cells[Number(index)])
+    const source = cell?.source
+    return Array.isArray(source) ? source.join('') : typeof source === 'string' ? source : undefined
+  } catch {
+    return undefined
+  }
 }
 
 // Output too long for the transcript is saved whole in a file of its own, before any hook runs.
@@ -194,7 +211,7 @@ export const register: Register = (on, options) => {
     return refusal ? { deny: refusal } : next(e)
   })
   on('tool.call', { tool: 'NotebookEdit' }, async ($, e: any, next) => {
-    const refusal = await wouldLoseValue($, e.notebook_path, e.new_source)
+    const refusal = e.edit_mode === 'insert' ? undefined : await wouldLoseValue($, e.notebook_path, e.new_source, raw => cellSource(raw, e.cell_id))
     return refusal ? { deny: refusal } : next(e)
   })
   const live = options.live_redaction === true

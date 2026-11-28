@@ -197,6 +197,62 @@ test('a notebook cell rewritten with a marker the notebook does not hold is refu
   expect(ran.deny).toContain(MARKER)
 })
 
+function notebook(...cells: unknown[]): string {
+  return JSON.stringify({ cells })
+}
+const NB = '/work/run.ipynb'
+
+test('a notebook cell may take a marker its own source holds, as a string or a list of strings', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: `# ${MARKER}\n` }, { id: 'b2', source: ['x = 1\n', `# ${MARKER}\n`] }) })
+
+  const fromString: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'a1', new_source: `# ${MARKER}\ny = 2\n` })
+  const fromList: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'b2', new_source: `# ${MARKER}\n` })
+
+  expect(fromString.deny).toBeUndefined()
+  expect(fromList.deny).toBeUndefined()
+  expect(written.length).toBe(2)
+})
+
+test('a marker held by one notebook cell does not authorize it in another cell', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: `# ${MARKER}\n` }, { id: 'b2', source: 'key = "the-real-value"' }) })
+
+  const ran: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'b2', new_source: `key = "${MARKER}"` })
+
+  expect(written.length).toBe(0)
+  expect(ran.deny).toContain(MARKER)
+})
+
+test('a cell given as cell-N is the Nth cell', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ source: 'key = "the-real-value"' }, { source: `# ${MARKER}\n` }) })
+
+  const held: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-1', new_source: `# ${MARKER}\n` })
+  const other: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-0', new_source: `# ${MARKER}\n` })
+
+  expect(held.deny).toBeUndefined()
+  expect(other.deny).toContain(MARKER)
+  expect(written.length).toBe(1)
+})
+
+test('a cell that cannot be found, or a notebook that is not JSON, takes no marker', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: `# ${MARKER}\n` }), '/work/bad.ipynb': 'not json' })
+
+  const missing: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'nope', new_source: `# ${MARKER}\n` })
+  const unparsable: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: '/work/bad.ipynb', cell_id: 'a1', new_source: `# ${MARKER}\n` })
+
+  expect(missing.deny).toContain('could not be read')
+  expect(unparsable.deny).toContain('could not be read')
+  expect(written.length).toBe(0)
+})
+
+test('a cell inserted with a marker in its text replaces nothing and goes through', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: 'key = "the-real-value"' }) })
+
+  const ran: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'a1', edit_mode: 'insert', cell_type: 'markdown', new_source: `An example: ${MARKER}` })
+
+  expect(ran.deny).toBeUndefined()
+  expect(written.length).toBe(1)
+})
+
 test('a notebook too long to be checked takes no marker', ON, async ($, on) => {
   const { written } = disk(on, { '/work/long.ipynb': undefined })
 
