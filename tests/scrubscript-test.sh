@@ -583,6 +583,16 @@ changed=0
 "$here/scrubscript.py" --rules "$tmp/rules/extra.toml" --status > /dev/null || changed=$?
 if [[ $status == 0 && $changed == 3 ]]; then pass "a rules change voids the recorded scrub"
 else fail "a rules change voids the recorded scrub: exit $status then $changed"; fi
+# A scan that finds what an earlier one missed must reach the sessions the earlier one
+# recorded as done, so a record made under another SCAN_VERSION is void.
+if python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+recorded = scrubscript.last_full_scrub()[0]
+scrubscript.SCAN_VERSION += 1
+assert recorded is not None and scrubscript.last_full_scrub()[0] is None, recorded' "$here" 2> "$tmp/scan-version.err"; then
+    pass "a change to what the scan finds voids the recorded scrub"
+else fail "a change to what the scan finds voids the recorded scrub: $(tail -1 "$tmp/scan-version.err")"; fi
 missing=0
 "$here/scrubscript.py" --rules "$tmp/rules/none.toml" "$tmp/rules/t.jsonl" > "$tmp/rules3.out" 2>&1 || missing=$?
 if [[ $missing != 0 ]] && grep -q 'no such file' "$tmp/rules3.out"; then pass "a named rules file that is missing stops the run"

@@ -1946,9 +1946,14 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
 
+# Raise it with any change that lets the scan find what it missed before, such as reading
+# JSON strings decoded: a session recorded as scrubbed was only read the earlier way.
+SCAN_VERSION = 2
+
+
 def fingerprint():
-    """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
-    digest = hashlib.sha256(gitleaks_config().encode())
+    """What a recorded scrub was run with: a new rule, gitleaks build or SCAN_VERSION voids it."""
+    digest = hashlib.sha256(f"{SCAN_VERSION}\n{gitleaks_config()}".encode())
     with open(need_gitleaks(), "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
