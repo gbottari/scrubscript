@@ -89,6 +89,7 @@ sweep, and one sweep runs at a time.
 import argparse
 import base64
 import binascii
+import contextlib
 import fcntl
 import functools
 import getpass
@@ -449,15 +450,16 @@ def scan(targets, workdir, text=None):
     binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
     config.write_text(gitleaks_config())
-    findings = []
-    for i, target in enumerate(targets if text is None else ["standard input"]):
-        report = workdir / f"report-{i}.json"
+
+    def run(target, n, view_text=None):
+        report = workdir / f"report-{n}.json"
+        given = text if view_text is None else view_text
         proc = subprocess.run(
-            [binary, *(["dir", str(target)] if text is None else ["stdin"]), "--config", str(config),
+            [binary, *(["dir", str(target)] if given is None else ["stdin"]), "--config", str(config),
              "--gitleaks-ignore-path", str(workdir), "--no-banner", "--no-color",
              "--log-level", "error", "--exit-code", "0",
              "--report-format", "json", "--report-path", str(report)],
-            input=text, capture_output=True,
+            input=given, capture_output=True,
         )
         if proc.returncode != 0:
             # Asked only now, so that a scan that works pays nothing for the question.
@@ -465,12 +467,140 @@ def scan(targets, workdir, text=None):
                 print(not_redacting_message(OLD_GITLEAKS), file=sys.stderr)
                 sys.exit(NOT_REDACTING)
             sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr.decode(errors='replace')}")
-        findings += around_markers(json.loads(report.read_text() or "[]"))
+        found = around_markers(json.loads(report.read_text() or "[]"))
         report.unlink()
+        return found
+
+    findings = []
+    for i, target in enumerate(targets if text is None else ["standard input"]):
+        findings += run(target, i)
+    findings += unescaped_findings(targets, workdir, text, findings, run)
     kept = kept_digests()
     for f in findings:
         f["Kept"] = bool(kept) and digest_of(f["Secret"].encode()) in kept
     return findings
+
+
+# How many levels of JSON string inside JSON string are decoded: text a tool printed is
+# one level down in a transcript, and a transcript quoted in a subagent's is two.
+UNESCAPE_DEPTH = 4
+ESCAPED_QUOTE = b'\\"'
+
+
+def unescaped(line, depth=1):
+    """(depth, text) for each JSON string in the line that holds an escaped quote, decoded,
+    and in turn for each such string inside that text, down to UNESCAPE_DEPTH."""
+    for token in JSON_STRING.finditer(line):
+        if ESCAPED_QUOTE not in token.group(0):
+            continue
+        try:
+            text = json.loads(token.group(0)).encode(errors="surrogatepass")
+        except ValueError:
+            continue
+        yield depth, text
+        if depth < UNESCAPE_DEPTH:
+            yield from unescaped(text, depth + 1)
+
+
+def stored_forms(secret, depth):
+    """The forms a secret found at this depth can take in the raw line: JSON-escaped once
+    per level, by a writer that keeps non-ASCII as it is, as Claude Code does, or not."""
+    forms = []
+    for ascii_only in (False, True):
+        form = secret
+        for _ in range(depth):
+            form = json.dumps(form, ensure_ascii=ascii_only)[1:-1]
+        forms.append(form.encode(errors="surrogatepass"))
+    return forms
+
+
+def unescaped_findings(targets, workdir, text, raw_findings, run):
+    """What gitleaks finds in the JSON strings of these files or this text once their
+    escapes are undone, each placed on its raw line in the form that line stores it.
+
+    Inside a JSON string a double quote is stored as \\", and generic-api-key, which
+    reads `NAME = "value"`, finds nothing there. So each string that holds one is decoded
+    and scanned as the text it stands for, which is what a scan of that text in plain
+    would read. A finding the raw scan made already is dropped; one whose form is on no
+    raw line stays in its decoded form,
+    so it is reported as found only after decoding, as a secret only base64 holds is.
+    run(target, name, text) scans a folder, or text when given.
+    """
+    sources = [None] if text is not None else [p for p in files_under(targets) if not p.is_symlink()]
+    views = workdir / "views"
+    # For each source, the (raw line number, depth) of each line of its view.
+    origin = defaultdict(list)
+    view_text = []
+
+    def view_of(lines, i, out):
+        for number, line in enumerate(lines, 1):
+            if ESCAPED_QUOTE not in line:
+                continue
+            for depth, piece in unescaped(line):
+                # A decoded line with no quote in it reads as it does in the raw text.
+                for part in piece.split(b"\n"):
+                    if b'"' in part:
+                        origin[i].append((number, depth))
+                        out(part + b"\n")
+
+    def source_of(file):
+        try:
+            return int(Path(file).relative_to(views).parts[0])
+        except ValueError:
+            return int(Path(file).resolve().relative_to(views.resolve()).parts[0])
+
+    def raw_lines(i):
+        return contextlib.nullcontext(text.split(b"\n")) if text is not None else open(sources[i], "rb")
+
+    for i, source in enumerate(sources):
+        if source is None:
+            view_of(text.split(b"\n"), i, view_text.append)
+            continue
+        try:
+            with open(source, "rb") as src:
+                if not any(ESCAPED_QUOTE in line for line in src):
+                    continue
+                src.seek(0)
+                # The source's whole path, so gitleaks' allowlists of paths still apply.
+                view = views / str(i) / str(source.resolve()).lstrip("/")
+                view.parent.mkdir(parents=True)
+                with open(view, "wb") as out:
+                    view_of(src, i, out.write)
+        except OSError:
+            continue
+    if not origin:
+        return []
+    if text is not None:
+        found = run("standard input", "view", b"".join(view_text))
+    else:
+        found = run(views, "view")
+
+    seen = {(f.get("File"), f["StartLine"], f["Secret"]) for f in raw_findings}
+    placed = defaultdict(list)
+    for f in found:
+        if text is None:
+            i = source_of(f["File"])
+            f["File"] = str(sources[i])
+        else:
+            i = 0
+        number, depth = origin[i][f["StartLine"] - 1]
+        f["StartLine"] = number
+        placed[(i, number)].append((f, depth))
+    out = []
+    for i in sorted({i for i, _ in placed}):
+        wanted = {number for j, number in placed if j == i}
+        with raw_lines(i) as lines:
+            for number, line in enumerate(lines, 1):
+                if number not in wanted:
+                    continue
+                for f, depth in placed[(i, number)]:
+                    form = next((s for s in stored_forms(f["Secret"], depth) if s in line), None)
+                    if form is not None:
+                        f["Secret"] = form.decode(errors="surrogatepass")
+                    if (f.get("File"), number, f["Secret"]) not in seen:
+                        seen.add((f.get("File"), number, f["Secret"]))
+                        out.append(f)
+    return out
 
 
 def replacement(value):

@@ -124,6 +124,15 @@ out=$(printf 'commit %s built\napi_key=%s' "$long" "${long:0:32}" | "$here/scrub
 [ "$out" = "$(printf 'commit %s built\napi_key=[redacted]' "$long")" ] \
     && ok "a bare copy of a kept value is left whole too" || bad "a bare copy of a kept value is left whole too: $out"
 
+# And one in double quotes inside a JSON string, where gitleaks reads it only once the
+# escapes are undone.
+line=$(printf '{"m":"build_hash_key = \\"%s\\""}' "$long")
+out=$(printf '%s' "$line" | "$here/scrubscript.py" --filter)
+printf '%s\n' "$line" > "$tmp/quoted.jsonl"
+"$here/scrubscript.py" --apply "$tmp/quoted.jsonl" > "$tmp/quoted.out" 2>&1
+[ "$out" = "$line" ] && [ "$(cat "$tmp/quoted.jsonl")" = "$line" ] && ok "a kept value in escaped quotes is left whole" \
+    || bad "a kept value in escaped quotes is left whole: $out $(cat "$tmp/quoted.out")"
+
 # A restore stopped at the keep prompt leaves no mark that would keep scrubs away, and
 # still queues the file for the next sweep.
 rm -rf "$tmp/state/restored"

@@ -364,6 +364,73 @@ EOF
 then pass "lines that no longer hold a reported match are left alone"
 else fail "lines that no longer hold a reported match are left alone"; fi
 
+# A double-quoted value that only generic-api-key finds: in a transcript its quotes are
+# stored as \", once for text a tool printed and twice for a transcript quoted inside
+# another, as a subagent's is. Each is redacted, by a scrub of a .jsonl and of a .json
+# file and by --filter with and without --json, and nothing else on its line changes.
+python3 - "$tmp/quoted" <<'EOF'
+import json, os, random, string, sys
+folder = sys.argv[1]
+os.makedirs(folder)
+pick = random.Random(os.urandom(8))
+values = []
+# Letters and digits by turns: generic-api-key passes over a value holding a stopword
+# such as "info", which one random value in a hundred does.
+def value():
+    values.append("".join(pick.choice(string.ascii_letters) + pick.choice(string.digits) for _ in range(20)))
+    return values[-1]
+def record(text):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
+forms = [lambda v: 'DEPLOY_API_KEY = "%s"' % v, lambda v: 'export DEPLOY_API_KEY="%s"' % v,
+         lambda v: 'deploy_api_key: "%s"' % v, lambda v: json.dumps({"deploy_api_key": v})]
+lines = [record("$ cat deploy.conf\n" + form(value()) + "\nok\n") for form in forms]
+lines += [record(json.dumps(record(form(value())))) for form in forms[:2]]
+with open(os.path.join(folder, "t.jsonl"), "w") as f:
+    f.writelines(json.dumps(line) + "\n" for line in lines)
+with open(os.path.join(folder, "doc.json"), "w") as f:
+    json.dump({"messages": [record(forms[0](value())), record(json.dumps(record(forms[2](value()))))]}, f, indent=2)
+for n, form in enumerate(forms):
+    with open(os.path.join(folder, "filter%d.in" % n), "w") as f:
+        f.write(json.dumps(record(form(value()))) + "\n")
+json.dump(values, open(os.path.join(folder, "values.json"), "w"))
+EOF
+for f in t.jsonl doc.json; do cp "$tmp/quoted/$f" "$tmp/quoted/$f.orig"; done
+"$here/scrubscript.py" "$tmp/quoted/t.jsonl" "$tmp/quoted/doc.json" > "$tmp/quoted/dry.out" 2>&1
+"$here/scrubscript.py" --apply "$tmp/quoted/t.jsonl" "$tmp/quoted/doc.json" > "$tmp/quoted/apply.out" 2>&1
+for n in 0 1 2 3; do
+    "$here/scrubscript.py" --filter < "$tmp/quoted/filter$n.in" > "$tmp/quoted/filter$n.out" 2>&1
+    "$here/scrubscript.py" --filter --json < "$tmp/quoted/filter$n.in" > "$tmp/quoted/json$n.out" 2>&1
+done
+if python3 - "$tmp/quoted" <<'EOF'
+import json, os, sys
+folder = sys.argv[1]
+read = lambda name: open(os.path.join(folder, name)).read()
+values = json.load(open(os.path.join(folder, "values.json")))
+def expected(text):
+    for v in values:
+        text = text.replace(v, "[redacted]")
+    return text
+wrong = []
+if not ("would redact 6 secret(s)" in read("dry.out") and "would redact 2 secret(s)" in read("dry.out")):
+    wrong.append("dry run: " + read("dry.out"))
+for name in ("t.jsonl", "doc.json"):
+    now, was = read(name), read(name + ".orig")
+    if now == was or now != expected(was):
+        wrong.append(name + " not redacted to the byte")
+    elif name.endswith(".jsonl"):
+        [json.loads(line) for line in now.splitlines()]
+    else:
+        json.loads(now)
+for n in range(4):
+    for out in ("filter%d.out" % n, "json%d.out" % n):
+        was = read("filter%d.in" % n)
+        if read(out) == was or read(out) != expected(was):
+            wrong.append(out + ": " + read(out))
+assert not wrong, "\n".join(wrong)
+EOF
+then pass "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted"
+else fail "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted: $(cat "$tmp/quoted/dry.out")"; fi
+
 # --filter redacts text on its way into a transcript: standard input comes out with each
 # secret replaced and every other byte as it was, a line that is JSON stays JSON, a key
 # over several lines goes as one piece, and text with no secret comes out untouched.
