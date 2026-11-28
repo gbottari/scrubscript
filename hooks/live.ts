@@ -110,10 +110,14 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
 // What live redaction leaves where a secret stood. MARKER in scrubscript.py.
 const MARKER = /\[redacted:[0-9a-f]{12}\]/g
 
+function count(marks: string[], mark: string): number {
+  return marks.filter(m => m === mark).length
+}
+
 // Why a write of this text over this file is refused, or undefined. Text the model
 // read with a marker in it, written back whole, puts the marker where the file on
 // disk holds the value, and the value is lost: the model was never shown it. So a
-// marker may go into a file only where the file already holds that marker, and a file
+// marker may go into a file only as many times as the file already holds it, and a file
 // that is there but cannot be read, as one over 4 MiB cannot, takes none. A new file
 // loses nothing. The way out named to the model also serves a marker that is only an
 // example in a document.
@@ -128,7 +132,7 @@ async function wouldLoseValue($: any, path: unknown, text: unknown): Promise<str
     if (!await $.fs.exists(path).catch(() => true)) return undefined
   }
   const held = onDisk
-  const missing = held === undefined ? marks[0] : marks.find(mark => !held.includes(mark))
+  const missing = held === undefined ? marks[0] : marks.find(mark => count(marks, mark) > count(held.match(MARKER) ?? [], mark))
   if (!missing) return undefined
   const risk = held === undefined
     ? `${path} could not be read to see whether it already holds that marker, so this write may put the marker where a secret is.`

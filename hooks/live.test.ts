@@ -160,6 +160,17 @@ test('a Write that keeps a marker the file already holds goes through', ON, asyn
   expect(written.length).toBe(1)
 })
 
+test('a Write that puts a marker the file holds once in more places is refused', ON, async ($, on) => {
+  const { written } = disk(on, { '/work/config.env': `# was ${MARKER}\nDEPLOY_KEY=the-real-value\n` })
+
+  const twice: any = await $.tool.call({ tool: 'Write', file_path: '/work/config.env', content: `# was ${MARKER}\nDEPLOY_KEY=${MARKER}\n` })
+  const once: any = await $.tool.call({ tool: 'Write', file_path: '/work/config.env', content: `# was ${MARKER}\nDEPLOY_KEY=other\n` })
+
+  expect(twice.deny).toContain(MARKER)
+  expect(once.deny).toBeUndefined()
+  expect(written.length).toBe(1)
+})
+
 test('a Write of a new file goes through, marker or not', ON, async ($, on) => {
   const { written } = disk(on, {})
 
