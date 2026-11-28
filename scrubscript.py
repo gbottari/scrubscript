@@ -186,6 +186,22 @@ description = "Airtable object ids, such as a field id"
 targetRules = ["generic-api-key", "airtable-api-key"]
 regexTarget = "secret"
 regexes = ['''^(?:app|tbl|fld|rec|viw|sel|usr|wsp)[A-Za-z0-9]{14}$''']
+
+# No stock rule knows PostHog's personal API keys, and generic-api-key misses one behind
+# "Bearer " or inside JSON-escaped quotes, as an MCP server's config holds it.
+[[rules]]
+id = "posthog-personal-api-key"
+description = "PostHog personal API key"
+regex = '''\b(phx_[A-Za-z0-9]{40,44})\b'''
+entropy = 3.5
+keywords = ["phx_"]
+
+# A PostHog project key, phc_, is public by design: it ships in every page that sends events.
+[[allowlists]]
+description = "PostHog project keys"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^phc_[A-Za-z0-9]{40,44}$''']
 """
 DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
 # The public half of the key the backups are encrypted to, written by --setup beside
