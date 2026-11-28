@@ -57,6 +57,16 @@ chmod 644 "$tmp/log"
 run "$p" > /dev/null
 [ "$(mode "$tmp/log")" = "-rw-------" ] && ok "a log readable by others is made owner-only" \
     || bad "a log readable by others is made owner-only: $(mode "$tmp/log")"
+# A log whose mode cannot be changed, as on a filesystem that keeps none, must still take
+# its lines: the detached scrub opens the log before it starts, and would never start.
+python3 -c 'import os, sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+def refused(fd, mode): raise PermissionError(1, "Operation not permitted")
+os.fchmod = refused
+os.write(scrubscript.open_hook_log(), b"a line past a refused chmod\n")' "$here" 2> "$tmp/chmod.err"
+grep -qsx "a line past a refused chmod" "$tmp/log" && ok "a log whose mode cannot be changed still takes its lines" \
+    || bad "a log whose mode cannot be changed still takes its lines: $(tail -1 "$tmp/chmod.err")"
 
 for input in '{"session_id":"../../etc"}' '{}' '[]' 'not json' '' "{\"session_id\":\"$sid\",\"transcript_path\":\"$tmp/none.jsonl\"}"; do
     [ "$(run "$input")" = 0 ] && [ ! -e "$tmp/args" ] && ok "nothing scheduled for: ${input:-empty input}" \

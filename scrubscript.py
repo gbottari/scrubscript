@@ -2026,8 +2026,7 @@ def open_hook_log():
     to the moved file until it exits. Of the writers that find it full at once, each
     moves it only if it is still the file they opened, so it is moved once.
     """
-    fd = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
+    fd = append_owner_only(HOOK_LOG)
     if os.fstat(fd).st_size >= HOOK_LOG_MAX:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -2036,8 +2035,17 @@ def open_hook_log():
         except OSError:
             pass  # moved by another writer, and not yet made again
         os.close(fd)
-        fd = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = append_owner_only(HOOK_LOG)
+    return fd
+
+
+def append_owner_only(path):
+    """Open path to append, made 0600, and tighten one made earlier where that is allowed."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
         os.fchmod(fd, 0o600)
+    except OSError:
+        pass  # a writer must not fail on the mode: the detached scrub opens the log to start
     return fd
 
 
