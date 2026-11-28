@@ -14,6 +14,7 @@ cat > "$tmp/bin/systemd-run" <<EOF
 #!/bin/sh
 case " \$* " in *" --scope "*) exit \${FAKE_PROBE_EXIT:-0} ;; esac
 printf '%s\n' "\$@" > "$tmp/args"
+ls -l "$tmp/log" 2> /dev/null | cut -c1-10 > "$tmp/mode-at-run"
 exit \${FAKE_EXIT:-0}
 EOF
 chmod +x "$tmp/bin/systemd-run"
@@ -46,6 +47,26 @@ if grep -qx -- '--on-active=5s' "$tmp/args" && grep -qx -- '--timer-property=Acc
     ok "schedules a delayed, capped --apply --ended for the session"
 else bad "schedules a delayed, capped --apply --ended for the session: $(tr '\n' ' ' < "$tmp/args")"; fi
 grep -q "reason=prompt_input_exit session=$sid: scrub scheduled in 5 s" "$tmp/log" && ok "logs the end" || bad "logs the end"
+# The log names sessions and paths, so only its owner reads it. The unit appends to the
+# file systemd-run is given, and creates it under its own umask if it is not there yet.
+mode() { ls -l "$1" | cut -c1-10; }
+[ "$(mode "$tmp/log")" = "-rw-------" ] && [ "$(cat "$tmp/mode-at-run")" = "-rw-------" ] \
+    && ok "the log is created owner-only, before the unit that appends to it" \
+    || bad "the log is created owner-only, before the unit that appends to it: $(mode "$tmp/log"), $(cat "$tmp/mode-at-run") at systemd-run"
+chmod 644 "$tmp/log"
+run "$p" > /dev/null
+[ "$(mode "$tmp/log")" = "-rw-------" ] && ok "a log readable by others is made owner-only" \
+    || bad "a log readable by others is made owner-only: $(mode "$tmp/log")"
+# A log whose mode cannot be changed, as on a filesystem that keeps none, must still take
+# its lines: the detached scrub opens the log before it starts, and would never start.
+python3 -c 'import os, sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+def refused(fd, mode): raise PermissionError(1, "Operation not permitted")
+os.fchmod = refused
+os.write(scrubscript.open_hook_log(), b"a line past a refused chmod\n")' "$here" 2> "$tmp/chmod.err"
+grep -qsx "a line past a refused chmod" "$tmp/log" && ok "a log whose mode cannot be changed still takes its lines" \
+    || bad "a log whose mode cannot be changed still takes its lines: $(tail -1 "$tmp/chmod.err")"
 
 for input in '{"session_id":"../../etc"}' '{}' '[]' 'not json' '' "{\"session_id\":\"$sid\",\"transcript_path\":\"$tmp/none.jsonl\"}"; do
     [ "$(run "$input")" = 0 ] && [ ! -e "$tmp/args" ] && ok "nothing scheduled for: ${input:-empty input}" \
@@ -90,5 +111,51 @@ for _ in $(seq 40); do grep -qF "$token" "$tp" || break; sleep 0.5; done
 if grep -qF '"token [redacted]"' "$tp" && [ ! -e "$tmp/state/pending/$sid" ]; then
     ok "the detached scrub redacts the session and clears its lock"
 else bad "the detached scrub redacts the session and clears its lock: $(cat "$tmp/log")"; fi
+
+# The log stays bounded: past a mebibyte it is moved to <log>.1, replacing the one
+# before, and starts again. Writers race the move: many hooks at once, and a unit that
+# opened the log before it (here the test's own descriptor 3). The hooks are held at the
+# lock that decides the move until all of them have found the log full, so each one
+# that moved a log already moved would show as old lines gone.
+big="$tmp/big.log"
+export SCRUBSCRIPT_HOOK_LOG="$big"
+fill() { python3 -c 'import sys
+with open(sys.argv[1], "a") as f:
+    for n in range(1, 12001): f.write("%s %05d %s\n" % (sys.argv[2], n, "x" * 80))' "$1" "$2"; }
+fill "$big" first
+exec 3>> "$big"
+python3 -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+for _ in range(300):
+    if os.path.exists(sys.argv[3]): break
+    time.sleep(0.1)' "$big" "$tmp/locked" "$tmp/unlock" &
+for _ in $(seq 50); do [ -e "$tmp/locked" ] && break; sleep 0.1; done
+for _ in $(seq 20); do printf '{}' | "$here/scrubscript.py" --session-end & done
+sleep 3
+: > "$tmp/unlock"
+wait
+echo "held writer line" >&3
+exec 3>&-
+ends=$(cat "$big" "$big.1" 2> /dev/null | grep -c 'SessionEnd reason=? session=?: no session id')
+if [ -s "$big.1" ] && [ "$(wc -c < "$big")" -lt 100000 ] \
+    && [ "$(head -1 "$big.1" 2> /dev/null | cut -c1-11)" = "first 00001" ] && grep -qs '^first 12000 ' "$big.1" \
+    && [ "$ends" = 20 ] && grep -qsx "held writer line" "$big.1" \
+    && [ "$(mode "$big")" = "-rw-------" ] && [ "$(mode "$big.1")" = "-rw-------" ]; then
+    ok "a full log moves aside once, losing no line of any writer"
+else bad "a full log moves aside once, losing no line of any writer: $(wc -c < "$big") bytes, $ends of 20 hook lines, $(head -c 11 "$big.1" 2> /dev/null)"; fi
+fill "$big" second
+printf '{}' | "$here/scrubscript.py" --session-end
+if grep -qs '^second 00001 ' "$big.1" && ! grep -qs '^first ' "$big.1" \
+    && [ ! -e "$big.2" ] && [ "$(wc -l < "$big" | tr -d ' ')" = 1 ]; then
+    ok "the next move replaces the old lines: two files at most"
+else bad "the next move replaces the old lines: two files at most: $(cut -c1-12 "$big.1" 2> /dev/null | sort | uniq -c | head -3)"; fi
+# The newest SessionEnd line may be in the moved file.
+printf '2026-01-02T03:04:05+0000 SessionEnd reason=other session=?: no session id\n' > "$big.1"
+printf '2026-01-02T03:04:06+0000 SessionStart source=startup session=?: sweep started\n' > "$big"
+"$here/scrubscript.py" --doctor > "$tmp/doctor.out" 2>&1
+grep -q 'last SessionEnd hook: 2026-01-02T03:04:05+0000' "$tmp/doctor.out" && ok "--doctor finds the last SessionEnd line in the moved log" \
+    || bad "--doctor finds the last SessionEnd line in the moved log: $(grep SessionEnd "$tmp/doctor.out")"
 
 [ $fail = 0 ] && echo "all passed" || exit 1
