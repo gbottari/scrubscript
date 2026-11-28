@@ -1941,7 +1941,7 @@ def detach(name, cmd, env, delay):
         os.close(ready_r)
         os.close(ready_w)
         null = os.open(os.devnull, os.O_RDONLY)
-        log = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log = open_hook_log()
         os.dup2(null, 0)
         os.dup2(log, 1)
         os.dup2(log, 2)
@@ -1975,6 +1975,11 @@ def start_apart(name, args, projects, delay):
         f"--setenv={key}={value}" for key, value in sorted(env.items()) if key.startswith("SCRUBSCRIPT_")]
     # AccuracySec: a timer may fire up to a minute late by default, far past the delay.
     timer = [f"--on-active={delay}s", "--timer-property=AccuracySec=1s"] if delay else []
+    # The unit would create a missing log under the user manager's umask, readable by all.
+    try:
+        os.close(open_hook_log())
+    except OSError:
+        pass
     run = subprocess.run(
         ["systemd-run", "--user", "--quiet", "--collect", *timer,
          f"--unit=scrubscript-{name}", "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0",
@@ -2006,9 +2011,16 @@ def hook_payload():
     return payload if isinstance(payload, dict) else {}
 
 
+def open_hook_log():
+    """The hook log, opened to append and owner-only: it names sessions and the files scrubbed."""
+    fd = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
+    return fd
+
+
 def log_hook(event, detail, sid, result):
     try:
-        with open(HOOK_LOG, "a") as log:
+        with os.fdopen(open_hook_log(), "a") as log:
             log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {event} {detail} "
                       f"session={sid}: {result}\n")
     except OSError:

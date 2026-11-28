@@ -14,6 +14,7 @@ cat > "$tmp/bin/systemd-run" <<EOF
 #!/bin/sh
 case " \$* " in *" --scope "*) exit \${FAKE_PROBE_EXIT:-0} ;; esac
 printf '%s\n' "\$@" > "$tmp/args"
+ls -l "$tmp/log" 2> /dev/null | cut -c1-10 > "$tmp/mode-at-run"
 exit \${FAKE_EXIT:-0}
 EOF
 chmod +x "$tmp/bin/systemd-run"
@@ -46,6 +47,16 @@ if grep -qx -- '--on-active=5s' "$tmp/args" && grep -qx -- '--timer-property=Acc
     ok "schedules a delayed, capped --apply --ended for the session"
 else bad "schedules a delayed, capped --apply --ended for the session: $(tr '\n' ' ' < "$tmp/args")"; fi
 grep -q "reason=prompt_input_exit session=$sid: scrub scheduled in 5 s" "$tmp/log" && ok "logs the end" || bad "logs the end"
+# The log names sessions and paths, so only its owner reads it. The unit appends to the
+# file systemd-run is given, and creates it under its own umask if it is not there yet.
+mode() { ls -l "$1" | cut -c1-10; }
+[ "$(mode "$tmp/log")" = "-rw-------" ] && [ "$(cat "$tmp/mode-at-run")" = "-rw-------" ] \
+    && ok "the log is created owner-only, before the unit that appends to it" \
+    || bad "the log is created owner-only, before the unit that appends to it: $(mode "$tmp/log"), $(cat "$tmp/mode-at-run") at systemd-run"
+chmod 644 "$tmp/log"
+run "$p" > /dev/null
+[ "$(mode "$tmp/log")" = "-rw-------" ] && ok "a log readable by others is made owner-only" \
+    || bad "a log readable by others is made owner-only: $(mode "$tmp/log")"
 
 for input in '{"session_id":"../../etc"}' '{}' '[]' 'not json' '' "{\"session_id\":\"$sid\",\"transcript_path\":\"$tmp/none.jsonl\"}"; do
     [ "$(run "$input")" = 0 ] && [ ! -e "$tmp/args" ] && ok "nothing scheduled for: ${input:-empty input}" \
