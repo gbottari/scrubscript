@@ -82,6 +82,18 @@ test('a filter that never starts is reported too', ON, async ($, on) => {
   expect(shown.length).toBe(1)
 })
 
+test('a scan that did not start does not promise the scrub at the end of the session', ON, async ($, on) => {
+  const shown = session(on, () => {
+    throw new Error('spawn python3 ENOENT')
+  })
+
+  await $.prompt.submit(TYPED)
+
+  expect(shown[0]).not.toContain('still runs')
+  expect(shown[0]).toContain('may not run either')
+  expect(shown[0]).toContain('--doctor')
+})
+
 test('a session with no transcript is reported, since nothing can be backed up', ON, async ($, on) => {
   const shown = session(on, () => filterRan(0), '')
 

@@ -102,7 +102,7 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
     else warn($, 'too long', `The scan of one piece of text printed over 4 MiB, more than can be read back. ${SCRUB_STAYS}`)
     return text
   } catch {
-    warn($, 'not run', `The scan did not start, or did not finish in ${TIMEOUT_MS / 1000} seconds. ${SCRUB_STAYS} ${doctor}`)
+    warn($, 'not run', `The scan did not start, or did not finish in ${TIMEOUT_MS / 1000} seconds. The scrub when the session ends needs the same python3, so it may not run either. ${doctor}`)
     return text
   }
 }
