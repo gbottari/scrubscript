@@ -132,6 +132,9 @@ STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/stat
 STATE = Path(os.environ.get("SCRUBSCRIPT_STATE", STATE_HOME / "scrubscript/last-full-scrub.json"))
 # What the two hooks did, and the output of the scrubs and sweeps they started.
 HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "hooks.log"))
+# Weeks of lines on a busy machine; the older ones are kept in a second file.
+HOOK_LOG_MAX = 1 << 20
+MOVED_HOOK_LOG = HOOK_LOG.with_name(HOOK_LOG.name + ".1")
 # How long after a session ends its scrub starts: long enough for Claude Code to
 # finish writing and exit, short enough that the secret is not left lying.
 DELAY_SECONDS = round(float(os.environ.get("SCRUBSCRIPT_DELAY_SECONDS", "5")))
@@ -1880,10 +1883,12 @@ def doctor():
     else:
         report("ok", "scrubs run as detached processes, with no memory cap (no systemd user manager)")
 
-    try:
-        ends = [line for line in HOOK_LOG.read_text().splitlines() if " SessionEnd " in line]
-    except OSError:
-        ends = []
+    ends = []
+    for log in (MOVED_HOOK_LOG, HOOK_LOG):
+        try:
+            ends += [line for line in log.read_text().splitlines() if " SessionEnd " in line]
+        except OSError:
+            pass
     if ends:
         report("ok", f"last SessionEnd hook: {ends[-1].split(' ', 1)[0]}")
     else:
@@ -2012,9 +2017,27 @@ def hook_payload():
 
 
 def open_hook_log():
-    """The hook log, opened to append and owner-only: it names sessions and the files scrubbed."""
+    """The hook log, opened to append and owner-only: it names sessions and the files scrubbed.
+
+    A log of HOOK_LOG_MAX bytes or more is first moved to MOVED_HOOK_LOG, replacing the
+    one there, so the two hold the newest lines in at most about twice that. The log is
+    moved, never cut, because writers take no lock and a unit's output arrives through a
+    descriptor systemd opened: a writer that opened it before the move goes on appending
+    to the moved file until it exits. Of the writers that find it full at once, each
+    moves it only if it is still the file they opened, so it is moved once.
+    """
     fd = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.fchmod(fd, 0o600)
+    if os.fstat(fd).st_size >= HOOK_LOG_MAX:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.path.samestat(os.fstat(fd), os.stat(HOOK_LOG)):
+                os.replace(HOOK_LOG, MOVED_HOOK_LOG)
+        except OSError:
+            pass  # moved by another writer, and not yet made again
+        os.close(fd)
+        fd = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.fchmod(fd, 0o600)
     return fd
 
 
