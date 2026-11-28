@@ -234,15 +234,15 @@ test('a marker held by one notebook cell does not authorize it in another cell',
   expect(ran.deny).toContain(MARKER)
 })
 
-test('a cell given as cell-N is the Nth cell', ON, async ($, on) => {
+test('a cell named by its position, in a notebook whose cells carry no id, takes no marker', ON, async ($, on) => {
   const { written } = disk(on, { [NB]: notebook({ source: 'key = "the-real-value"' }, { source: `# ${MARKER}\n` }) })
 
-  const held: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-1', new_source: `# ${MARKER}\n` })
-  const other: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-0', new_source: `# ${MARKER}\n` })
+  const second: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-1', new_source: `# ${MARKER}\n` })
+  const first: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-0', new_source: `# ${MARKER}\n` })
 
-  expect(held.deny).toBeUndefined()
-  expect(other.deny).toContain(MARKER)
-  expect(written.length).toBe(1)
+  expect(second.deny).toContain('could not be read')
+  expect(first.deny).toContain('could not be read')
+  expect(written.length).toBe(0)
 })
 
 test('a cell that cannot be found, or a notebook that is not JSON, takes no marker', ON, async ($, on) => {

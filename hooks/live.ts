@@ -120,9 +120,9 @@ function count(marks: string[], mark: string): number {
 // marker may go into a file only as many times as the file already holds it, and a file
 // that is there but cannot be read, as one over 4 MiB cannot, takes none. A new file
 // loses nothing. A notebook cell is judged against the source of the cell it replaces,
-// found by id or as cell-N; one that cannot be found or parsed is as unreadable as a
-// file, and an inserted cell replaces nothing. The way out named to the model also serves a marker that is only an
-// example in a document.
+// found by its id; a cell that cannot be found, or a notebook that cannot be parsed, is
+// as unreadable as a file, and an inserted cell replaces nothing. The way out named to
+// the model also serves a marker that is only an example in a document.
 async function wouldLoseValue($: any, path: unknown, text: unknown, cellOf?: (raw: string) => string | undefined): Promise<string | undefined> {
   if (typeof path !== 'string' || typeof text !== 'string') return undefined
   const marks = text.match(MARKER)
@@ -143,15 +143,13 @@ async function wouldLoseValue($: any, path: unknown, text: unknown, cellOf?: (ra
     'Use Edit instead, with the marker left out of the old text: an Edit changes only the text it names, so it cannot take a secret out. Or ask the user to make the change.'
 }
 
-// The current source of the notebook cell with this id, or the Nth for `cell-N`, which
-// is how NotebookEdit names a cell that has no id; undefined when there is none.
+// The source of the cell with this id. By id alone, never by position: a cell picked
+// otherwise than NotebookEdit picks it would let a marker over that cell's value.
 function cellSource(raw: string, cellId: unknown): string | undefined {
   try {
     const cells = JSON.parse(raw).cells
     if (typeof cellId !== 'string' || !Array.isArray(cells)) return undefined
-    const index = /^cell-(\d+)$/.exec(cellId)?.[1]
-    const cell = cells.find((c: any) => c?.id === cellId) ?? (index === undefined ? undefined : cells[Number(index)])
-    const source = cell?.source
+    const source = cells.find((c: any) => c?.id === cellId)?.source
     return Array.isArray(source) ? source.join('') : typeof source === 'string' ? source : undefined
   } catch {
     return undefined
