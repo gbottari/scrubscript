@@ -23,7 +23,9 @@ python3 -c 'import os, sys, time; t = time.time() - 7200; os.utime(sys.argv[1], 
 cp "$transcript" "$tmp/before.jsonl"
 
 # Only the visitor's own environment: nothing set for scrubscript, and no config folder.
-HOME="$home" env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u SCRUBSCRIPT_RULES -u SCRUBSCRIPT_PROJECTS \
+# Run from inside the fresh home, as a visitor would: from this checkout, tools that look
+# for config in parent folders (mise does) find the real home's files and refuse them.
+cd "$home" && HOME="$home" env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u SCRUBSCRIPT_RULES -u SCRUBSCRIPT_PROJECTS \
     -u SCRUBSCRIPT_STATE -u SCRUBSCRIPT_REGISTRY -u SCRUBSCRIPT_HOOK_LOG -u CLAUDE_CONFIG_DIR -u CLAUDECODE \
     uvx --from "$wheel" scrubscript --all > "$tmp/out" 2> "$tmp/err"
 rc=$?

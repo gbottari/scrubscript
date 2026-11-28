@@ -716,4 +716,8 @@ manifest=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ver
 if [[ $("$here/scrubscript.py" --version) == "scrubscript $manifest" ]]; then pass "--version matches the plugin manifest"
 else fail "--version matches the plugin manifest: $("$here/scrubscript.py" --version) against $manifest"; fi
 
+# The README's status line names the version a third time.
+if grep -q "^Version $manifest, " "$here/README.md"; then pass "the README names the version"
+else fail "the README names the version: $(grep '^Version ' "$here/README.md" | cut -c1-14) against $manifest"; fi
+
 [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }
