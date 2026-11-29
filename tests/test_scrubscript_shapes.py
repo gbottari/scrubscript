@@ -172,6 +172,16 @@ def test_a_key_over_line_breaks_is_redacted_in_a_plain_file_and_across_jsonl_rec
     assert docs[0] == {"m": "before"} and docs[-1] == {"m": "after"} and len(docs) == 7, message
 
 
+def test_a_key_over_jsonl_records_leaves_each_record_its_own_text_and_no_byte_of_the_key(sandbox, tmp_path):
+    sandbox.backups_on()
+    records = tmp_path / "records.jsonl"
+    records.write_text("".join(json.dumps({"m": part}) + "\n" for part in ["$ cat key " + BEGIN, *key_lines(), END]))
+    result = sandbox.run("--apply", str(records))
+    docs = [json.loads(line) for line in records.read_text().splitlines()]
+    assert docs == [{"m": "$ cat key [redacted]"}] + [{"m": "[redacted]"}] * 4, \
+        f"each record keeps its own text and loses every byte of the key: {docs} {result}"
+
+
 def test_a_json_document_over_many_lines_is_redacted_and_still_parses(sandbox, tmp_path):
     """A JSON file can be one document over many lines, as Gemini CLI writes its chats, so
     no line parses alone. Its secrets are redacted, one in a string value and a key whose
