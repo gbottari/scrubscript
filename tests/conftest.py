@@ -43,12 +43,29 @@ import scrubscript  # noqa: E402  (after the temp folder is settled)
 # write to: a test that calls a function directly without loading the module under its
 # sandbox fails on a permission error instead of writing the developer's own hook log,
 # state or backups.
-QUARANTINE = Path(tempfile.mkdtemp(prefix="scrubscript-quarantine-")).resolve()
+# One quarantine for the process, whichever copy of this file asks: pytest run twice in one
+# process, as mutmut runs it, loads this file again while the scrubscript module it
+# quarantined stays loaded, and two folders would each call the other's paths outside.
+QUARANTINE_NAMED_IN = "_SCRUBSCRIPT_TESTS_QUARANTINE"
+FIRST_LOAD = QUARANTINE_NAMED_IN not in os.environ
+QUARANTINE = Path(os.environ.get(QUARANTINE_NAMED_IN) or tempfile.mkdtemp(prefix="scrubscript-quarantine-")).resolve()
 QUARANTINED = {"CLAUDE_CONFIG_DIR": "claude", "SCRUBSCRIPT_STATE": "state/last-full-scrub.json",
                "SCRUBSCRIPT_HOOK_LOG": "state/hooks.log", "SCRUBSCRIPT_REGISTRY": "registry",
                "SCRUBSCRIPT_PROJECTS": "claude/projects", "XDG_CONFIG_HOME": "config", "XDG_STATE_HOME": "state"}
-QUARANTINE.chmod(0o500)
-atexit.register(lambda: (QUARANTINE.chmod(0o700), shutil.rmtree(QUARANTINE, ignore_errors=True)))
+
+
+def remove_quarantine():
+    try:
+        QUARANTINE.chmod(0o700)
+    except OSError:
+        pass
+    shutil.rmtree(QUARANTINE, ignore_errors=True)
+
+
+if FIRST_LOAD:
+    os.environ[QUARANTINE_NAMED_IN] = str(QUARANTINE)
+    QUARANTINE.chmod(0o500)
+    atexit.register(remove_quarantine)
 
 
 def load_quarantined():
