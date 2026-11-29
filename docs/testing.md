@@ -14,7 +14,7 @@ Some tests run only when their marker is named:
 | --- | --- | --- |
 | `package` | builds the package and runs the audit through uvx, with a fresh home folder | CI's package job |
 | `real_session` | one real Claude Code session with the plugin loaded; needs `claude` on PATH and no login | CI's real-session job |
-| `manual` | live redaction and the way back from a rewind, in logged-in sessions saved in your own config folder | by hand only |
+| `manual` | live redaction and the way back from a rewind, in logged-in sessions saved in your own config folder | by hand only, with `SCRUBSCRIPT_MANUAL_TESTS=1` set as well |
 
 ```sh
 uv run pytest -m real_session

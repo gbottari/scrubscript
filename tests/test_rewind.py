@@ -24,7 +24,12 @@ import pytest
 
 from conftest import REPO, fresh_token
 
-pytestmark = [pytest.mark.manual, pytest.mark.skipif(not shutil.which("claude"), reason="claude is not on PATH")]
+# It writes sessions into your real config folder, so a -m that happens to select it is
+# not enough: it runs only when asked for by name in the environment too.
+pytestmark = [pytest.mark.manual,
+              pytest.mark.skipif(os.environ.get("SCRUBSCRIPT_MANUAL_TESTS") != "1",
+                                 reason="touches your real config folder; set SCRUBSCRIPT_MANUAL_TESTS=1"),
+              pytest.mark.skipif(not shutil.which("claude"), reason="claude is not on PATH")]
 
 SCRIPT = [sys.executable, str(REPO / "scrubscript.py")]
 TERMINAL = [sys.executable, str(REPO / "tests/at-terminal.py")]
