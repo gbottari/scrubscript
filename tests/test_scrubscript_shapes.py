@@ -127,6 +127,19 @@ def test_a_urlsafe_base64_blob_is_redacted_in_its_own_alphabet(sandbox, tmp_path
             f"a urlsafe blob is decoded and encoded again urlsafe: {now!r}"
 
 
+def test_an_unpadded_base64_blob_is_redacted_and_stays_unpadded(sandbox, tmp_path):
+    token = fresh_token()
+    for extra in (b"", b"a"):  # 61 and 62 bytes: an encoding of length 2 and 3 modulo 4, without its =
+        payload = f"export GITHUB_TOKEN={token}\n".encode() + extra
+        encoded = base64.b64encode(payload).decode().rstrip("=")
+        assert len(encoded) % 4 in (2, 3)
+        now = scrub_one_record(sandbox, tmp_path, "blob " + encoded + " end")
+        blob = now[len("blob "):-len(" end")]
+        assert "=" not in blob and \
+            base64.b64decode(blob + "=" * (-len(blob) % 4)) == payload.replace(token.encode(), b"[redacted]"), \
+            f"an unpadded blob is redacted and stays unpadded: {now!r}"
+
+
 def test_a_key_over_line_breaks_is_redacted_in_a_plain_file_and_across_jsonl_records(sandbox, tmp_path):
     """A private key printed the way it is written runs over line breaks, so no one line
     holds the match. In a plain file the match is replaced as one piece; in JSONL each
