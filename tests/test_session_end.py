@@ -39,6 +39,12 @@ def wait_until(check, what, seconds=120):
         time.sleep(0.1)
 
 
+def running(pid):
+    """Whether the process is there and not a zombie: ps works the same on Linux and macOS."""
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, text=True)
+    return bool(ps.stdout.strip()) and not ps.stdout.strip().startswith("Z")
+
+
 class Ended:
     """A session's end: its transcript, the hook's payload, and the fake systemd-run."""
 
@@ -179,7 +185,8 @@ def test_with_no_user_manager_one_detached_scrub_runs_per_session(ended, no_mana
     ended.end(ended.payload("logout"))
     log = ended.logged()
     assert ended.args() is None, "no user manager: nothing handed to systemd-run"
-    assert (ended.sandbox.state.parent / "pending" / SID).stat().st_size, "the pending lock holds a pid"
+    pending = int((ended.sandbox.state.parent / "pending" / SID).read_text())
+    assert running(pending), "the second end leaves the pending scrub running"
     assert log.count("scrub scheduled in 600 s (detached process)") == 1 and \
         "not scheduled (one is already pending)" in log, f"no user manager: one detached scrub per session: {log}"
 
