@@ -101,6 +101,8 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -353,7 +355,8 @@ def resolve(arg):
         )
         if not targets:
             sys.exit(f"scrubscript: no session {arg} under {PROJECTS}")
-        named = [DEBUG / f"{arg}.txt", *sorted(TELEMETRY.glob(f"*.{arg}.*")), FILE_HISTORY / arg]
+        named = [DEBUG / f"{arg}.txt", *sorted(p for p in TELEMETRY.glob(f"*.{arg}.*") if not is_temporary(p)),
+                 FILE_HISTORY / arg]
         return targets + [p for p in named if p.exists()], True
     path = Path(arg)
     if not path.exists():
@@ -365,7 +368,7 @@ def strays():
     """What sessions with no transcript left beside the projects folder, which no session's scrub reaches."""
     known = set(session_ids())
     left = [p for folder in (DEBUG, TELEMETRY) for p in sorted(folder.glob("*"))
-            if p.is_file() and not p.is_symlink()]
+            if p.is_file() and not p.is_symlink() and not is_temporary(p)]
     left += [p for p in sorted(FILE_HISTORY.glob("*")) if p.is_dir()]
     return [p for p in left if not known & set(SESSION_ID.findall(p.name))]
 
@@ -373,7 +376,7 @@ def strays():
 def files_under(targets):
     for target in targets:
         if target.is_dir():
-            yield from (p for p in target.rglob("*") if p.is_file())
+            yield from (p for p in target.rglob("*") if p.is_file() and not is_temporary(p))
         else:
             yield target
 
@@ -450,7 +453,9 @@ def scan(targets, workdir, text=None):
     """
     binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
-    config.write_text(gitleaks_config())
+    # Not in gitleaks_config(): what it holds is the scan's fingerprint, and leaving
+    # scrubscript's own copies out finds nothing a scan before it missed.
+    config.write_text(gitleaks_config() + TEMPORARY_ALLOWLIST)
 
     def run(target, n, view_text=None, decode=True):
         report = workdir / f"report-{n}.json"
@@ -1620,6 +1625,75 @@ def prune_backups():
             pass
 
 
+# A file is rewritten through a copy beside it, which a kill leaves behind. Its name ends
+# in this, which no other tool gives a file: only a name that does is ever taken for
+# scrubscript's own, kept out of every scan and restore, and removed.
+TEMPORARY_MARK = ".scrubscript-tmp"
+# tempfile's name for prefix ".<name>.": eight characters of its own alphabet, then the mark.
+TEMPORARY_NAME = re.compile(r"\..+\.[a-z0-9_]{8}" + re.escape(TEMPORARY_MARK))
+# The same, for gitleaks, which matches it against a file's whole path.
+TEMPORARY_ALLOWLIST = f"""
+# scrubscript's own temporary copies, as a scrub or restore is writing them or a kill left them.
+[[allowlists]]
+description = "scrubscript's temporary files"
+paths = ['''(?:^|/)\\.[^/]+\\.[a-z0-9_]{{8}}{re.escape(TEMPORARY_MARK)}$''']
+"""
+# A copy last written this long ago was left by a run that was killed. It must not stay
+# long: a killed restore's copy holds the restored values in plain text, and no scan reads
+# a marked copy. A run writes its copy line by line, and after the last line only seals
+# the backup and renames, so a copy not written to for an hour is dead. A copy removed
+# under a run that is still alive, as across a suspend, only fails that run's rename:
+# the original stays as it was.
+LEFTOVER_SECONDS = 3600
+
+
+def temporary_beside(path):
+    """An open file beside path, for the copy that replaces it, under a marked name."""
+    return tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=TEMPORARY_MARK,
+                                       delete=False)
+
+
+def is_temporary(path):
+    return TEMPORARY_NAME.fullmatch(Path(path).name) is not None
+
+
+# How versions before TEMPORARY_MARK named the copy of a file: nothing in it is proof.
+UNMARKED_NAME = re.compile(r"\.(.+)\.[a-z0-9_]{8}")
+
+
+def scrubbed_places():
+    """Every file in the folders scrubs rewrite files in, and the copies beside the prompt history."""
+    for top in (PROJECTS, PASTES, DEBUG, TELEMETRY, FILE_HISTORY):
+        for root, _, names in os.walk(top):
+            yield from (Path(root) / name for name in names)
+    yield from HISTORY.parent.glob(f".{HISTORY.name}.*")
+
+
+def unmarked_leftovers():
+    """Files named the way older versions named a temporary copy, beside the file it would copy."""
+    return [path for path in scrubbed_places()
+            if (named := UNMARKED_NAME.fullmatch(path.name)) and (path.parent / named.group(1)).is_file()]
+
+
+def remove_leftovers():
+    """Remove the temporary copies killed runs left beside the files scrubs rewrite.
+
+    Only a regular file of this user's whose name carries the mark, last written more
+    than LEFTOVER_SECONDS ago. A file named like the copies of older versions, without
+    the mark, could be another tool's, and is never touched: --doctor lists them.
+    """
+    now, me = time.time(), os.getuid()
+    for path in scrubbed_places():
+        if not is_temporary(path):
+            continue
+        try:
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_uid == me and now - st.st_mtime > LEFTOVER_SECONDS:
+                path.unlink()
+        except OSError:
+            continue
+
+
 def put_back(path, records):
     """Put each redacted stretch back where its line is now; (a one-line report, the records put back).
 
@@ -1633,7 +1707,7 @@ def put_back(path, records):
         wanted[record["line"]][record["occurrence"]] = record
     before, st, lock, restored = stamp(path), path.stat(), None, []
     seen = Counter()
-    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    out = temporary_beside(path)
     try:
         with out, open(path, "rb") as src:
             for line in src:
@@ -1678,7 +1752,7 @@ def session_files(transcript):
             unread.append(error.filename)
 
     for root, _, names in os.walk(transcript.with_suffix(""), onerror=note):
-        found += [path for name in names if (path := Path(root) / name).is_file()]
+        found += [path for name in names if (path := Path(root) / name).is_file() and not is_temporary(path)]
     return [transcript] + sorted(found), unread
 
 
@@ -1740,7 +1814,7 @@ def put_back_live(transcript, records, restored):
             partial = None
             try:
                 st = path.stat()
-                partial = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+                partial = temporary_beside(path)
                 with partial:
                     partial.write(new)
                 os.chmod(partial.name, st.st_mode & 0o7777)
@@ -2001,7 +2075,7 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     occurrences = Counter()
     rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
     check_json = json_layout(path)
-    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
+    out = temporary_beside(path) if apply else None
     try:
         with open(path, "rb") as src:
             try:
@@ -2111,6 +2185,8 @@ def newest_by_session():
         # <project>/<id>.jsonl, or anything under <project>/<id>/.
         parts = Path(root).relative_to(PROJECTS).parts
         for name in files:
+            if is_temporary(name):
+                continue
             if len(parts) == 1:
                 sid = name.removesuffix(".jsonl") if name.endswith(".jsonl") else None
             else:
@@ -2196,6 +2272,13 @@ def doctor():
         report("ok", f"state and hook log in {STATE.parent}")
     except OSError as e:
         report("FAIL", f"cannot write the state folder {STATE.parent}: {e}")
+
+    unmarked = unmarked_leftovers()
+    if unmarked:
+        report("WARN", f"{len(unmarked)} file(s) named like the temporary copy of the file beside them, as a scrub "
+               f"killed under an older scrubscript left one: {unmarked[0]}"
+               + (f" and {len(unmarked) - 1} more" if len(unmarked) > 1 else "")
+               + ". Scrubs read them as session files; scrubscript never removes them, so check and delete them by hand")
 
     if systemd_user():
         report("ok", f"scrubs run as systemd user units, capped at {MEMORY_MAX}")
@@ -2515,13 +2598,14 @@ def scope_prefix():
 
 
 def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None):
-    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, ids whose run failed).
+    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, the exit
+    status of each run that failed, by id).
 
     ended says the sessions are known to be over, so their runs drop the quiet period.
     tally, a folder, gets each run's list of secrets, in a file named for its place in sessions.
     """
     me = os.path.abspath(__file__)
-    unfinished, skipped, failed = set(), set(), set()
+    unfinished, skipped, failed = set(), set(), {}
     for i, sid in enumerate(sessions):
         cmd = scope + [sys.executable, me, *(["--apply"] if apply else []),
                        *(["--ended"] if ended else []), sid]
@@ -2529,7 +2613,7 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         lines = proc.stdout.splitlines()
         if proc.returncode != 0:
-            failed.add(sid)
+            failed[sid] = proc.returncode
             lines.append(f"FAILED {sid}: exit {proc.returncode}")
         for line in lines:
             if line.startswith("SKIP"):
@@ -2541,6 +2625,29 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
             if any(mark in line for mark in UNFINISHED):
                 unfinished.add(sid)
     return unfinished, skipped, failed
+
+
+def ended_by_signal(failed, capped):
+    """A line for each run a signal ended, which its exit status alone does not say.
+
+    Under systemd, a run that passes the memory cap of its scope is killed with SIGKILL,
+    and so is one killed by hand or by the kernel's own out-of-memory killer: the line
+    names the cap as the likely cause, not the certain one.
+    """
+    lines = []
+    for sid, code in sorted(failed.items()):
+        if code >= 0:
+            continue
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = "a signal"
+        line = f"the run of {sid} was ended by {name} (signal {-code})"
+        if -code == signal.SIGKILL and capped:
+            line += (f", which under systemd is most likely the memory cap on each run, SCRUBSCRIPT_MEMORY_MAX "
+                     f"({MEMORY_MAX} here): unless something else killed it, raise that and run --all again")
+        lines.append(line)
+    return lines
 
 
 def closing_count(tally, n_sessions, apply, unscanned, unread):
@@ -2610,7 +2717,9 @@ def run_all(apply, full):
         print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
               f"{len(unfinished)} left unfinished")
         print(closing_count(tally, len(changed), apply, len(sessions) - len(changed),
-                            len((skipped | failed) & set(changed))))
+                            len((skipped | set(failed)) & set(changed))))
+        for line in ended_by_signal(failed, bool(scope)):
+            print(line)
     if apply:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({
@@ -2654,6 +2763,7 @@ def sweep():
 def sweep_held():
     """sweep(), once it holds the lock."""
     prune_backups()
+    remove_leftovers()
     reason = not_redacting()
     if reason:
         print(not_redacting_message(reason), file=sys.stderr)
@@ -2809,7 +2919,7 @@ def main(argv=None):
             print(f"SKIP session {' '.join(sorted(named))}: a process still names it")
             continue
         if is_session:
-            newest = max(max(p.stat().st_mtime for p in files_under(t)), started_at(arg))
+            newest = max(max((p.stat().st_mtime for p in files_under(t)), default=0), started_at(arg))
             if time.time() - newest < quiet:
                 print(f"SKIP session {arg}: written or started in the last {quiet // 60} min; "
                       "add --ended if the session is over")
@@ -2834,8 +2944,9 @@ def main(argv=None):
             for f in findings:
                 found = Path(f["File"])
                 by_file[HISTORY if view and found.resolve() == view.resolve() else found].append(f)
-            # A file whose only findings are kept values has nothing to redact.
-            by_file = {path: found for path, found in by_file.items() if unkept(found)}
+            # A file whose only findings are kept values has nothing to redact. A gitleaks
+            # that ignores the allowlist of scrubscript's own copies still reports them.
+            by_file = {path: found for path, found in by_file.items() if unkept(found) and not is_temporary(path)}
         rewritten = []
         for path in sorted(by_file):
             is_history = path.resolve() == HISTORY.resolve()

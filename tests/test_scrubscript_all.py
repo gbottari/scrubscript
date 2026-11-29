@@ -120,3 +120,37 @@ def test_all_runs_without_a_systemd_user_manager(sandbox, session, monkeypatch):
     result = run_split("--all", "--apply")
     assert not session.leaks(session.transcript) and "without a memory cap" in result.err, \
         f"--all runs without a systemd user manager: {result}"
+
+
+def dying_scope(sandbox, how):
+    """A stand-in for the memory-capped scope each run of --all starts in: the run dies on a signal."""
+    scope = sandbox.root / "scope"
+    scope.write_text(f"#!/bin/sh\nkill -{how} $$\n")
+    scope.chmod(0o755)
+    return lambda module: setattr(module, "scope_prefix", lambda: [str(scope)])
+
+
+def test_a_run_killed_in_its_scope_is_put_down_to_the_memory_cap(sandbox, session, monkeypatch):
+    monkeypatch.setenv("SCRUBSCRIPT_QUIET_MINUTES", "0")
+    monkeypatch.setenv("SCRUBSCRIPT_MEMORY_MAX", "1G")
+    result = sandbox.run("--all", "--apply", patch=dying_scope(sandbox, "KILL"))
+    assert result.code == 1 and f"FAILED {session.sid}: exit -9" in result.output, f"the run failed: {result}"
+    assert last_line(result) == (
+        f"the run of {session.sid} was ended by SIGKILL (signal 9), which under systemd is most likely the memory "
+        "cap on each run, SCRUBSCRIPT_MEMORY_MAX (1G here): unless something else killed it, raise that and run "
+        "--all again"), f"the closing lines say what a kill by signal 9 most likely was: {result}"
+
+
+def test_a_run_ended_by_another_signal_is_named_without_a_cause(sandbox, session, monkeypatch):
+    monkeypatch.setenv("SCRUBSCRIPT_QUIET_MINUTES", "0")
+    result = sandbox.run("--all", "--apply", patch=dying_scope(sandbox, "TERM"))
+    assert last_line(result) == f"the run of {session.sid} was ended by SIGTERM (signal 15)", \
+        f"the closing lines name the signal and claim no cause: {result}"
+
+
+def test_a_kill_with_no_memory_cap_is_not_put_down_to_one(sandbox):
+    """With no systemd user manager the runs have no cap, so a SIGKILL is only named."""
+    import conftest
+    lines = conftest.scrubscript.ended_by_signal({"a": -9, "b": 1}, capped=False)
+    assert lines == ["the run of a was ended by SIGKILL (signal 9)"], \
+        f"an uncapped kill names no cap, and a plain failure no signal: {lines}"
