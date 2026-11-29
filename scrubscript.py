@@ -549,15 +549,17 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
     Inside a JSON string a double quote is stored as \\", and generic-api-key, which
     reads `NAME = "value"`, finds nothing there. So each string that holds one is decoded
     and scanned as the text it stands for, which is what a scan of that text in plain
-    would read. A finding the raw scan made already is dropped; one whose form is on no
-    raw line stays in its decoded form,
-    so it is reported as found only after decoding, as a secret only base64 holds is.
+    would read. A finding the raw scan made already is dropped, and so is one that runs
+    over a separator, since no file holds what it matched. One whose form is on no raw
+    line stays in its decoded form, so it is reported as found only after decoding.
     run(target, name, text) scans a folder, or text when given.
     """
     sources = [None] if text is not None else [p for p in files_under(targets) if not p.is_symlink()]
     views = workdir / "views"
-    # For each source, the (raw line number, depth) of each line of its view.
+    # For each source, the (raw line number, depth) of each line of its view, and the
+    # numbers of its view's separator lines.
     origin = defaultdict(list)
+    separators = defaultdict(set)
     view_text = []
 
     def view_of(lines, i, out):
@@ -571,6 +573,7 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
                     # Lines that are not neighbours in the piece must not read as neighbours.
                     if previous != k - 1:
                         origin[i].append((number, depth))
+                        separators[i].add(len(origin[i]))
                         out(VIEW_SEPARATOR)
                     origin[i].append((number, depth))
                     out(parts[k] + b"\n")
@@ -617,7 +620,12 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
             f["File"] = str(sources[i])
         else:
             i = 0
-        number, depth = origin[i][f["StartLine"] - 1]
+        # The private-key rule matches over any lines, separators too, and a match that
+        # takes one in joins text no file holds together: there is nothing to redact.
+        first = f["StartLine"]
+        if separators[i] & set(range(first, first + f["Secret"].count("\n") + 1)):
+            continue
+        number, depth = origin[i][first - 1]
         f["StartLine"] = number
         placed[(i, number)].append((f, depth))
     out = []
