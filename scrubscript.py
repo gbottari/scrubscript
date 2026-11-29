@@ -1410,6 +1410,8 @@ def stretch(was, now, line, occurrence, secrets):
 
 # The middle of a live backup's name, and its format: each record names one marker.
 LIVE, LIVE_FORMAT = "live", 3
+# The end of a backup's name while age is writing it.
+PARTIAL = ".partial"
 
 
 class Sealing:
@@ -1437,7 +1439,7 @@ class Sealing:
         self.path, self.folder = path, backup_folder()
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
         self.backup = self.folder / f"{path_key(path)}.{kind + '.' if kind else ''}{time.time_ns()}.age"
-        self.writing = self.backup.with_name(self.backup.name + ".partial")
+        self.writing = self.backup.with_name(self.backup.name + PARTIAL)
         self.errors = tempfile.TemporaryFile()
         try:
             with os.fdopen(os.open(self.writing, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
@@ -1535,8 +1537,10 @@ def prune_backups():
         for backup in folder.glob(f"{sidecar.stem}.*"):
             if backup == sidecar:
                 continue
+            # A live backup age is still writing is spared too: finish() needs it to rename.
+            named = backup.name.removesuffix(PARTIAL)
             try:
-                if backup.name.startswith(f"{sidecar.stem}.{LIVE}.") and backup.suffix == ".age" \
+                if named.startswith(f"{sidecar.stem}.{LIVE}.") and named.endswith(".age") \
                         and now - backup.stat().st_mtime < LIVE_GRACE_SECONDS:
                     waiting = True
                     continue

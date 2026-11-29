@@ -197,6 +197,22 @@ def test_a_double_quoted_generic_value_in_a_tool_record_is_replaced_and_restored
     assert path.read_text() == want, f"and a restore puts the record back byte for byte: {result}"
 
 
+def test_the_sweep_spares_a_live_backup_age_is_still_writing(sandbox, paths):
+    """A live backup is written under a .partial name until age exits; a sweep meanwhile,
+    with its transcript not yet written, leaves it for live redaction to name."""
+    sandbox.backups_on()
+    path = (paths / f"{SID}.jsonl").resolve()
+    backups = sandbox.backups_dir
+    backups.mkdir(parents=True)
+    name = hashlib.sha256(str(path).encode()).hexdigest()[:16]
+    (backups / f"{name}.path").write_text(f"{path}\n")
+    writing = backups / f"{name}.live.{time.time_ns()}.age.partial"
+    writing.write_bytes(b"age is writing this")
+    result = sandbox.run("--sweep")
+    assert writing.exists() and (backups / f"{name}.path").exists(), \
+        f"the sweep spares a live backup still being written: {sorted(p.name for p in backups.iterdir())} {result}"
+
+
 def test_the_sweep_removes_the_live_backups_of_a_transcript_that_is_gone(sandbox, paths):
     sandbox.backups_on()
     path = paths / f"{SID}.jsonl"
