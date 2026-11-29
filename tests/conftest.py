@@ -8,6 +8,7 @@ sandbox.cli(...) runs the script by path, for the few checks that are about the
 command line itself.
 """
 
+import atexit
 import hashlib
 import importlib
 import io
@@ -37,6 +38,31 @@ if SESSION_ID.search(tempfile.gettempdir()):
     tempfile.tempdir = None
 
 import scrubscript  # noqa: E402  (after the temp folder is settled)
+
+# Outside a sandbox the module is loaded with every path in an empty folder no one may
+# write to: a test that calls a function directly without loading the module under its
+# sandbox fails on a permission error instead of writing the developer's own hook log,
+# state or backups.
+QUARANTINE = Path(tempfile.mkdtemp(prefix="scrubscript-quarantine-")).resolve()
+QUARANTINED = {"CLAUDE_CONFIG_DIR": "claude", "SCRUBSCRIPT_STATE": "state/last-full-scrub.json",
+               "SCRUBSCRIPT_HOOK_LOG": "state/hooks.log", "SCRUBSCRIPT_REGISTRY": "registry",
+               "SCRUBSCRIPT_PROJECTS": "claude/projects", "XDG_CONFIG_HOME": "config", "XDG_STATE_HOME": "state"}
+QUARANTINE.chmod(0o500)
+atexit.register(lambda: (QUARANTINE.chmod(0o700), shutil.rmtree(QUARANTINE, ignore_errors=True)))
+
+
+def load_quarantined():
+    """Load scrubscript with its paths in the quarantine, leaving the environment as it was."""
+    saved = dict(os.environ)
+    os.environ.update({name: str(QUARANTINE / place) for name, place in QUARANTINED.items()})
+    try:
+        importlib.reload(scrubscript)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+load_quarantined()
 
 
 
@@ -223,7 +249,7 @@ def sandbox(tmp_path, monkeypatch):
     stop_left_behind(box.root)
     assert_backups_unreadable(box.root)
     monkeypatch.undo()
-    importlib.reload(scrubscript)
+    load_quarantined()
 
 
 def assert_backups_unreadable(root):
