@@ -11,8 +11,10 @@ command line itself.
 import hashlib
 import importlib
 import io
+import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,6 +25,8 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
+# Found before any test puts a fake gitleaks first on PATH.
+GITLEAKS = shutil.which("gitleaks")
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 # A temp folder whose path holds a session id belongs to that session as far as
@@ -217,8 +221,33 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_REGISTRY", str(box.registry))
     yield box
     stop_left_behind(box.root)
+    assert_backups_unreadable(box.root)
     monkeypatch.undo()
     importlib.reload(scrubscript)
+
+
+def assert_backups_unreadable(root):
+    """Fail the test if gitleaks finds a secret in any backups folder in the sandbox.
+
+    A backup is the only copy of what a scrub replaced, and it must be sealed: this holds
+    after every scrub any test runs, whatever the test itself checks.
+    """
+    # scrubscript's own rules, which add to gitleaks' built-in ones, and any rules file the
+    # test set up in the sandbox: a secret only those rules know must not be left readable.
+    # GITLEAKS_CONFIG is module-level, so mutation testing leaves it alone.
+    rules = [Path(os.environ.get("SCRUBSCRIPT_RULES", "")), root / "config" / "scrubscript" / "rules.toml"]
+    config = root / "backups-scan.toml"
+    config.write_text(scrubscript.GITLEAKS_CONFIG + "".join(
+        "\n" + path.read_text() for path in rules if path.is_file() and path.resolve().is_relative_to(root)))
+    for folder in root.rglob("backups"):
+        if not folder.is_dir() or not any(folder.iterdir()):
+            continue
+        report = root / "backups-scan.json"
+        subprocess.run([GITLEAKS, "dir", str(folder), "--config", str(config), "--no-banner", "--log-level", "error",
+                        "--exit-code", "0", "--report-format", "json", "--report-path", str(report)],
+                       check=True, capture_output=True)
+        found = sorted({f"{f['RuleID']} in {Path(f['File']).name}" for f in json.loads(report.read_text() or "[]")})
+        assert not found, f"every backup is unreadable: gitleaks finds {found} in {folder}"
 
 
 def stop_left_behind(root):
