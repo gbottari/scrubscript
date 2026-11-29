@@ -267,7 +267,10 @@ def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_
     parent = os.getppid()
     registry = world.sandbox.registry / f"{parent}.json"
     registry.write_text(json.dumps({"pid": parent, "sessionId": sid("22222222")}))
+    # A sweep just started, so this hook starts none to race the sweeps the test runs.
+    (world.sandbox.state.parent / "sweep-started").write_text("1")
     world.hook(world.payload("22222222", "startup"))
+    assert "sweep started" not in world.logged(), f"the hook starts no sweep of its own: {world.logged()}"
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
     (world.started / sid("66666666")).write_text(str(dead.pid))
