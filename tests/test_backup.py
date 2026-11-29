@@ -285,11 +285,17 @@ def test_setup_keeps_only_the_public_key_and_scrubs_what_ended_meanwhile(sandbox
     assert unset.backups(), "and backs each change up"
 
 
-def test_with_a_choice_made_a_session_start_shows_nothing(sandbox, world):
+@pytest.mark.parametrize("due", [True, False], ids=["a sweep starts", "no sweep due"])
+def test_with_a_choice_made_a_session_start_shows_nothing(sandbox, world, monkeypatch, due):
     sandbox.backups_on()
-    world.sweep_not_due()
+    if due:
+        monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "0")
+    else:
+        world.sweep_not_due()
     result = sandbox.run("--session-start", stdin=world.payload("22222222"))
-    assert result.output == "", f"with a choice made, a session start shows nothing: {result}"
+    assert result.out == b"", f"with a choice made, a session start shows nothing: {result}"
+    started = (sandbox.state.parent / "sweep-started").exists()
+    assert started or not due, f"and a sweep that is due is started: {sandbox.hook_log.read_text()}"
 
 
 def test_age_removed_after_setup_nothing_is_redacted_and_the_notice_says_why(sandbox, world, monkeypatch):
