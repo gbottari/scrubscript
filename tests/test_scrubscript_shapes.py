@@ -111,6 +111,22 @@ def test_a_wrapped_base64_blob_is_redacted_at_its_wrap_width_and_a_live_restore_
             f"and a live restore gives back the original bytes: {result}"
 
 
+def test_a_urlsafe_base64_blob_is_redacted_in_its_own_alphabet(sandbox, tmp_path):
+    token = fresh_token()
+    # Printable, as gitleaks wants a decoded run, and encoding to _ or - in the urlsafe
+    # alphabet, / or + in the standard one: the prefix is 63 bytes, so "ab?" and "ab>"
+    # are groups of three whose last six bits are 63 and 62. Either one alone says urlsafe.
+    for tail, shows in ((b"ab?ab>", "-_"), (b"ab>", "-"), (b"ab?", "_")):
+        payload = f"export GITHUB_TOKEN={token}\n# ".encode() + tail
+        encoded = base64.urlsafe_b64encode(payload).decode()
+        assert {c for c in "-_" if c in encoded} == set(shows)
+        now = scrub_one_record(sandbox, tmp_path, "blob " + encoded + " end")
+        blob = now[len("blob "):-len(" end")]
+        assert "+" not in blob and "/" not in blob and \
+            base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4)) == payload.replace(token.encode(), b"[redacted]"), \
+            f"a urlsafe blob is decoded and encoded again urlsafe: {now!r}"
+
+
 def test_a_key_over_line_breaks_is_redacted_in_a_plain_file_and_across_jsonl_records(sandbox, tmp_path):
     """A private key printed the way it is written runs over line breaks, so no one line
     holds the match. In a plain file the match is replaced as one piece; in JSONL each
