@@ -13,7 +13,10 @@ import sys
 
 from conftest import REPO, fresh_token
 
-LINES, LINE_BYTES = 16, 1 << 20
+# Many lines of a moderate size: what one line's record costs while it is made is several
+# times the line, more where the allocator gives nothing back, and must stay well under
+# the bound, while a backup held whole grows with the number of lines.
+LINES, LINE_BYTES = 64, 1 << 18
 
 # Runs scrubscript.py as its own command line would, then writes the process's peak
 # resident memory, in bytes, to the file named first. ru_maxrss is in kilobytes on
@@ -58,12 +61,12 @@ def test_a_scrub_holds_about_one_line_of_its_backup_and_restores_every_byte(sand
     assert code == 0 and f"would redact {2 * LINES} secret(s)" in output, f"the dry run finds every token: {output}"
     code, output, applied = peak_of(sandbox, "--apply", str(big))
     assert code == 0 and f"redacted {2 * LINES} secret(s)" in output, f"the scrub redacts every token: {output}"
-    # One line's record, as base64 and its JSON copies, is a few MB; the backup, held even
-    # once, is more than the file.
+    # One line's record, as base64 and its JSON copies, is a few times the line; the
+    # backup, held even once, is more than the file.
     assert applied - dry < LINES * LINE_BYTES // 2, \
         f"a scrub needs less than half its file more than a dry run, so it never holds its backup: " \
         f"{(applied - dry) >> 20} MB more ({dry >> 20} MB, then {applied >> 20} MB), " \
-        f"for {LINES} lines of {LINE_BYTES >> 20} MB"
+        f"for {LINES} lines of {LINE_BYTES >> 10} KB"
     kept = sorted(p.suffix for p in (sandbox.state.parent / "backups").iterdir())
     assert kept == [".age", ".path"], f"one backup, under its own name, and its sidecar: {kept}"
 
