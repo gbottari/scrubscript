@@ -76,7 +76,8 @@ def test_a_key_spread_over_a_markers_line_is_redacted_and_the_marker_stays(sandb
              "-----END " + "RSA PRIVATE KEY-----"]
     result = sandbox.run("--filter", stdin=("\n".join(lines) + "\n").encode())
     out = result.output.splitlines()
-    left = [k for k in (lines[1], lines[2], lines[4], lines[5]) if k in out]
+    # A key line counts as left inside a longer output line too.
+    left = [k for k in (lines[1], lines[2], lines[4], lines[5]) if any(k in printed for printed in out)]
     assert result.code == 0 and not left and marker in out, \
         f"a key spread over a marker's line is redacted, and the marker stays: exit {result.code}, {len(left)} lines left"
 
