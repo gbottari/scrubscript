@@ -101,6 +101,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -2596,13 +2597,14 @@ def scope_prefix():
 
 
 def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None):
-    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, ids whose run failed).
+    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, the exit
+    status of each run that failed, by id).
 
     ended says the sessions are known to be over, so their runs drop the quiet period.
     tally, a folder, gets each run's list of secrets, in a file named for its place in sessions.
     """
     me = os.path.abspath(__file__)
-    unfinished, skipped, failed = set(), set(), set()
+    unfinished, skipped, failed = set(), set(), {}
     for i, sid in enumerate(sessions):
         cmd = scope + [sys.executable, me, *(["--apply"] if apply else []),
                        *(["--ended"] if ended else []), sid]
@@ -2610,7 +2612,7 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         lines = proc.stdout.splitlines()
         if proc.returncode != 0:
-            failed.add(sid)
+            failed[sid] = proc.returncode
             lines.append(f"FAILED {sid}: exit {proc.returncode}")
         for line in lines:
             if line.startswith("SKIP"):
@@ -2622,6 +2624,29 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
             if any(mark in line for mark in UNFINISHED):
                 unfinished.add(sid)
     return unfinished, skipped, failed
+
+
+def ended_by_signal(failed, capped):
+    """A line for each run a signal ended, which its exit status alone does not say.
+
+    Under systemd, a run that passes the memory cap of its scope is killed with SIGKILL,
+    and so is one killed by hand or by the kernel's own out-of-memory killer: the line
+    names the cap as the likely cause, not the certain one.
+    """
+    lines = []
+    for sid, code in sorted(failed.items()):
+        if code >= 0:
+            continue
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = "a signal"
+        line = f"the run of {sid} was ended by {name} (signal {-code})"
+        if -code == signal.SIGKILL and capped:
+            line += (f", which under systemd is most likely the memory cap on each run, SCRUBSCRIPT_MEMORY_MAX "
+                     f"({MEMORY_MAX} here): unless something else killed it, raise that and run --all again")
+        lines.append(line)
+    return lines
 
 
 def closing_count(tally, n_sessions, apply, unscanned, unread):
@@ -2691,7 +2716,9 @@ def run_all(apply, full):
         print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
               f"{len(unfinished)} left unfinished")
         print(closing_count(tally, len(changed), apply, len(sessions) - len(changed),
-                            len((skipped | failed) & set(changed))))
+                            len((skipped | set(failed)) & set(changed))))
+        for line in ended_by_signal(failed, bool(scope)):
+            print(line)
     if apply:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({
