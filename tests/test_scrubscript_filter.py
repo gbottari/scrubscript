@@ -45,6 +45,15 @@ def test_filter_redacts_a_secret_only_base64_holds_on_a_later_line(sandbox):
         f"--filter redacts a secret only base64 holds, on a later line: {result}"
 
 
+def test_filter_fails_and_prints_nothing_when_a_secret_cannot_be_cut_cleanly(sandbox):
+    """A token that is an object key stays when a key across two strings makes the line be cut per string value."""
+    body = base64.b64encode(bytes(range(7, 70))).decode()
+    given = json.dumps({fresh_token(): 1, "a": BEGIN, "b": body + END}) + "\n"
+    result = run_split("--filter", stdin=given.encode())
+    assert result.code != 0 and result.out == "" and "could not be redacted cleanly" in result.err, \
+        f"--filter fails, and prints nothing, when a secret cannot be cut cleanly: {result}"
+
+
 def test_filter_prints_nothing_when_it_cannot_scan(sandbox, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_GITLEAKS", str(sandbox.root / "no-gitleaks"))
     result = run_split("--filter", stdin=f"token {fresh_token()}".encode())
