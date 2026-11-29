@@ -83,6 +83,7 @@ class Sandbox:
 
     def run(self, *argv, stdin=b""):
         """Run main(argv) in-process on a fresh load of scrubscript; its exit code and output."""
+        self.guard()
         saved_env, saved_argv = dict(os.environ), sys.argv
         saved = sys.stdin, sys.stdout, sys.stderr
         sink = io.BytesIO()
@@ -104,8 +105,27 @@ class Sandbox:
             os.environ.update(saved_env)
         return Result(code, sink.getvalue().decode("utf-8", "replace"))
 
+    def guard(self):
+        """Stop the test if scrubscript would find its config or state outside this sandbox.
+
+        A test that undoes the fixture's environment, as monkeypatch.undo() does, would
+        otherwise run against the developer's own sessions and state.
+        """
+        def inside(name):
+            value = os.environ.get(name)
+            return bool(value) and Path(value).resolve().is_relative_to(self.root)
+
+        needed = ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME",
+                  "SCRUBSCRIPT_STATE" if os.environ.get("SCRUBSCRIPT_STATE") else "XDG_STATE_HOME"]
+        named = [n for n in ("SCRUBSCRIPT_REGISTRY", "SCRUBSCRIPT_HOOK_LOG", "SCRUBSCRIPT_PROJECTS") if n in os.environ]
+        for name in needed + named:
+            if not inside(name):
+                pytest.fail(f"{name} is {os.environ.get(name)!r}, outside the sandbox {self.root}: "
+                            "refusing to run scrubscript", pytrace=False)
+
     def cli(self, *argv, stdin=b""):
         """Run scrubscript.py by path in a process of its own."""
+        self.guard()
         proc = subprocess.run([sys.executable, str(REPO / "scrubscript.py"), *argv], input=stdin,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return Result(proc.returncode, proc.stdout.decode("utf-8", "replace"))
