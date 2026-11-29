@@ -35,7 +35,8 @@ Each secret gitleaks reports is replaced everywhere it occurs in that file. File
 line by line, so memory peaks at the longest line. In JSON and JSONL every edited
 line must still parse: a match that would split an escape or that runs across
 strings is cut per string value instead, and a secret gitleaks found only inside
-base64 is redacted in the decoded blob, which is then encoded again. A match that
+base64 is redacted in the decoded blob, which is then encoded again; one found only
+after percent-decoding is replaced where the line stores it encoded. A match that
 runs over line breaks, such as a private key printed the way it is written, is
 replaced as one piece in plain text and cut record by record in JSONL. --apply rescans
 what it rewrote, since removing one secret can expose another gitleaks did not
@@ -1005,6 +1006,42 @@ def redact_base64(line, secrets):
     return BASE64_RUN.sub(recode, line), done
 
 
+def percent_encoded(secret):
+    """A pattern for the secret as a URL stores it: each byte as itself or as %XX, in either case."""
+    def byte_form(byte):
+        hex_digits = b"".join(b"[%s%s]" % (c.upper(), c.lower()) if c.isalpha() else c
+                              for c in (bytes([d]) for d in b"%02X" % byte))
+        return b"(?:%s|%%%s)" % (re.escape(bytes([byte])), hex_digits)
+    return re.compile(b"".join(byte_form(byte) for byte in secret))
+
+
+def redact_percent(line, secrets, check_json):
+    """(new line, secrets redacted) for secrets gitleaks found only by percent-decoding.
+
+    Each stretch of the line that decodes to a secret is replaced whole, as the line
+    stores it, and the rest of the line is left as it was. In JSON a replace that would
+    not parse is cut per string value instead, as redact_line cuts one.
+    """
+    if b"%" not in line:
+        return line, set()
+    patterns = {secret: percent_encoded(secret) for secret in secrets}
+    patterns = {secret: pattern for secret, pattern in patterns.items() if pattern.search(line)}
+    merged = []
+    for a, b in sorted(m.span() for pattern in patterns.values() for m in pattern.finditer(line)):
+        if merged and a < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    if not merged:
+        return line, set()
+    new = line
+    for a, b in reversed(merged):
+        new = new[:a] + replacement(line[a:b]) + new[b:]
+    if check_json is DOCUMENT or (check_json and not parses(new)):
+        new = cut_spans(line, merged)
+    return new, {secret for secret, pattern in patterns.items() if not pattern.search(new)}
+
+
 def history_view(sessions, folder):
     """(a copy of the prompt history holding only these sessions' prompts, the pastes they name).
 
@@ -1143,6 +1180,10 @@ def redacted(lines, findings, check_json):
             encoded = [s for s in by_line.get(number, ()) if s not in present]
             if new is not None and encoded:
                 new, done = redact_base64(new, encoded)
+                present = present + sorted(done)
+                encoded = [s for s in encoded if s not in done]
+            if new is not None and encoded:
+                new, done = redact_percent(new, encoded, as_json)
                 present = present + sorted(done)
             if new is None or left_in(new, present, kept) or \
                     (as_json and as_json is not DOCUMENT and new.strip() and not parses(new)):
@@ -1954,9 +1995,10 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
 
-# Raise it with any change that lets the scan find what it missed before, such as reading
-# JSON strings decoded: a session recorded as scrubbed was only read the earlier way.
-SCAN_VERSION = 2
+# Raise it with any change that lets the scan find or redact what it missed before, such as
+# reading JSON strings decoded or redacting a percent-encoded secret: a session recorded as
+# scrubbed was only read the earlier way.
+SCAN_VERSION = 3
 
 
 def fingerprint():

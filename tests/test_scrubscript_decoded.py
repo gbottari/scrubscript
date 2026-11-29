@@ -6,9 +6,11 @@ at run time, for the reason the tokens are.
 
 import json
 import os
+import urllib.parse
 
+import conftest
 import pytest
-from conftest import session_id
+from conftest import fresh_token, session_id
 from scrubscript_support import BEGIN, END, OLD, key_lines
 
 DASHES = "-" * 5
@@ -98,3 +100,71 @@ def test_a_key_after_its_begin_marker_is_named_on_the_same_line_is_redacted(sand
     path.write_text(json.dumps(tool_record(text)) + "\n")
     sandbox.run("--apply", str(path))
     assert not any(part in path.read_text() for part in body), "a key is redacted after its marker is named"
+
+
+def generic_value():
+    """A value generic-api-key reads as a key, with a slash, which a URL stores as %2F."""
+    # Letters and digits by turns, so no stopword such as "info" makes the rule pass over it.
+    pick = os.urandom(48)
+    value = "".join("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"[pick[i] % 49] + "23456789"[pick[i + 1] % 8]
+                    for i in range(0, 48, 2))
+    return value[:40] + "/" + value[40:]
+
+
+def percent_cases():
+    """(line, the stretch of it that holds a secret, percent-encoded): hex digits in upper
+    and in lower case, a value only partly encoded, and a token wholly encoded."""
+    upper, lower, partly = generic_value(), generic_value(), generic_value()
+    token = fresh_token()
+    cases = []
+    q = urllib.parse.quote('api_key = "' + upper + '"', safe="")
+    cases.append(("open https://x.test/login?next=" + q + "&lang=en", urllib.parse.quote(upper, safe="")))
+    q = urllib.parse.quote('api_key = "' + lower + '"', safe="").lower()
+    cases.append(("open https://x.test/login?next=" + q + "&lang=en", urllib.parse.quote(lower, safe="").lower()))
+    stored = partly[:10] + urllib.parse.quote(partly[10:], safe="")
+    cases.append(("api_key: " + stored + " (from the redirect)", stored))
+    stored = "".join("%%%02X" % ord(c) for c in token)
+    cases.append(("u=" + stored + "&v=2", stored))
+    return cases
+
+
+def test_a_percent_encoded_secret_is_redacted_where_the_line_stores_it_and_restored(sandbox, tmp_path):
+    """In plain text and in JSON strings of a transcript, only the encoded stretch is
+    replaced, every line still parses, and a restore gives back the original bytes."""
+    key = sandbox.backups_on()
+    cases = percent_cases()
+    plain, jsonl = tmp_path / "urls.txt", tmp_path / "t.jsonl"
+    plain.write_text("".join(line + "\n" for line, _ in cases))
+    jsonl.write_text("".join(json.dumps(tool_record(line)) + "\n" for line, _ in cases))
+    was = {path: path.read_bytes() for path in (plain, jsonl)}
+    result = sandbox.run("--apply", str(plain), str(jsonl))
+    message = f"a percent-encoded secret is redacted where the line stores it: {result}"
+    assert result.code == 0 and result.output.count("redacted 4 secret(s)") == 2, message
+    assert "found only after decoding" not in result.output, message
+    expected = [line.replace(stored, "[redacted]") for line, stored in cases]
+    assert plain.read_text().splitlines() == expected, message
+    assert [json.loads(line) for line in jsonl.read_text().splitlines()] == [tool_record(e) for e in expected], message
+    again = sandbox.run(str(plain), str(jsonl))
+    assert again.output == "no secrets found\n", f"and nothing is found after: {again}"
+
+    restored = sandbox.run("--restore", "--identity", str(key), str(plain), str(jsonl))
+    assert restored.code == 0 and all(path.read_bytes() == was[path] for path in was), \
+        f"a restore gives back the original bytes: {restored}"
+
+
+def test_a_percent_encoded_secret_is_redacted_by_the_filter(sandbox):
+    cases = percent_cases()
+    for text in ["".join(line + "\n" for line, _ in cases),
+                 "".join(json.dumps(tool_record(line)) + "\n" for line, _ in cases)]:
+        expected = text
+        for _, stored in cases:
+            expected = expected.replace(stored, "[redacted]")
+        result = sandbox.run("--filter", stdin=text.encode())
+        assert result.code == 0 and result.out.decode() == expected, f"--filter redacts it where it stands: {result}"
+
+
+def test_a_percent_encoded_secret_that_ends_inside_a_json_escape_is_cut_so_the_line_parses():
+    """A replace of the stretch alone would leave the backslash of \\" without its quote."""
+    line = json.dumps({"m": "see a%2Fbcdefgh\" here"}).encode()
+    new, done = conftest.scrubscript.redact_percent(line, [b"a/bcdefgh\\"], True)
+    assert done == {b"a/bcdefgh\\"} and json.loads(new) == {"m": "see [redacted] here"}, new
