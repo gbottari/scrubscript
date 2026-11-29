@@ -210,6 +210,19 @@ def test_lines_that_no_longer_hold_a_reported_match_are_left_alone():
         "lines that no longer hold a reported match are left alone"
 
 
+def test_a_cut_is_widened_so_no_json_escape_is_split():
+    """A cut from the n of one \\n to the backslash of the next takes both escapes whole."""
+    scrubscript = conftest.scrubscript
+    line = b'{"m": "ab\\ncd\\nef"}'
+    first_n, second_backslash = line.index(b"n", line.index(b"\\")), line.rindex(b"\\")
+    assert scrubscript.cut_spans(line, [(first_n, second_backslash + 1)]) == b'{"m": "ab[redacted]ef"}'
+    escaped_at = scrubscript.escaped_at
+    cases = [(b"a\\nb", 2, True), (b"a\\\\nb", 3, False), (b"\\\\\\n", 3, True), (b"\\n", 0, False),
+             (b"a]nb", 2, False), (b"abnb", 2, False)]
+    assert [escaped_at(text, i) for text, i, _ in cases] == [want for _, _, want in cases], \
+        "escaped_at counts the backslashes right before the byte"
+
+
 def record(text):
     return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
 
