@@ -311,6 +311,21 @@ def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_
         f"the next sweep comes back to the sessions it left, and drops old start notes: {again}"
 
 
+def test_a_session_a_process_names_is_kept_for_the_next_sweep(world, no_manager, holder):
+    """Too old for the next sweep to find by its time, it is found by the sweep's record."""
+    world.session("88888888", 120)
+    proc = holder(sid("88888888"))
+    first = world.sandbox.run("--sweep")
+    records = list(world.sandbox.state.parent.glob("sweep-*.json"))
+    assert world.leaks("88888888") and len(records) == 1 \
+        and json.loads(records[0].read_text())["rescan"] == [sid("88888888")], \
+        f"a sweep keeps a session a process names for the next sweep: {first}"
+    proc.kill()
+    proc.wait()
+    again = world.sandbox.run("--sweep")
+    assert not world.leaks("88888888"), f"and the next sweep redacts it: {again}"
+
+
 def test_a_second_sweep_leaves_at_once_and_the_one_after_it_does_the_work(world, no_manager, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_QUIET_MINUTES", "0")
     world.session("55555555", 0)
