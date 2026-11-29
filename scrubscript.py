@@ -2509,9 +2509,17 @@ def sweep():
     STATE.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(STATE.parent / "sweep.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return 0
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        return sweep_held()
+    finally:
+        os.close(lock)  # and with it the lock, which a caller that goes on would keep
+
+
+def sweep_held():
+    """sweep(), once it holds the lock."""
     prune_backups()
     reason = not_redacting()
     if reason:
