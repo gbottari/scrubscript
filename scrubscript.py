@@ -35,7 +35,8 @@ Each secret gitleaks reports is replaced everywhere it occurs in that file. File
 line by line, so memory peaks at the longest line. In JSON and JSONL every edited
 line must still parse: a match that would split an escape or that runs across
 strings is cut per string value instead, and a secret gitleaks found only inside
-base64 is redacted in the decoded blob, which is then encoded again. A match that
+base64 is redacted in the decoded blob, which is then encoded again; one found only
+after percent-decoding is replaced where the line stores it encoded. A match that
 runs over line breaks, such as a private key printed the way it is written, is
 replaced as one piece in plain text and cut record by record in JSONL. --apply rescans
 what it rewrote, since removing one secret can expose another gitleaks did not
@@ -549,15 +550,17 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
     Inside a JSON string a double quote is stored as \\", and generic-api-key, which
     reads `NAME = "value"`, finds nothing there. So each string that holds one is decoded
     and scanned as the text it stands for, which is what a scan of that text in plain
-    would read. A finding the raw scan made already is dropped; one whose form is on no
-    raw line stays in its decoded form,
-    so it is reported as found only after decoding, as a secret only base64 holds is.
+    would read. A finding the raw scan made already is dropped, and so is one that runs
+    over a separator, since no file holds what it matched. One whose form is on no raw
+    line stays in its decoded form, so it is reported as found only after decoding.
     run(target, name, text) scans a folder, or text when given.
     """
     sources = [None] if text is not None else [p for p in files_under(targets) if not p.is_symlink()]
     views = workdir / "views"
-    # For each source, the (raw line number, depth) of each line of its view.
+    # For each source, the (raw line number, depth) of each line of its view, and the
+    # numbers of its view's separator lines.
     origin = defaultdict(list)
+    separators = defaultdict(set)
     view_text = []
 
     def view_of(lines, i, out):
@@ -571,6 +574,7 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
                     # Lines that are not neighbours in the piece must not read as neighbours.
                     if previous != k - 1:
                         origin[i].append((number, depth))
+                        separators[i].add(len(origin[i]))
                         out(VIEW_SEPARATOR)
                     origin[i].append((number, depth))
                     out(parts[k] + b"\n")
@@ -617,7 +621,12 @@ def unescaped_findings(targets, workdir, text, raw_findings, run):
             f["File"] = str(sources[i])
         else:
             i = 0
-        number, depth = origin[i][f["StartLine"] - 1]
+        # The private-key rule matches over any lines, separators too, and a match that
+        # takes one in joins text no file holds together: there is nothing to redact.
+        first = f["StartLine"]
+        if separators[i] & set(range(first, first + f["Secret"].count("\n") + 1)):
+            continue
+        number, depth = origin[i][first - 1]
         f["StartLine"] = number
         placed[(i, number)].append((f, depth))
     out = []
@@ -997,6 +1006,42 @@ def redact_base64(line, secrets):
     return BASE64_RUN.sub(recode, line), done
 
 
+def percent_encoded(secret):
+    """A pattern for the secret as a URL stores it: each byte as itself or as %XX, in either case."""
+    def byte_form(byte):
+        hex_digits = b"".join(b"[%s%s]" % (c.upper(), c.lower()) if c.isalpha() else c
+                              for c in (bytes([d]) for d in b"%02X" % byte))
+        return b"(?:%s|%%%s)" % (re.escape(bytes([byte])), hex_digits)
+    return re.compile(b"".join(byte_form(byte) for byte in secret))
+
+
+def redact_percent(line, secrets, check_json):
+    """(new line, secrets redacted) for secrets gitleaks found only by percent-decoding.
+
+    Each stretch of the line that decodes to a secret is replaced whole, as the line
+    stores it, and the rest of the line is left as it was. In JSON a replace that would
+    not parse is cut per string value instead, as redact_line cuts one.
+    """
+    if b"%" not in line:
+        return line, set()
+    patterns = {secret: percent_encoded(secret) for secret in secrets}
+    patterns = {secret: pattern for secret, pattern in patterns.items() if pattern.search(line)}
+    merged = []
+    for a, b in sorted(m.span() for pattern in patterns.values() for m in pattern.finditer(line)):
+        if merged and a < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    if not merged:
+        return line, set()
+    new = line
+    for a, b in reversed(merged):
+        new = new[:a] + replacement(line[a:b]) + new[b:]
+    if check_json is DOCUMENT or (check_json and not parses(new)):
+        new = cut_spans(line, merged)
+    return new, {secret for secret, pattern in patterns.items() if not pattern.search(new)}
+
+
 def history_view(sessions, folder):
     """(a copy of the prompt history holding only these sessions' prompts, the pastes they name).
 
@@ -1135,6 +1180,10 @@ def redacted(lines, findings, check_json):
             encoded = [s for s in by_line.get(number, ()) if s not in present]
             if new is not None and encoded:
                 new, done = redact_base64(new, encoded)
+                present = present + sorted(done)
+                encoded = [s for s in encoded if s not in done]
+            if new is not None and encoded:
+                new, done = redact_percent(new, encoded, as_json)
                 present = present + sorted(done)
             if new is None or left_in(new, present, kept) or \
                     (as_json and as_json is not DOCUMENT and new.strip() and not parses(new)):
@@ -1408,54 +1457,115 @@ def stretch(was, now, line, occurrence, secrets):
             "secrets": [{"rule": rule, "value": base64.b64encode(value).decode()} for rule, value in secrets]}
 
 
-def keep_changes(path, changes):
-    """Encrypt what puts each changed line back, before the rewrite; returns the backup."""
-    return seal(path, changes)
-
-
 # The middle of a live backup's name, and its format: each record names one marker.
 LIVE, LIVE_FORMAT = "live", 3
+# The end of a backup's name while age is writing it.
+PARTIAL = ".partial"
 
 
-def seal(path, changes, kind=None):
-    """Encrypt these records, filed with one file; returns the backup.
+class Sealing:
+    """A backup filed with one file, its records encrypted as they are added.
 
     The backup is encrypted to the public key in the recipients file, so this machine
-    can write it and only the holder of the secret key can read it. The records reach
-    age on its standard input: no readable copy of them touches the disk. A sidecar
-    beside the backups names the file, so the sweep can tell when it is gone without
-    opening one, and removes the file's backups of either kind with it.
+    can write it and only the holder of the secret key can read it. Each record goes to
+    age's standard input as it is added: no readable copy of the records touches the
+    disk, and none is held here, so a scrub holds one line's record at a time however
+    much its backup keeps. age writes beside the backup's name, under a name no restore
+    or sweep reads as a backup, and only finish() gives the backup its name, once age
+    has exited 0; every other way out must call abandon(), which stops age and removes
+    what it wrote, and which does nothing after finish(). A sidecar beside the backups
+    names the file, so the sweep can tell when it is gone without opening one, and
+    removes the file's backups of either kind with it.
     """
-    recipient = backup_target()
-    binary = age()
-    if not binary:
-        raise OSError("age is not installed, and it encrypts the backup")
-    if not recipient:
-        raise OSError("backups are not set up")
-    folder = backup_folder()
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    name = path_key(path)
-    backup = folder / f"{name}.{kind + '.' if kind else ''}{time.time_ns()}.age"
-    records = [{"path": str(path.resolve()), "format": LIVE_FORMAT if kind == LIVE else BACKUP_FORMAT,
-                **({"kind": kind} if kind else {})}] + changes
-    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as dst:
-        run = subprocess.run([binary, "-R", recipient], input="".join(json.dumps(r) + "\n" for r in records).encode(),
-                             stdout=dst, stderr=subprocess.PIPE)
-    if run.returncode != 0:
-        backup.unlink()
-        raise OSError(f"age: {run.stderr.decode(errors='replace').strip()}")
-    sidecar = folder / f"{name}.path"
+
+    def __init__(self, path, kind=None):
+        recipient = backup_target()
+        binary = age()
+        if not binary:
+            raise OSError("age is not installed, and it encrypts the backup")
+        if not recipient:
+            raise OSError("backups are not set up")
+        self.path, self.folder = path, backup_folder()
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        self.backup = self.folder / f"{path_key(path)}.{kind + '.' if kind else ''}{time.time_ns()}.age"
+        self.writing = self.backup.with_name(self.backup.name + PARTIAL)
+        self.errors = tempfile.TemporaryFile()
+        try:
+            with os.fdopen(os.open(self.writing, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
+                self.age = subprocess.Popen([binary, "-R", recipient], stdin=subprocess.PIPE, stdout=dst,
+                                            stderr=self.errors)
+        except BaseException:
+            self.writing.unlink(missing_ok=True)
+            self.errors.close()
+            raise
+        try:
+            self.add({"path": str(path.resolve()), "format": LIVE_FORMAT if kind == LIVE else BACKUP_FORMAT,
+                      **({"kind": kind} if kind else {})})
+        except BaseException:
+            self.abandon()
+            raise
+
+    def add(self, record):
+        try:
+            self.age.stdin.write(json.dumps(record).encode())
+            self.age.stdin.write(b"\n")
+        except BrokenPipeError:
+            raise self.failure() from None
+
+    def failure(self):
+        """age's own account of why it stopped, once it has exited."""
+        self.age.wait()
+        self.errors.seek(0)
+        return OSError(f"age: {self.errors.read().decode(errors='replace').strip()}")
+
+    def finish(self):
+        """Wait for age to seal what was added; returns the backup, under its name."""
+        try:
+            self.age.stdin.close()
+        except BrokenPipeError:
+            pass
+        if self.age.wait() != 0:
+            raise self.failure()
+        os.replace(self.writing, self.backup)
+        self.errors.close()
+        sidecar = self.folder / f"{path_key(self.path)}.path"
+        try:
+            with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as named:
+                named.write(str(self.path.resolve()) + "\n")
+        except FileExistsError:
+            pass
+        return self.backup
+
+    def abandon(self):
+        if self.age.poll() is None:
+            self.age.kill()
+        self.age.wait()
+        with contextlib.suppress(BrokenPipeError):
+            self.age.stdin.close()
+        self.errors.close()
+        self.writing.unlink(missing_ok=True)
+
+
+def seal(path, records, kind=None):
+    """Encrypt these records, filed with one file; returns the backup."""
+    sealing = Sealing(path, kind)
     try:
-        with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as named:
-            named.write(str(path.resolve()) + "\n")
-    except FileExistsError:
-        pass
-    return backup
+        for record in records:
+            sealing.add(record)
+        return sealing.finish()
+    except BaseException:
+        sealing.abandon()
+        raise
 
 
 # Backups made before sidecars name nothing, cannot be read, and expired after this long.
 OLD_BACKUP_SECONDS = 14 * 86400
+
+# A backup still named .partial this long after age last wrote to it was left by a scrub
+# that was killed: the file is made when the scrub reaches its first changed line, and a
+# scrub of a 589 MB transcript took minutes, so a day is far past any scrub still
+# writing, and a stale one kept that long costs nothing.
+PARTIAL_SECONDS = 86400
 
 
 # How long a live backup waits for its transcript to appear. The file is made seconds
@@ -1469,7 +1579,8 @@ def prune_backups():
     A live backup is filed before Claude Code has written its transcript, so one younger
     than LIVE_GRACE_SECONDS stays, with its sidecar, while the file is missing. A backup
     in the older format has no sidecar and is not read any more, so it is removed once
-    it is as old as that format kept a backup.
+    it is as old as that format kept a backup. A backup a killed scrub left half
+    written, under its .partial name, is removed once no scrub can still be writing it.
     """
     folder, now = backup_folder(), time.time()
     for sidecar in folder.glob("*.path"):
@@ -1482,8 +1593,10 @@ def prune_backups():
         for backup in folder.glob(f"{sidecar.stem}.*"):
             if backup == sidecar:
                 continue
+            # A live backup age is still writing is spared too: finish() needs it to rename.
+            named = backup.name.removesuffix(PARTIAL)
             try:
-                if backup.name.startswith(f"{sidecar.stem}.{LIVE}.") and backup.suffix == ".age" \
+                if named.startswith(f"{sidecar.stem}.{LIVE}.") and named.endswith(".age") \
                         and now - backup.stat().st_mtime < LIVE_GRACE_SECONDS:
                     waiting = True
                     continue
@@ -1497,6 +1610,12 @@ def prune_backups():
             if not (folder / f"{backup.name.split('.')[0]}.path").exists() \
                     and now - backup.stat().st_mtime > OLD_BACKUP_SECONDS:
                 backup.unlink()
+        except OSError:
+            pass
+    for writing in folder.glob(f"*.age{PARTIAL}"):
+        try:
+            if now - writing.stat().st_mtime > PARTIAL_SECONDS:
+                writing.unlink()
         except OSError:
             pass
 
@@ -1878,8 +1997,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     elif stamp(path) != scanned_stamp:
         return f"SKIP {path}: changed since the scan ({summary})"
 
-    seen, kept, lock = set(), None, None
-    changes, occurrences = [], Counter()
+    seen, kept, lock, sealing = set(), None, None, None
+    occurrences = Counter()
     rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
     check_json = json_layout(path)
     out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
@@ -1892,8 +2011,16 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
                         out.write(new)
                         digest = hashlib.sha256(new).hexdigest()
                         if new != held:
-                            changes.append(stretch(held, new, digest, occurrences[digest],
-                                                   [(rule_of.get(s, "?"), s) for s in present]))
+                            record = stretch(held, new, digest, occurrences[digest],
+                                             [(rule_of.get(s, "?"), s) for s in present])
+                            # Sealed as it is made, so the backup is never held whole.
+                            try:
+                                sealing = sealing or Sealing(path)
+                                sealing.add(record)
+                            except OSError as error:
+                                out.close()
+                                os.unlink(out.name)
+                                return f"SKIP {path}: its original could not be kept ({error.strerror or error})"
                         occurrences[digest] += 1
             except Unclean:
                 if out:
@@ -1914,7 +2041,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             else:
                 st = path.stat()
                 try:
-                    kept = keep_changes(path, changes)
+                    sealing = sealing or Sealing(path)
+                    kept = sealing.finish()
                 except OSError as error:
                     os.unlink(out.name)
                     return f"SKIP {path}: its original could not be kept ({error.strerror or error})"
@@ -1927,6 +2055,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             os.unlink(out.name)
         raise
     finally:
+        # A scrub that skips the file, or fails, leaves no backup and no age running.
+        if sealing:
+            sealing.abandon()
         if lock:
             os.rmdir(lock)
 
@@ -1947,7 +2078,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
 
 
 # Raise it with any change that lets the scan find what it missed before, such as reading
-# JSON strings decoded: a session recorded as scrubbed was only read the earlier way.
+# JSON strings decoded: a session recorded as scrubbed was only read the earlier way. A
+# change that redacts what a scan already found and left needs none: --all rescans every
+# session it left unfinished.
 SCAN_VERSION = 2
 
 
