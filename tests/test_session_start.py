@@ -251,13 +251,14 @@ def test_the_sweep_is_due_for_one_of_many_hooks_at_once(sandbox, monkeypatch):
     assert not scrubscript.sweep_is_due(), "and none finds it due again inside the interval"
 
 
-def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_manager):
+def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_manager, claude_process):
     """Which sessions a sweep scrubs, and the next sweep coming back to the ones it left.
 
     Session 1 ended two hours ago with no hook run. Session 2 was written a minute ago by
     a process that is still there. Session 3 is as old as session 1 and was resumed just
     now. Session 4 ended before the day the first sweep looks back over. Session 6 was
-    written a minute ago, and its process is gone.
+    written a minute ago, and its process is gone. Asking whether session 2's process is
+    still there must not signal it: that process is the user's Claude Code.
     """
     for prefix, minutes in (("11111111", 120), ("22222222", 1), ("33333333", 120), ("44444444", 4320),
                             ("66666666", 1)):
@@ -280,6 +281,8 @@ def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_
     assert not world.leaks("11111111") and '"token [redacted]"' in world.file("11111111").read_text(), \
         f"the sweep scrubs a session that ended with no hook run: {result}"
     assert world.leaks("22222222"), "a session written a minute ago is left alone"
+    assert os.waitpid(claude_process, os.WNOHANG) == (0, 0), \
+        "the sweep leaves the Claude Code process it asked about running"
     assert not world.leaks("66666666"), "a session whose process is gone is scrubbed at once, however recent"
     assert world.leaks("33333333"), "an old session resumed a moment ago is left alone"
     assert world.leaks("44444444"), "the first sweep looks back a day, not further"
