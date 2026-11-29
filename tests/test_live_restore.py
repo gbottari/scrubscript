@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 
@@ -84,6 +85,24 @@ def test_a_restore_that_fails_on_its_second_file_reports_it_with_the_first_put_b
     assert not list(box.project.rglob(".long.txt.*")), "a failed write leaves no temporary copy of the file"
     result = box.run("--sweep")
     assert token not in transcript.read_text(), f"the next sweep redacts the file put back: {result}"
+
+
+def test_a_restored_transcript_keeps_its_mode(box):
+    # One scrub backup and one live backup, so both ways of writing the file back are used.
+    sid, transcript = box.session(34)
+    marked = fresh_token()
+    store(transcript, live(transcript, f"export GITHUB_TOKEN={marked} and the rest of the line\n"))
+    scrubbed = fresh_token()
+    with open(transcript, "a") as f:
+        f.write(json.dumps({"m": f"token {scrubbed}"}) + "\n")
+    transcript.chmod(0o600)
+    box.run("--apply", "--ended", sid)
+    assert scrubbed not in transcript.read_text(), "the scrub redacts the transcript"
+    result = restore(box, transcript)
+    assert marked in transcript.read_text() and scrubbed in transcript.read_text(), \
+        f"both backups are put back: {result}"
+    assert stat.S_IMODE(transcript.stat().st_mode) == 0o600, \
+        f"a restored transcript keeps its mode: {oct(transcript.stat().st_mode)}"
 
 
 def test_a_multi_line_key_comes_back_with_every_line_parsing_and_a_later_scrub_redacts_it(box):
