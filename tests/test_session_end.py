@@ -267,12 +267,13 @@ def test_hook_processes_racing_the_move_lose_no_line(sandbox, monkeypatch):
     fill(big, "first")
     holder = os.open(big, os.O_WRONLY | os.O_APPEND)
     fcntl.flock(holder, fcntl.LOCK_EX)
-    hooks = [subprocess.Popen([sys.executable, str(REPO / "scrubscript.py"), "--session-end"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-             for _ in range(20)]
-    for hook in hooks:
-        hook.stdin.write(b"{}")
-        hook.stdin.close()
+    payload = sandbox.root / "payload.json"
+    payload.write_text("{}")
+    hooks = []
+    for _ in range(20):
+        with open(payload, "rb") as stdin:
+            hooks.append(subprocess.Popen([sys.executable, str(REPO / "scrubscript.py"), "--session-end"],
+                                          stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
     if Path("/proc/locks").exists():
         wait_until(lambda: blocked_on(big) == 20, "every hook to wait at the lock", seconds=30)
     else:
