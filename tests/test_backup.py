@@ -10,12 +10,15 @@ and scrubs what ended before it ran. A set-up install whose age is gone redacts 
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import time
 
 import pytest
 
+import conftest
 from conftest import REPO, at_terminal, fresh_token, session_id
 
 ID = {name: session_id(name) for name in ("11111111", "22222222", "33333333", "44444444",
@@ -185,6 +188,10 @@ def test_setup_refuses_without_a_terminal(sandbox):
     # The refusal carries the whole command, so whoever asked an agent for it has one line to paste.
     assert f"{REPO}/scrubscript.py --setup" in result.output, \
         f"a refused --setup prints the command to run in a terminal: {result}"
+    assert result.err == ("scrubscript: run --setup yourself, in a terminal and outside Claude Code: the recovery "
+                          "code it shows would otherwise be written to a session's transcript and sent to the model. "
+                          f"The command to run there:\n  python3 {shlex.quote(str(REPO / 'scrubscript.py'))} --setup\n"), \
+        f"a refused --setup says why: {result}"
 
 
 def test_setup_refuses_inside_claude_code(sandbox, monkeypatch):
@@ -285,7 +292,141 @@ def test_setup_keeps_only_the_public_key_and_scrubs_what_ended_meanwhile(sandbox
     assert unset.backups(), "and backs each change up"
 
 
-@pytest.mark.parametrize("due", [True, False], ids=["a sweep starts", "no sweep due"])
+# What --setup shows, from the alternate screen to leaving it, around the recovery code.
+SCREEN = ("\x1b[?1049h\x1b[H"
+          "This is your scrubscript recovery code. It is shown this once and kept nowhere on this machine:\n\n"
+          "    {code}\n\n"
+          "Save it now, in a password manager. It is the only way to open a backup: --restore asks for it.\n"
+          "Never paste it into a Claude Code session, where it would be written to the transcript.\n"
+          "This screen is cleared when you press Enter.\n"
+          "\nPress Enter once the code is saved. "
+          "\x1b[?1049l")
+RECIPIENTS_HEADER = ("# The public key scrubscript encrypts its backups to. Its secret half is the\n"
+                     "# recovery code --setup showed once; it is kept nowhere on this machine.\n")
+AGAIN = ("Backups made before this keep needing the recovery code you had then; the new one opens "
+         "the backups made from now on.\n")
+
+
+def at_own_terminal(module):
+    """Run as if at a terminal of the user's own: the in-process twin of at_terminal."""
+    module.at_own_terminal = lambda: True
+
+
+def setup_here(sandbox):
+    """Run --setup in-process at a stand-in terminal, pressing Enter at its prompt."""
+    return sandbox.run("--setup", stdin=b"\n", patch=at_own_terminal)
+
+
+def age_folder(sandbox, keygen=None):
+    """A folder holding an age that runs the real one and, if given, an age-keygen script; its age."""
+    folder = sandbox.root / "age-bin"
+    folder.mkdir()
+    age = folder / "age"
+    age.write_text(f'#!/bin/sh\nexec "{shutil.which("age")}" "$@"\n')
+    age.chmod(0o755)
+    if keygen:
+        (folder / "age-keygen").write_text(keygen.replace("REAL", shutil.which("age-keygen")))
+        (folder / "age-keygen").chmod(0o755)
+    return age
+
+
+@pytest.mark.parametrize("before", ["fresh", "no-backups", "set up"])
+def test_setup_in_process_shows_the_code_once_keeps_the_public_key_and_scrubs_what_ended_meanwhile(
+        sandbox, unset, before):
+    """The twin of the terminal test above, run in-process so mutation testing sees it.
+
+    A fresh install has no config folder and no no-backups mark, and a set-up one is
+    told its old code still opens its old backups.
+    """
+    if before == "fresh":
+        shutil.rmtree(sandbox.config.parent)
+    elif before == "no-backups":
+        (sandbox.config / "no-backups").touch()
+    else:
+        sandbox.backups_on()
+    waiting = unset.state / "waiting-since"
+    if before != "set up":
+        sandbox.run("--session-start", stdin=unset.payload("22222222"))
+        then = time.time() - 5 * 86400
+        os.utime(waiting, (then, then))
+    unset.session("44444444", 5 * 1440 + 720)
+
+    result = setup_here(sandbox)
+    shown = re.findall(r"AGE-SECRET-KEY-1[0-9A-Z]+", result.output)
+    assert result.code == 0 and len(shown) == 1, f"setup exits 0 and shows one recovery code: {result}"
+    code = shown[0]
+    caught_up = "Scrubbing the sessions that ended in the meantime...\n"
+    said = (SCREEN.format(code=code) + "Backups are on: every redaction can be undone with the recovery code "
+            "you saved.\n" + (AGAIN if before == "set up" else "") + caught_up)
+    assert result.out.decode().startswith(said), f"setup shows the code on its own screen, then catches up: {result}"
+    assert result.out.count(code.encode()) == 1, "the recovery code is shown once"
+    recipient = subprocess.run(["age-keygen", "-y"], input=code + "\n", capture_output=True, text=True).stdout
+    assert recipient.startswith("age1") and unset.recipients.read_text() == RECIPIENTS_HEADER + recipient, \
+        f"setup keeps the public half of the code it showed, and nothing else: {unset.recipients.read_text()}"
+    assert not (sandbox.config / "no-backups").exists(), "setup leaves no no-backups mark"
+    for path in sandbox.root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert code.encode() not in path.read_bytes(), f"the recovery code is in no file: {path}"
+    if before != "set up":
+        assert not unset.leaks("11111111") and not unset.leaks("44444444") and not waiting.exists(), \
+            f"the catch-up scrubs what ended since the wait began, and clears its mark: {result}"
+        assert re.search(r"sweep: 2 session\(s\) scanned, 0 failed", result.output), \
+            f"the catch-up is a sweep, and says what it did: {result}"
+
+
+def test_setup_runs_the_age_keygen_beside_the_age_it_is_given(sandbox, monkeypatch):
+    calls = sandbox.root / "keygen-calls"
+    age = age_folder(sandbox, f'#!/bin/sh\necho "run $*" >> "{calls}"\nexec "REAL" "$@"\n')
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
+    result = setup_here(sandbox)
+    ran = calls.read_text().splitlines() if calls.exists() else []
+    assert result.code == 0 and ran == ["run ", "run -y"], \
+        f"setup runs the age-keygen beside SCRUBSCRIPT_AGE, not the one on PATH: {ran} {result}"
+
+
+def refused(sandbox, result, says):
+    """Assert that a setup failed with this message alone, showed no code and recorded nothing."""
+    assert result.code == 1 and result.err == f"scrubscript: {says}\n" and "AGE-SECRET-KEY" not in result.output \
+        and b"\x1b[?1049h" not in result.out and not (sandbox.config / "backup-recipients.txt").exists(), \
+        f"setup fails with {says!r}, shows no code and records nothing: {result}"
+
+
+def test_setup_in_process_with_no_age_says_how_to_install_it(sandbox, monkeypatch):
+    # age-keygen is still on PATH: the age is what is missing.
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(sandbox.root / "no-age"))
+    result = setup_here(sandbox)
+    refused(sandbox, result, f"age is not installed, and it encrypts the backups. Install it "
+                             f"({conftest.scrubscript.install_hint('age')}), then run --setup again. Nothing was changed.")
+
+
+def test_setup_in_process_with_age_but_no_age_keygen_says_age_is_not_installed(sandbox, monkeypatch):
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age_folder(sandbox)))
+    monkeypatch.setenv("PATH", str(sandbox.bin))
+    result = setup_here(sandbox)
+    refused(sandbox, result, f"age is not installed, and it encrypts the backups. Install it "
+                             f"({conftest.scrubscript.install_hint('age')}), then run --setup again. Nothing was changed.")
+
+
+@pytest.mark.parametrize("prints", ["a key", "no key"])
+def test_setup_in_process_whose_age_keygen_fails_says_so(sandbox, monkeypatch, prints):
+    # One prints a key all the same, so only its exit status says it failed; the other
+    # prints no key, and a byte that is not UTF-8. Each one's error holds such a byte too.
+    made = '"REAL" "$@" 2>/dev/null' if prints == "a key" else "printf '\\377\\n'"
+    age = age_folder(sandbox, f"#!/bin/sh\n{made}\nprintf 'keygen \\377 failed\\n' >&2\nexit 1\n")
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
+    refused(sandbox, setup_here(sandbox), "age-keygen failed: keygen � failed")
+
+
+def test_setup_in_process_whose_test_backup_cannot_be_opened_says_why(sandbox, monkeypatch):
+    # An age that seals nothing and exits 0; what it says when sealing is the reason given.
+    sandbox.tool("broken-age", "#!/bin/sh\ncat > /dev/null\ncase \"$1\" in\n"
+                               "  --decrypt) echo 'open failed' >&2 ;;\n  *) printf 'seal \\377 failed\\n' >&2 ;;\nesac\n")
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(sandbox.bin / "broken-age"))
+    refused(sandbox, setup_here(sandbox),
+            "age could not make and open a test backup, so backups were not set up: seal � failed")
+
+
+@pytest.mark.parametrize("due",[True, False], ids=["a sweep starts", "no sweep due"])
 def test_with_a_choice_made_a_session_start_shows_nothing(sandbox, world, monkeypatch, due):
     sandbox.backups_on()
     if due:
