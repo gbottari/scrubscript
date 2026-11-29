@@ -172,10 +172,16 @@ def test_no_choice_a_sweep_by_hand_scrubs_nothing_and_keeps_the_wait(sandbox, un
         f"no choice: a sweep scrubs nothing and records nothing: {result}"
 
 
+def listing(folder):
+    """Every path under a folder, so a refusal can be shown to have written nothing there."""
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+
+
 def test_setup_refuses_without_a_terminal(sandbox):
+    before = listing(sandbox.config)
     result = sandbox.run("--setup")
     assert result.code != 0 and "in a terminal and outside Claude Code" in result.output \
-        and not (sandbox.config / "backup-recipients.txt").exists(), f"--setup refuses without a terminal: {result}"
+        and listing(sandbox.config) == before, f"--setup refuses without a terminal and writes nothing: {result}"
     # The refusal carries the whole command, so whoever asked an agent for it has one line to paste.
     assert f"{REPO}/scrubscript.py --setup" in result.output, \
         f"a refused --setup prints the command to run in a terminal: {result}"
@@ -184,9 +190,10 @@ def test_setup_refuses_without_a_terminal(sandbox):
 def test_setup_refuses_inside_claude_code(sandbox, monkeypatch):
     # A real terminal, so that CLAUDECODE alone is the reason.
     monkeypatch.setenv("CLAUDECODE", "1")
+    before = listing(sandbox.config)
     result = at_terminal("--", sys.executable, str(REPO / "scrubscript.py"), "--setup")
     assert result.code != 0 and "outside Claude Code" in result.output \
-        and not (sandbox.config / "backup-recipients.txt").exists(), f"--setup refuses inside Claude Code: {result}"
+        and listing(sandbox.config) == before, f"--setup refuses inside Claude Code and writes nothing: {result}"
     assert f"{REPO}/scrubscript.py --setup" in result.output, \
         f"a refused --setup prints the command to run in a terminal: {result}"
 
@@ -234,9 +241,11 @@ def test_the_code_is_shown_on_the_alternate_screen_and_a_stopped_setup_records_n
 
 
 def test_no_backups_is_refused_as_an_unknown_argument(sandbox):
+    before = listing(sandbox.config)
     result = sandbox.run("--no-backups")
     assert result.code == 2 and "unrecognized arguments: --no-backups" in result.output \
-        and not (sandbox.config / "no-backups").exists(), f"--no-backups is refused as an unknown argument: {result}"
+        and listing(sandbox.config) == before, \
+        f"--no-backups is refused as an unknown argument and writes nothing: {result}"
 
 
 def test_opted_out_before_nothing_is_redacted_and_the_notice_says_no_backups_is_gone(sandbox, unset):
