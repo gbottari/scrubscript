@@ -237,6 +237,13 @@ def test_cuts_in_one_value_merge_and_a_span_that_only_touches_a_string_cuts_noth
         "a span that misses a string does not stop the next span from cutting it"
 
 
+def test_crosses_strings_reads_an_unescaped_quote():
+    crosses_strings = conftest.scrubscript.crosses_strings
+    cases = [(b'ab\\"cd', False), (b'ab\\\\"cd', True), (b'"ab', True), (b'a"b', True), (b"abcd", False)]
+    assert [crosses_strings(text) for text, _ in cases] == [want for _, want in cases], \
+        "a quote crosses strings unless an odd run of backslashes escapes it"
+
+
 def record(text):
     return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
 
