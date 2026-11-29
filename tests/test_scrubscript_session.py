@@ -64,9 +64,9 @@ def test_a_session_in_use_by_an_open_file_or_a_command_line_is_skipped(sandbox, 
     proc.kill()
 
 
-def test_a_session_in_the_registry_is_skipped_and_a_dry_run_still_reads_it(sandbox, session):
-    (sandbox.registry / f"{os.getpid()}.json").write_text(
-        json.dumps({"pid": os.getpid(), "sessionId": session.sid}) + "\n")
+def test_a_session_in_the_registry_is_skipped_and_a_dry_run_still_reads_it(sandbox, session, claude_process):
+    (sandbox.registry / f"{claude_process}.json").write_text(
+        json.dumps({"pid": claude_process, "sessionId": session.sid}) + "\n")
     skipped_while(sandbox, session, "the session registry")
     result = sandbox.run(session.sid)
     assert "would redact 3 secret" in result.output, f"a dry run reads a session in use: {result}"

@@ -35,6 +35,7 @@ if SESSION_ID.search(tempfile.gettempdir()):
 import scrubscript  # noqa: E402  (after the temp folder is settled)
 
 
+
 def fresh_token():
     """A GitHub token made at run time, so the tree holds no credential-shaped literal."""
     return "gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36]
@@ -180,6 +181,22 @@ class Sandbox:
         proc = subprocess.run([sys.executable, str(REPO / "scrubscript.py"), *argv], input=stdin,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return Result(proc.returncode, proc.stdout.decode("utf-8", "replace"))
+
+
+@pytest.fixture(autouse=True)
+def claude_process(monkeypatch):
+    """A process of the test's own that stands in for Claude Code, the hooks' parent.
+
+    The SessionStart hook records its parent's pid, and later checks run os.kill(pid, 0)
+    on it. In-process, that parent would be whatever started pytest: under mutmut, a
+    mutant that makes the check os.kill(pid, 1) sent SIGHUP to mutmut itself and ended
+    the run. The pid of this stand-in is what os.getppid() gives during a test.
+    """
+    proc = subprocess.Popen(["sleep", "600"])
+    monkeypatch.setattr(os, "getppid", lambda: proc.pid)
+    yield proc.pid
+    proc.kill()
+    proc.wait()
 
 
 @pytest.fixture
