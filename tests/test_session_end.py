@@ -7,11 +7,14 @@ delay and scrubs the session, and a second end of the same session does not star
 second one. The hook always exits 0.
 """
 
+import fcntl
 import importlib
 import json
 import os
 import signal
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -209,7 +212,6 @@ def test_a_full_log_moves_aside_once_losing_no_line_of_any_writer(sandbox, monke
     The writers are held at the lock that decides the move until all of them have found
     the log full, so each one that moved a log already moved would show as old lines gone.
     """
-    import fcntl
     big = sandbox.root / "big.log"
     monkeypatch.setenv("SCRUBSCRIPT_HOOK_LOG", str(big))
     importlib.reload(scrubscript)
@@ -260,9 +262,6 @@ def blocked_on(path):
 
 def test_hook_processes_racing_the_move_lose_no_line(sandbox, monkeypatch):
     """The same race between twenty hook processes, as Claude Code runs them, not threads."""
-    import fcntl
-    import subprocess
-    import sys
     big = sandbox.root / "big.log"
     monkeypatch.setenv("SCRUBSCRIPT_HOOK_LOG", str(big))
     fill(big, "first")
