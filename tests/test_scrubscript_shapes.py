@@ -223,6 +223,20 @@ def test_a_cut_is_widened_so_no_json_escape_is_split():
         "escaped_at counts the backslashes right before the byte"
 
 
+def test_cuts_in_one_value_merge_and_a_span_that_only_touches_a_string_cuts_nothing_there():
+    cut_spans = conftest.scrubscript.cut_spans
+    line = b'{"m": "0123456789ABCDEF"}'
+    v = line.index(b"0")
+    assert cut_spans(line, [(v + 2, v + 6), (v + 4, v + 9)]) == b'{"m": "01[redacted]9ABCDEF"}', "overlapping cuts merge"
+    assert cut_spans(line, [(v + 2, v + 5), (v + 5, v + 8)]) == b'{"m": "01[redacted]89ABCDEF"}', "touching cuts merge"
+    two = b'{"a": "xxxx", "b": "yyyy"}'
+    x, y = two.index(b"x"), two.index(b"y")
+    assert cut_spans(two, [(x, y)]) == b'{"a": "[redacted]", "b": "yyyy"}', \
+        "a span that ends where the next string's text begins cuts nothing from it"
+    assert cut_spans(two, [(0, 1), (x, x + 4)]) == b'{"a": "[redacted]", "b": "yyyy"}', \
+        "a span that misses a string does not stop the next span from cutting it"
+
+
 def record(text):
     return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
 
