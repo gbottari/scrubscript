@@ -176,6 +176,40 @@ def test_the_hook_records_the_claude_code_process_that_runs_the_session(world):
     assert (world.started / sid("66666666")).read_text() == "", "a session the registry does not list has no process"
 
 
+def test_a_hook_run_by_a_real_parent_records_it_and_the_sweep_reads_it_back(world, no_manager):
+    """End to end, with no os.getppid stand-in: a hook process started by a parent that
+    the registry lists records that parent, and the sweep leaves the session while the
+    parent lives and scrubs it at once when it is gone."""
+    import subprocess
+    import sys
+    world.session("77777777", 0)
+    (world.sandbox.state.parent).mkdir(parents=True, exist_ok=True)
+    (world.sandbox.state.parent / "sweep-started").write_text("1")  # no sweep due: the hook starts none
+    payload = world.sandbox.root / "payload.json"
+    payload.write_text(world.payload("77777777", "startup"))
+    # The parent waits to be listed in the registry, as Claude Code lists itself, then runs
+    # the hook, says so, and stays alive in its place.
+    parent = subprocess.Popen(["sh", "-c", f'read go; "{sys.executable}" "{REPO}/scrubscript.py" --session-start '
+                               f'< "{payload}"; echo ran; exec sleep 600'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        (world.sandbox.registry / f"{parent.pid}.json").write_text(
+            json.dumps({"pid": parent.pid, "sessionId": sid("77777777")}))
+        parent.stdin.write(b"go\n")
+        parent.stdin.close()
+        assert parent.stdout.readline() == b"ran\n", "the hook ran"
+        assert (world.started / sid("77777777")).read_text() == str(parent.pid), \
+            "a hook records its real parent, the Claude Code process"
+        world.sandbox.run("--sweep")
+        assert world.leaks("77777777"), "the sweep leaves the session while that process lives"
+    finally:
+        parent.kill()
+        parent.wait()
+    result = world.sandbox.run("--sweep")
+    assert not world.leaks("77777777") and '"token [redacted]"' in world.file("77777777").read_text(), \
+        f"and scrubs it at once once the process is gone: {result}"
+
+
 def test_sessions_starting_together_start_one_sweep(world, no_manager, monkeypatch):
     """Eight hooks at once, in processes of their own: the race is between processes."""
     monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "10")
@@ -193,7 +227,8 @@ def test_sessions_starting_together_start_one_sweep(world, no_manager, monkeypat
         and all(r.output == "" and r.code == 0 for r in results) \
         and len(list(world.started.glob("0000000*"))) == 8, \
         f"eight sessions starting together start one sweep, and all are noted: {log}"
-    assert not world.leaks("11111111"), f"the detached sweep scrubs a session that ended with no hook run: {log}"
+    assert not world.leaks("11111111") and '"token [redacted]"' in world.file("11111111").read_text(), \
+        f"the detached sweep scrubs a session that ended with no hook run: {log}"
 
 
 def test_the_sweep_is_due_for_one_of_many_hooks_at_once(sandbox, monkeypatch):
