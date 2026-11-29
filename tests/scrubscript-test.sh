@@ -364,6 +364,113 @@ EOF
 then pass "lines that no longer hold a reported match are left alone"
 else fail "lines that no longer hold a reported match are left alone"; fi
 
+# A double-quoted value that only generic-api-key finds: in a transcript its quotes are
+# stored as \", once for text a tool printed and twice for a transcript quoted inside
+# another, as a subagent's is. Each is redacted, by a scrub of a .jsonl and of a .json
+# file and by --filter with and without --json, and nothing else on its line changes.
+python3 - "$tmp/quoted" <<'EOF'
+import json, os, random, string, sys
+folder = sys.argv[1]
+os.makedirs(folder)
+pick = random.Random(os.urandom(8))
+values = []
+# Letters and digits by turns: generic-api-key passes over a value holding a stopword
+# such as "info", which one random value in a hundred does.
+def value():
+    values.append("".join(pick.choice(string.ascii_letters) + pick.choice(string.digits) for _ in range(20)))
+    return values[-1]
+def record(text):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
+forms = [lambda v: 'DEPLOY_API_KEY = "%s"' % v, lambda v: 'export DEPLOY_API_KEY="%s"' % v,
+         lambda v: 'deploy_api_key: "%s"' % v, lambda v: json.dumps({"deploy_api_key": v})]
+lines = [record("$ cat deploy.conf\n" + form(value()) + "\nok\n") for form in forms]
+lines += [record(json.dumps(record(form(value())))) for form in forms[:2]]
+with open(os.path.join(folder, "t.jsonl"), "w") as f:
+    f.writelines(json.dumps(line) + "\n" for line in lines)
+with open(os.path.join(folder, "doc.json"), "w") as f:
+    json.dump({"messages": [record(forms[0](value())), record(json.dumps(record(forms[2](value()))))]}, f, indent=2)
+for n, form in enumerate(forms):
+    with open(os.path.join(folder, "filter%d.in" % n), "w") as f:
+        f.write(json.dumps(record(form(value()))) + "\n")
+json.dump(values, open(os.path.join(folder, "values.json"), "w"))
+EOF
+for f in t.jsonl doc.json; do cp "$tmp/quoted/$f" "$tmp/quoted/$f.orig"; done
+"$here/scrubscript.py" "$tmp/quoted/t.jsonl" "$tmp/quoted/doc.json" > "$tmp/quoted/dry.out" 2>&1
+"$here/scrubscript.py" --apply "$tmp/quoted/t.jsonl" "$tmp/quoted/doc.json" > "$tmp/quoted/apply.out" 2>&1
+for n in 0 1 2 3; do
+    "$here/scrubscript.py" --filter < "$tmp/quoted/filter$n.in" > "$tmp/quoted/filter$n.out" 2>&1
+    "$here/scrubscript.py" --filter --json < "$tmp/quoted/filter$n.in" > "$tmp/quoted/json$n.out" 2>&1
+done
+if python3 - "$tmp/quoted" <<'EOF'
+import json, os, sys
+folder = sys.argv[1]
+read = lambda name: open(os.path.join(folder, name)).read()
+values = json.load(open(os.path.join(folder, "values.json")))
+def expected(text):
+    for v in values:
+        text = text.replace(v, "[redacted]")
+    return text
+wrong = []
+if not ("would redact 6 secret(s)" in read("dry.out") and "would redact 2 secret(s)" in read("dry.out")):
+    wrong.append("dry run: " + read("dry.out"))
+for name in ("t.jsonl", "doc.json"):
+    now, was = read(name), read(name + ".orig")
+    if now == was or now != expected(was):
+        wrong.append(name + " not redacted to the byte")
+    elif name.endswith(".jsonl"):
+        [json.loads(line) for line in now.splitlines()]
+    else:
+        json.loads(now)
+for n in range(4):
+    for out in ("filter%d.out" % n, "json%d.out" % n):
+        was = read("filter%d.in" % n)
+        if read(out) == was or read(out) != expected(was):
+            wrong.append(out + ": " + read(out))
+assert not wrong, "\n".join(wrong)
+EOF
+then pass "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted"
+else fail "a double-quoted generic secret inside JSON strings, escaped once or twice, is redacted: $(cat "$tmp/quoted/dry.out")"; fi
+# generic-api-key matches over a line break, between a name at the end of one line and a
+# quoted value at the start of the next. Decoded strings are scanned as the plain text
+# they stand for, so a value is found inside JSON exactly where a plain scan of each
+# string finds it: not between lines another line stands between, nor across two strings,
+# and still from a name on a line of its own with no quote.
+if python3 - "$here/scrubscript.py" <<'EOF'
+import json, os, random, string, subprocess, sys
+pick = random.Random(os.urandom(8))
+w = "".join(pick.choice(string.ascii_letters) + pick.choice(string.digits) for _ in range(10))
+def found(text):
+    out = subprocess.run([sys.executable, sys.argv[1], "--filter"], input=text.encode(), capture_output=True, check=True).stdout
+    return w not in out.decode()
+def record(*texts):
+    return json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": t} for t in texts]}}) + "\n"
+asks = 'the "admin" console asks for the password:'
+cases = [  # (the strings, whether a plain scan of them finds w)
+    (['see "docs" for the api_key:\nthis line has no quote and stands between the two\n"%s" is the widget\n' % w], False),
+    # The middle line is too far from a quote to be scanned decoded.
+    (['"a" opens it\nthe api_key:\nno quote stands here\n%s is next\n"b" closes it\n' % w], False),
+    ([asks, '"%s" was created in the registry\n' % w], False),
+    ([asks, 'the registry answered\n"%s" was created\n' % w], False),
+    ([asks + '\n"%s" was created in the registry\n' % w], True),
+    (['api_key:\n "%s"\n' % w], True),
+]
+wrong = []
+for texts, plain in cases:
+    if any(found(t) for t in texts if w in t) != plain:
+        wrong.append("plain scan changed: %r" % texts)
+    if found(record(*texts)) != plain:
+        wrong.append("inside JSON %s: %r" % ("missed" if plain else "found", texts))
+assert not wrong, "\n".join(wrong).replace(w, "<w>")
+EOF
+then pass "inside JSON a value is found across lines only where a plain scan finds it"
+else fail "inside JSON a value is found across lines only where a plain scan finds it"; fi
+# gitleaks 8.19.1, the oldest that scans a folder, has no --max-decode-depth.
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --max-decode-depth ] && { echo "Error: unknown flag: --max-decode-depth" >&2; exit 1; }; done\nexec "%s" "$@"\n' \
+    "$(command -v gitleaks)" > "$tmp/gitleaks-8.19.1" && chmod +x "$tmp/gitleaks-8.19.1"
+SCRUBSCRIPT_GITLEAKS="$tmp/gitleaks-8.19.1" "$here/scrubscript.py" --filter < "$tmp/quoted/filter0.in" > "$tmp/quoted/old.out" 2>&1 || true
+if cmp -s "$tmp/quoted/old.out" "$tmp/quoted/filter0.out"; then pass "and by a gitleaks with no --max-decode-depth"
+else fail "and by a gitleaks with no --max-decode-depth: $(cat "$tmp/quoted/old.out")"; fi
+
 # --filter redacts text on its way into a transcript: standard input comes out with each
 # secret replaced and every other byte as it was, a line that is JSON stays JSON, a key
 # over several lines goes as one piece, and text with no secret comes out untouched.
@@ -476,6 +583,16 @@ changed=0
 "$here/scrubscript.py" --rules "$tmp/rules/extra.toml" --status > /dev/null || changed=$?
 if [[ $status == 0 && $changed == 3 ]]; then pass "a rules change voids the recorded scrub"
 else fail "a rules change voids the recorded scrub: exit $status then $changed"; fi
+# A scan that finds what an earlier one missed must reach the sessions the earlier one
+# recorded as done, so a record made under another SCAN_VERSION is void.
+if python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import scrubscript
+recorded = scrubscript.last_full_scrub()[0]
+scrubscript.SCAN_VERSION += 1
+assert recorded is not None and scrubscript.last_full_scrub()[0] is None, recorded' "$here" 2> "$tmp/scan-version.err"; then
+    pass "a change to what the scan finds voids the recorded scrub"
+else fail "a change to what the scan finds voids the recorded scrub: $(tail -1 "$tmp/scan-version.err")"; fi
 missing=0
 "$here/scrubscript.py" --rules "$tmp/rules/none.toml" "$tmp/rules/t.jsonl" > "$tmp/rules3.out" 2>&1 || missing=$?
 if [[ $missing != 0 ]] && grep -q 'no such file' "$tmp/rules3.out"; then pass "a named rules file that is missing stops the run"

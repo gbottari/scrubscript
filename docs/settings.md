@@ -24,4 +24,4 @@ description = "An internal ticket id"
 regex = '''ACME-[A-Z0-9]{12}'''
 ```
 
-Changing the rules voids the record of the last full scrub, so the next `--all` rescans every session.
+Changing the rules voids the record of the last full scrub, so the next `--all` rescans every session. So does a new gitleaks, and an update of scrubscript whose scan finds what the one before missed.

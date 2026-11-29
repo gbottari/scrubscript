@@ -123,6 +123,25 @@ grep -qF "$c" "$twin" && ok "a piece with text of its own is put back too" || ba
 [ "$(grep -cE '^ +[0-9]+  github-pat' "$tmp/twin.out")" = 3 ] && ok "and each value is offered to keep" || bad "and each value is offered to keep: $(cat "$tmp/twin.out")"
 rm -f "$twin"
 
+# A tool's record holding a double-quoted value only generic-api-key finds, whose quotes
+# the record stores as \": it becomes a marker with a backup, and a restore puts the
+# record back as it was.
+quoted="$tmp/claude/projects/-x/33333333-2222-4333-8444-555555555555.jsonl"
+# Letters and digits by turns, so it holds none of generic-api-key's stopwords.
+generic=$(python3 -c 'import os, random, string; r = random.Random(os.urandom(8)); print("".join(r.choice(string.ascii_letters) + r.choice(string.digits) for _ in range(20)))')
+python3 -c 'import json, sys; sys.stdout.write(json.dumps({"stdout": "DEPLOY_API_KEY = \"" + sys.argv[1] + "\"\n", "stderr": ""}, separators=(",", ":")))' "$generic" > "$tmp/quoted.in"
+"$here/scrubscript.py" --filter --live "$quoted" --json < "$tmp/quoted.in" > "$tmp/quoted.out" 2> /dev/null
+python3 -c 'import json, sys; print(json.dumps({"type": "user", "toolUseResult": json.loads(open(sys.argv[1]).read())}, separators=(",", ":")))' "$tmp/quoted.out" > "$quoted"
+if ! grep -qF "$generic" "$quoted" && grep -qE 'DEPLOY_API_KEY = \\"\[redacted:[0-9a-f]{12}\]\\"' "$quoted" \
+    && grep -qx "$quoted" "$backups"/*.path; then ok "a double-quoted generic value in a tool's record is replaced, with a live backup"
+else bad "a double-quoted generic value in a tool's record is replaced, with a live backup: $(cat "$tmp/quoted.out")"; fi
+at_terminal --answer 'Recovery code: ' "$code" --answer 'Keep which?' '' \
+    -- "$here/scrubscript.py" --restore "$quoted" > "$tmp/quoted-restore.out" 2>&1
+python3 -c 'import json, sys; print(json.dumps({"type": "user", "toolUseResult": json.loads(open(sys.argv[1]).read())}, separators=(",", ":")))' "$tmp/quoted.in" > "$tmp/quoted.want"
+cmp -s "$quoted" "$tmp/quoted.want" && ok "and a restore puts the record back byte for byte" \
+    || bad "and a restore puts the record back byte for byte: $(cat "$tmp/quoted-restore.out")"
+rm -f "$quoted"
+
 # The sweep removes the live backups once the transcript is gone.
 rm -rf "$transcript" "$tmp/claude/projects/-x/$sid"
 # Past the hour a live backup waits for a transcript that has not appeared yet.
