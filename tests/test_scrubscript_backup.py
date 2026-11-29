@@ -5,10 +5,16 @@ key does not, a flag that asks for a readable copy is refused, and a file whose 
 cannot be made is not redacted.
 """
 
+import base64
+import hashlib
 import json
 import os
+import subprocess
 
-from scrubscript_support import BEGIN, END, History, every_line_parses, key_lines, keypair, session  # noqa: F401
+import pytest
+from conftest import fresh_token
+from scrubscript_support import (BEGIN, END, History, every_line_parses, key_lines, keypair,  # noqa: F401
+                                 script, session)
 
 
 def backups(sandbox):
@@ -102,3 +108,106 @@ def test_backups_on_and_age_missing_redacts_nothing(sandbox, session, tmp_path, 
     result = sandbox.run("--apply", session.sid)
     assert result.code == 4 and "not redacting: age, which encrypts" in result.output and session.unchanged(), \
         f"backups on and age missing: nothing is redacted, and the run says why: {result}"
+
+
+def test_a_backup_holds_format_2_byte_for_byte_and_restores(sandbox, tmp_path):
+    """Backups on users' disks are a contract: a scrub writes format 2 as every version
+    since it has, a JSON line per record with the first naming the file, and a restore
+    puts its line back from it."""
+    sandbox.backups_on()
+    token = fresh_token()
+    path = tmp_path / "one.txt"
+    path.write_text(f"before\ntoken {token} end\n")
+    sandbox.run("--apply", str(path))
+    value = base64.b64encode(token.encode()).decode()
+    records = [{"path": str(path.resolve()), "format": 2},
+               {"line": hashlib.sha256(b"token [redacted] end\n").hexdigest(), "occurrence": 0, "start": 6,
+                "end": 16, "was": value, "secrets": [{"rule": "github-pat", "value": value}]}]
+    [backup] = (sandbox.state.parent / "backups").glob("*.age")
+    held = subprocess.run(["age", "--decrypt", "-i", str(sandbox.key), str(backup)], check=True,
+                          capture_output=True).stdout
+    assert held == "".join(json.dumps(r) + "\n" for r in records).encode(), "a backup holds format 2, byte for byte"
+    result = sandbox.run("--restore", "--identity", str(sandbox.key), str(path))
+    assert result.code == 0 and path.read_text() == f"before\ntoken {token} end\n", \
+        f"a backup in format 2 restores: {result}"
+
+
+class Started(subprocess.Popen):
+    """Popen, keeping every process a test's scrub starts."""
+
+    all = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        Started.all.append(self)
+
+
+@pytest.fixture
+def two_tokens(sandbox, tmp_path, monkeypatch):
+    """A file with a token on each of two lines, backups on, and every process its scrub starts kept."""
+    sandbox.backups_on()
+    path = tmp_path / "two.txt"
+    path.write_text(f"first {fresh_token()}\nsecond {fresh_token()}\n")
+    Started.all = []
+    monkeypatch.setattr(subprocess, "Popen", Started)
+    return path
+
+
+def left_behind(sandbox, path, original):
+    """What a scrub that skipped the file left: whether the file changed, its backups, any age still running."""
+    folder = sandbox.state.parent / "backups"
+    return {"changed": path.read_bytes() != original,
+            "backups": sorted(p.name for p in folder.iterdir() if p.suffix != ".path") if folder.is_dir() else [],
+            "running": [p.args for p in Started.all if p.poll() is None]}
+
+
+def after_the_first_line(then):
+    """A patch that calls then() once the first line's record has gone to age."""
+    def patch(module):
+        redacted = module.redacted
+
+        def patched(*args):
+            for n, line in enumerate(redacted(*args)):
+                if n == 1:
+                    then(module)
+                yield line
+        module.redacted = patched
+    return patch
+
+
+def unclean(module):
+    raise module.Unclean
+
+
+def test_a_scrub_that_cannot_redact_cleanly_after_sealing_a_line_leaves_no_backup(sandbox, two_tokens):
+    original = two_tokens.read_bytes()
+    result = sandbox.run("--apply", str(two_tokens), patch=after_the_first_line(unclean))
+    left = left_behind(sandbox, two_tokens, original)
+    assert "could not be redacted cleanly" in result.output \
+        and left == {"changed": False, "backups": [], "running": []}, \
+        f"a scrub given up halfway leaves no backup and no age running: {left} {result}"
+
+
+def test_a_file_that_changed_while_redacting_leaves_no_backup(sandbox, two_tokens):
+    grown = two_tokens.read_bytes() + b"added\n"
+    result = sandbox.run("--apply", str(two_tokens),
+                         patch=after_the_first_line(lambda _: two_tokens.write_bytes(grown)))
+    left = left_behind(sandbox, two_tokens, grown)
+    assert "changed while redacting" in result.output and left == {"changed": False, "backups": [], "running": []}, \
+        f"a file that changed while redacting is left as it is, with no backup and no age running: {left} {result}"
+
+
+@pytest.mark.parametrize("reads", ["everything", "one line"])
+def test_an_age_that_fails_on_the_records_leaves_the_file_and_no_backup(sandbox, two_tokens, tmp_path, monkeypatch,
+                                                                         reads):
+    """An age that passes the key check, then fails, having read all its input or stopped early."""
+    take = "cat > /dev/null" if reads == "everything" else "IFS= read -r line"
+    fake = script(tmp_path / "failing-age", "#!/bin/sh\nIFS= read -r first\n"
+                  f'[ "$first" = probe ] && exit 0\n{take}\necho "no space left" >&2\nexit 1\n')
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(fake))
+    original = two_tokens.read_bytes()
+    result = sandbox.run("--apply", str(two_tokens))
+    left = left_behind(sandbox, two_tokens, original)
+    assert "its original could not be kept (age: no space left)" in result.output \
+        and left == {"changed": False, "backups": [], "running": []}, \
+        f"an age that fails leaves the file as it is, no backup and no age running: {left} {result}"
