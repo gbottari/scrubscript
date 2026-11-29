@@ -360,7 +360,9 @@ def test_inside_json_a_value_is_found_across_lines_only_where_a_plain_scan_finds
     string finds it: not between lines another line stands between, nor across two
     strings, and still from a name on a line of its own with no quote."""
     pick = random.Random(os.urandom(8))
-    w = "".join(pick.choice(string.ascii_letters) + pick.choice(string.digits) for _ in range(10))
+    # Letters and digits by turns, so no stopword forms, and none twice: with repeats a
+    # value this short falls under the rule's entropy floor in about one draw in fifty.
+    w = "".join(a + d for a, d in zip(pick.sample(string.ascii_letters, 10), pick.sample(string.digits, 10)))
 
     def found(text):
         result = run_split("--filter", stdin=text.encode())
