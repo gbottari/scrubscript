@@ -84,8 +84,16 @@ function warn($: any, cause: string, why: string, printed = ''): void {
 async function redact($: any, text: string, isJson = false): Promise<string> {
   if (text.length < SHORTEST) return text
   const doctor = `To see why, run \`python3 ${$.plugin.root}/scrubscript.py --doctor\`.`
+  // A Claude Code older than 2.1.326 has no session.info. The loader refuses a module
+  // that reads $.session.info without calling it, so the call's failure is the test.
+  let transcriptPath: string | undefined
   try {
-    const { transcriptPath } = await $.session.info()
+    ({ transcriptPath } = await $.session.info())
+  } catch {
+    warn($, 'no session.info', `Live redaction needs Claude Code 2.1.326 or later: this one does not tell it where the session's transcript is. ${SCRUB_STAYS}`)
+    return text
+  }
+  try {
     if (!transcriptPath) {
       warn($, 'no transcript', 'This session saves no transcript to file a backup with, and nothing is replaced without a backup.')
       return text
