@@ -234,6 +234,11 @@ def test_lines_that_no_longer_hold_a_reported_match_are_left_alone():
     assert redact_spanning([b"x BEGIN\n", b"body\n", b"END y\n"], pieces, False) == [b"x [redacted] y\n"]
     assert redact_spanning([b"x BEGIN\n", b"other\n", b"END y\n"], pieces, False) is None, \
         "lines that no longer hold a reported match are left alone"
+    assert redact_spanning([b"x OTHER\n", b"body\n", b"END y\n"], pieces, False) is None, \
+        "a first line that no longer holds the match's start is left alone"
+    # One line holds both ends of a two-line match: it is not the block the match was in.
+    assert redact_spanning([b"KEY\n"], [b"KEY", b"KEY"], False) is None, \
+        "a block with fewer lines than the match is left alone"
 
 
 def test_a_cut_is_widened_so_no_json_escape_is_split():
