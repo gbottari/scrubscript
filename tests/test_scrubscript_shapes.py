@@ -275,6 +275,20 @@ def test_crosses_strings_reads_an_unescaped_quote():
         "a quote crosses strings unless an odd run of backslashes escapes it"
 
 
+def test_the_decoded_view_finds_its_lines_strings_and_forms():
+    scrubscript = conftest.scrubscript
+    assert scrubscript.near_quotes([b"a", b'"q"', b"", b"", b"c", b"d"]) == [0, 1, 2, 3, 4], \
+        "a quoted line is scanned with its neighbours out to the nearest line that is not blank"
+    line = json.dumps({"a": "plain", "b": json.dumps({"c": json.dumps({"d": 'x "y"'})})}).encode()
+    assert [depth for depth, _ in scrubscript.unescaped(line)] == [1, 2, 3] \
+        and list(scrubscript.unescaped(line))[-1] == (3, b'x "y"'), \
+        "each string holding an escaped quote is decoded, past one that holds none, a level at a time"
+    assert list(scrubscript.unescaped(b'["bad \\q \\"x\\"", "ok \\"y\\""]')) == [(1, b'ok "y"')], \
+        "a string that does not decode is passed over, and the rest of the line still read"
+    assert scrubscript.stored_forms('é"x', 1) == ['é\\"x'.encode(), b'\\u00e9\\"x'], \
+        "a secret is looked for as Claude Code stores it, and ASCII-escaped"
+
+
 def record(text):
     return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
 
