@@ -8,7 +8,6 @@ import importlib
 import io
 import json
 import os
-import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -65,14 +64,6 @@ def store(transcript, piece):
     line = {"type": "user", "message": {"content": [{"type": "text", "text": piece}]}}
     with open(transcript, "a") as f:
         f.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-
-def at_terminal(*args):
-    """Run a command on a terminal of its own, answering prompts: tests/at-terminal.py."""
-    guard()
-    proc = subprocess.run([sys.executable, str(REPO / "tests" / "at-terminal.py"), *args],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return proc.stdout.decode("utf-8", "replace")
 
 
 def script():

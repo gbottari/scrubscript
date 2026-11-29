@@ -1,0 +1,378 @@
+"""Every change a scrub makes to a file can be undone.
+
+For each kind of file scrubscript rewrites and each shape of secret it redacts, a
+scrub followed by a restore gives back the original bytes, around lines added since and
+across two scrubs of one file. A backup holds only the redacted stretches, encrypted; it
+lasts as long as its file; it opens with the recovery code of the setup it was made
+under and no other; and a restore asks for the code only at a terminal, outside Claude
+Code.
+
+The recovery code of a set-up install is the secret half of its key, so the tests read
+it from the key file backups_on made; the setup itself is the backup suite's to test.
+"""
+
+import base64
+import collections
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import REPO, at_terminal, fresh_token, session_id
+
+SID = session_id("11111111")
+
+
+def restore_with(code, *files):
+    """Restore the files with the recovery code, at a terminal, keeping none of the restored values."""
+    return at_terminal("--answer", "Recovery code: ", code, "--answer", "Keep which?", "",
+                       "--", sys.executable, str(REPO / "scrubscript.py"), "--restore", *map(str, files))
+
+
+def recovery_code(key):
+    return next(line for line in key.read_text().splitlines() if line.startswith("AGE-SECRET-KEY-"))
+
+
+def new_key(sandbox, name):
+    """Another age key, and its public half."""
+    key = sandbox.root / name
+    subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+    public = subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True)
+    return key, public.stdout
+
+
+def bits(text):
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in collections.Counter(text).values())
+
+
+def token():
+    """A fresh GitHub token, redrawn until its entropy clears every rule's floor, so gitleaks always finds it."""
+    while True:
+        value = fresh_token()
+        if bits(value[4:]) > 3.3:
+            return value
+
+
+def aws_key():
+    """An AWS access key id of random characters, redrawn the same way."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    while True:
+        body = "".join(alphabet[b % 32] for b in os.urandom(16))
+        if bits(body) > 3.3:
+            return "AK" "IA" + body
+
+
+def sweep(sandbox):
+    """Run --sweep in-process."""
+    return sandbox.run("--sweep")
+
+
+def b64url(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+
+def plant(root, sid):
+    """One session's files of every kind scrubscript rewrites, each holding secrets of every shape it redacts.
+
+    The planted values are returned, to check none is left.
+    """
+    aws = aws_key()
+    jwt = ".".join([b64url({"alg": "HS256", "typ": "JWT"}), b64url({"sub": "user-3f9a2c", "iat": 1700000000}),
+                    base64.urlsafe_b64encode(b"CurbedSignatureTestOnly123456").rstrip(b"=").decode()])
+    body = [base64.b64encode(bytes(range(i, i + 48))).decode() for i in (7, 60, 120)]
+    dashes = "-" * 5
+    begin, end = dashes + "BEGIN RSA PRIVATE " + "KEY" + dashes, dashes + "END RSA PRIVATE " + "KEY" + dashes
+    pem = "\n".join([begin, *body, end])
+    blob = base64.b64encode(("export AWS_ACCESS_KEY_ID=" + aws + "\nexport REGION=us-west-2\n").encode()).decode()
+    t = [token() for _ in range(10)]
+    ticket = "ACME-" + "".join("ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[b % 32] for b in os.urandom(12))
+    paste = hashlib.sha256(os.urandom(8)).hexdigest()[:16]
+    project = root / "projects/-x"
+    (project / sid / "tool-results").mkdir(parents=True)
+    (project / sid / "subagents").mkdir()
+    records = [
+        {"m": "token " + t[0]},
+        {"m": "token [redacted]"},                                          # already reads as a redaction
+        {"m": "token " + t[1]},                                             # redacts to the line above
+        {"m": "curl -H \"Authorization: Bearer " + jwt + "\" https://x"},   # ends on an escaped quote
+        {"m": json.dumps({"stdout": pem})},                                 # a key escaped twice
+        {"a": begin, "b": body[0] + end},                                   # a match across two strings
+        {"m": "base64 of deploy.env: " + blob + " end"},                    # found only by decoding
+        {"m": "first " + t[2] + " " + "filler " * 400 + "second " + t[3]},  # two secrets far apart
+        *({"m": part} for part in [begin, *body, end]),                     # a key over many records
+        {"m": "token " + t[9] + " and ticket " + ticket},                   # a second scrub's rule finds more
+        {"m": "after"},
+    ]
+    (project / f"{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (project / sid / "tool-results/out.txt").write_text(f"$ cat deploy.key\n{pem}\n$ env\nGITHUB_TOKEN={t[4]}\n")
+    (project / sid / "subagents/agent-1.jsonl").write_text(json.dumps({"m": "token " + t[5]}) + "\n")
+    (root / "history.jsonl").write_text(
+        json.dumps({"display": "my token " + t[6], "pastedContents": {"1": {"contentHash": paste}}, "sessionId": sid}) + "\n"
+        + json.dumps({"display": "someone else's prompt", "pastedContents": {}, "sessionId": "other"}) + "\n")
+    (root / "paste-cache").mkdir()
+    (root / "paste-cache" / f"{paste}.txt").write_text(f"AWS_ACCESS_KEY_ID={aws}\n")
+    (root / "debug").mkdir()
+    (root / "debug" / f"{sid}.txt").write_text(f"[DEBUG] header Authorization: token {t[7]}\n")
+    (root / "telemetry").mkdir()
+    (root / "telemetry" / f"1p_failed_events.{sid}.x.json").write_text(json.dumps({"event": "GITHUB_TOKEN=" + t[8]}) + "\n")
+    (root / "file-history" / sid).mkdir(parents=True)
+    (root / "file-history" / sid / "0a1b2c3d@v1").write_text(f"# .env\nGITHUB_TOKEN={t[0]}\n")
+    return t + [aws, jwt[:24], body[1]]
+
+
+ACME_RULE = """[[rules]]
+id = "acme-ticket"
+regex = '''ACME-[A-Z0-9]{12}'''
+"""
+
+
+class Install:
+    """A set-up install holding one session's planted files, before and after its scrubs."""
+
+    def __init__(self, sandbox):
+        self.sandbox = sandbox
+        self.claude = sandbox.claude
+        self.backups = sandbox.state.parent / "backups"
+        self.key = sandbox.backups_on()
+        self.code = recovery_code(self.key)
+        self.transcript = self.claude / "projects/-x" / f"{SID}.jsonl"
+        self.files = sandbox.root / "files"
+        self.files.mkdir()
+
+    def leftover(self):
+        return [path for path in self.claude.rglob("*")
+                if path.is_file() and any(p.encode() in path.read_bytes() for p in self.planted)]
+
+    def paths(self):
+        return [Path(p.read_text().strip()) for p in sorted(self.backups.glob("*.path"))]
+
+    def ages(self):
+        return sorted(self.backups.glob("*.age"))
+
+    def secret_file(self, name, text=None):
+        """A file holding a fresh token, and its original text."""
+        path = self.files / name
+        path.write_text(text or f"GITHUB_TOKEN={token()}\n")
+        return path, path.read_text()
+
+    def restore(self, *files, identity=None):
+        return self.sandbox.run("--restore", "--identity", str(identity or self.key), *map(str, files))
+
+
+@pytest.fixture
+def install(sandbox):
+    return Install(sandbox)
+
+
+@pytest.fixture
+def planted(install, sandbox):
+    """The install after its first scrub, with a copy of everything as it was before."""
+    install.planted = plant(sandbox.claude, SID)
+    install.orig = sandbox.root / "orig"
+    shutil.copytree(sandbox.claude, install.orig, symlinks=True)
+    install.scrub = sandbox.run("--apply", "--ended", SID)
+    return install
+
+
+@pytest.fixture
+def grown(planted, sandbox):
+    """The same after the session is resumed and scrubbed again with a rule added, and grows once more."""
+    rules = sandbox.root / "acme.toml"
+    rules.write_text(ACME_RULE)
+    planted.added = token()
+    for tree in (planted.claude, planted.orig):
+        with open(tree / "projects/-x" / f"{SID}.jsonl", "a") as out:
+            out.write(f'{{"m":"an added turn"}}\n{{"m":"token {planted.added}"}}\n')
+    planted.scrub2 = sandbox.run("--apply", "--ended", "--rules", str(rules), SID)
+    for tree in (planted.claude, planted.orig):
+        with open(tree / "projects/-x" / f"{SID}.jsonl", "a") as out:
+            out.write('{"m":"typed after the last scrub"}\n')
+    return planted
+
+
+def same_tree(a, b):
+    """The files under a and b that differ or are missing from one."""
+    names = {p.relative_to(a) for p in a.rglob("*") if p.is_file()} | {p.relative_to(b) for p in b.rglob("*") if p.is_file()}
+    return sorted(str(n) for n in names
+                  if not (a / n).is_file() or not (b / n).is_file() or (a / n).read_bytes() != (b / n).read_bytes())
+
+
+def test_a_scrub_redacts_every_planted_secret_in_every_kind_of_file(planted):
+    redacted = [line for line in planted.scrub.output.splitlines() if line.startswith("redacted")]
+    assert not planted.leftover() and len(redacted) >= 8, \
+        f"a scrub redacts every planted secret, in every kind of file: {planted.leftover()} {planted.scrub}"
+
+
+def test_a_second_scrub_of_a_grown_file_makes_a_second_backup(grown):
+    # The transcript has two backups and both changed one line.
+    key = [p for p in grown.backups.glob("*.path") if p.read_text().strip() == str(grown.transcript)]
+    assert len(key) == 1, f"the transcript has one backup key: {key}"
+    count = len(list(grown.backups.glob(f"{key[0].stem}.*.age")))
+    text = grown.transcript.read_text()
+    assert count == 2 and grown.added not in text and "ACME-" not in text, \
+        f"a second scrub of a grown file makes a second backup: {count} {grown.scrub2}"
+
+
+def test_nothing_in_the_backup_folder_can_be_read(grown):
+    # A backup holds stretches, not lines: the line with two distant secrets keeps its
+    # filler out. Nothing in the backup folder holds a secret or any of its text.
+    for path in grown.backups.iterdir():
+        data = path.read_bytes()
+        assert b"[redacted]" not in data and b"filler" not in data, f"{path.name} holds readable text"
+        if path.suffix == ".age":
+            assert data.startswith(b"age-encryption.org/v1"), f"{path.name} is not an age file"
+        if path.suffix == ".path":
+            assert Path(path.read_text().strip()).exists(), f"{path.name} names a file that is not there"
+        for secret in grown.planted:
+            assert secret.encode() not in data, f"{path.name} holds a planted secret"
+
+
+def test_a_restore_without_a_terminal_refuses_to_ask_for_the_code(sandbox, grown):
+    changed = grown.paths()
+    result = sandbox.run("--restore", *map(str, changed))
+    assert result.code != 0 and "in a terminal and outside Claude Code" in result.output and not grown.leftover(), \
+        f"a restore without a terminal refuses to ask for the code: {result}"
+    assert f"{REPO}/scrubscript.py --restore {changed[0]}" in result.output, \
+        f"a refused restore prints the command to run in a terminal: {result}"
+
+
+def test_a_restore_inside_claude_code_refuses_to_ask_for_the_code(grown, monkeypatch):
+    changed = grown.paths()
+    monkeypatch.setenv("CLAUDECODE", "1")
+    result = restore_with(grown.code, *changed)
+    assert result.code != 0 and "outside Claude Code" in result.output and not grown.leftover(), \
+        f"a restore inside Claude Code refuses to ask for the code: {result}"
+    assert f"{REPO}/scrubscript.py --restore {changed[0]}" in result.output, \
+        f"a refused restore prints the command to run in a terminal: {result}"
+
+
+def test_a_wrong_code_restores_nothing_and_keeps_the_backups(grown):
+    wrong = recovery_code_of_new_key(grown)
+    count = len(list(grown.backups.iterdir()))
+    result = restore_with(wrong, *grown.paths())
+    assert result.code != 0 and "the recovery code does not open" in result.output and not grown.leftover() \
+        and len(list(grown.backups.iterdir())) == count, f"a wrong code restores nothing and keeps the backups: {result}"
+
+
+def recovery_code_of_new_key(install):
+    return recovery_code(new_key(install.sandbox, "other.key")[0])
+
+
+def test_the_right_code_gives_back_every_original_byte_around_lines_added_since(grown):
+    result = restore_with(grown.code, *grown.paths())
+    assert result.code == 0 and not same_tree(grown.claude, grown.orig) and not list(grown.backups.iterdir()), \
+        f"a restore gives back the original bytes of every file, around lines added since: {result} {same_tree(grown.claude, grown.orig)}"
+    assert grown.code not in result.output, "the restore does not echo the code"
+
+
+def test_a_restore_with_an_identity_file_gives_back_every_original_byte(grown):
+    # The same round trip with the key in a file, which runs in this process.
+    result = grown.restore(*grown.paths())
+    assert result.code == 0 and not same_tree(grown.claude, grown.orig) and not list(grown.backups.iterdir()), \
+        f"a restore gives back the original bytes of every file, around lines added since: {result} {same_tree(grown.claude, grown.orig)}"
+    assert grown.code not in result.output, "the restore does not echo the code"
+
+
+def test_a_backup_of_a_one_megabyte_line_holds_only_its_secret(sandbox, install):
+    path = install.files / "long.txt"
+    path.write_text("x" * 500000 + " GITHUB_TOKEN=" + token() + " " + "y" * 500000 + "\n")
+    sandbox.run("--apply", str(path))
+    size = sum(p.stat().st_size for p in install.ages())
+    assert 0 < size < 4096, f"a backup of a one-megabyte line holds only its secret ({size} bytes)"
+
+
+def test_the_sweep_removes_a_deleted_files_backups_and_keeps_a_month_old_one_of_a_file_still_there(sandbox, install):
+    long = install.files / "long.txt"
+    long.write_text("x" * 500000 + " GITHUB_TOKEN=" + token() + "\n")
+    sandbox.run("--apply", str(long))
+    kept, _ = install.secret_file("kept.txt")
+    sandbox.run("--apply", str(kept))
+    month_ago = time.time() - 30 * 86400
+    for age in install.ages():
+        os.utime(age, (month_ago, month_ago))
+    long.unlink()
+    sweep(sandbox)
+    assert len(install.ages()) == 1 and install.paths() == [kept], \
+        f"the sweep removes a deleted file's backups and keeps a month-old one of a file still there: {sorted(install.backups.iterdir())}"
+
+
+def test_a_partial_restore_keeps_what_it_could_not_place_and_the_sweep_removes_it_with_the_file(sandbox, install):
+    # A redacted line changed since: the restore puts back what it can and keeps the
+    # rest of the backup for as long as the file exists.
+    path, _ = install.secret_file("edited.txt", f"GITHUB_TOKEN={token()}\nGITHUB_TOKEN={token()}\n")
+    first = path.read_text().splitlines()[0]
+    sandbox.run("--apply", str(path))
+    path.write_text("GITHUB_TOKEN=[redacted]\nGITHUB_TOKEN=[redacted] edited\n")
+    result = install.restore(path)
+    key = next(p.stem for p in install.backups.glob("*.path") if p.read_text().strip() == str(path))
+    assert path.read_text().splitlines()[0] == first and "1 no longer there" in result.output \
+        and list(install.backups.glob(f"{key}.*.unplaced")), f"a partial restore keeps what it could not place: {result}"
+    path.unlink()
+    shutil.rmtree(sandbox.state.parent / "restored", ignore_errors=True)
+    sweep(sandbox)
+    assert not list(install.backups.glob(f"{key}.*")), \
+        f"and the sweep removes it with the file: {sorted(install.backups.iterdir())}"
+
+
+def test_an_old_format_backup_goes_after_14_days(sandbox, install):
+    # It names no file and is not read: it goes once it is as old as that format kept
+    # one, and a newer one stays.
+    install.backups.mkdir(parents=True)
+    old, new = install.backups / "00000000000000aa.1.age", install.backups / "00000000000000bb.2.age"
+    old.touch()
+    new.touch()
+    then = time.time() - 15 * 86400
+    os.utime(old, (then, then))
+    sweep(sandbox)
+    assert not old.exists() and new.exists(), f"an old-format backup goes after 14 days: {sorted(install.backups.iterdir())}"
+
+
+def test_a_second_setups_code_opens_the_later_backups_only(sandbox, install, monkeypatch):
+    # A second setup starts a new code: it opens the backups made after it, and only
+    # the first code opens those made before.
+    kept, kept_original = install.secret_file("kept.txt")
+    sandbox.run("--apply", str(kept))
+    second, public = new_key(sandbox, "second.key")
+    (sandbox.config / "backup-recipients.txt").write_text(public)
+    later, later_original = install.secret_file("later.txt")
+    sandbox.run("--apply", str(later))
+    result = restore_with(recovery_code(second), kept, later)
+    assert f"FAILED {kept}: the recovery code does not open" in result.output \
+        and later.read_text() == later_original and "[redacted]" in kept.read_text(), \
+        f"a second setup's code opens the later backups only: {result}"
+    result = restore_with(install.code, kept)
+    assert kept.read_text() == kept_original, f"and the first code still opens the earlier ones: {result}"
+
+
+def test_a_deleted_transcripts_backups_go_and_the_prompt_historys_stay(sandbox, planted):
+    shutil.copytree(planted.orig, sandbox.claude, dirs_exist_ok=True)  # as it was before the first scrub
+    sandbox.run("--apply", "--ended", SID)
+    planted.transcript.unlink()
+    sweep(sandbox)
+    paths = planted.paths()
+    assert planted.transcript not in paths and sandbox.claude / "history.jsonl" in paths, \
+        f"a deleted transcript's backups go, and the prompt history's stay: {paths}"
+
+
+def test_a_key_of_the_users_own_backs_up_and_restores_with_identity(sandbox, install):
+    own, public = new_key(sandbox, "own.key")
+    (sandbox.config / "backup-recipients.txt").write_text(public)
+    path, original = install.secret_file("own.txt")
+    sandbox.run("--apply", str(path))
+    assert "[redacted]" in path.read_text(), "a key of the user's own backs up"
+    result = install.restore(path, identity=own)
+    assert path.read_text() == original, f"and restores with --identity: {result}"
+
+
+def test_a_file_with_no_backup_a_restore_finds_nothing_to_put_back(sandbox, install):
+    path, _ = install.secret_file("none.txt", "GITHUB_TOKEN=[redacted]\n")
+    result = sandbox.run("--restore", str(path))
+    assert result.code != 0 and "nothing to put back" in result.output, \
+        f"a file with no backup: a restore finds nothing to put back: {result}"

@@ -75,6 +75,18 @@ class Result:
         return f"exit {self.code}: {self.output}"
 
 
+def at_terminal(*args):
+    """Run a command on a terminal of its own, answering as tests/at-terminal.py is told.
+
+    For what only a person at a terminal can reach, such as typing the recovery code. It
+    runs in a process of its own, so mutation testing gives it no credit.
+    """
+    guard()
+    proc = subprocess.run([sys.executable, str(REPO / "tests" / "at-terminal.py"), *args],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return Result(proc.returncode, proc.stdout.decode("utf-8", "replace"))
+
+
 class Sandbox:
     def __init__(self, root):
         self.root = root

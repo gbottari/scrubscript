@@ -23,7 +23,8 @@ import time
 import pytest
 
 from conftest import fresh_token, session_id
-from live_support import at_terminal, live, script, split, store
+from conftest import at_terminal
+from live_support import live, script, split
 
 SID = session_id("11111111")
 MARKER = re.compile(r"\[redacted:[0-9a-f]{12}\]")
@@ -39,7 +40,7 @@ def paths(sandbox):
 
 def setup_at_terminal():
     """Turn backups on as a person does; the recovery code --setup shows."""
-    shown = at_terminal("--answer", "Press Enter", "", "--", *script(), "--setup")
+    shown = at_terminal("--answer", "Press Enter", "", "--", *script(), "--setup").output
     found = re.search(r"AGE-SECRET-KEY-1[0-9A-Z]*", shown)
     assert found, f"setup shows a recovery code: {shown}"
     return found.group(0)
@@ -126,7 +127,7 @@ def test_each_piece_is_redacted_with_one_live_backup_each_holding_nothing_readab
 def test_a_restore_puts_every_token_back_offers_to_keep_one_and_a_kept_value_is_not_replaced(sandbox, session):
     t1, t2, t3 = session.tokens
     shown = at_terminal("--answer", "Recovery code: ", session.code, "--answer", "Keep which?", "1",
-                        "--", *script(), "--restore", str(session.transcript))
+                        "--", *script(), "--restore", str(session.transcript)).output
     text = session.transcript.read_text()
     assert t1 in text and t2 in text and session.long.read_text().count(t3) == 3 \
         and all(json.loads(line) for line in text.splitlines()), \
@@ -174,7 +175,7 @@ def test_two_tokens_in_identical_text_each_come_back_in_their_own_place(sandbox,
 def test_each_restored_value_is_offered_to_keep_at_a_terminal(sandbox, twin):
     path, _ = twin
     shown = at_terminal("--answer", "Keep which?", "", "--", *script(), "--restore", "--identity",
-                        str(sandbox.key), str(path))
+                        str(sandbox.key), str(path)).output
     assert len(re.findall(r"^ +[0-9]+  github-pat", shown, re.M)) == 3, f"and each value is offered to keep: {shown}"
 
 
