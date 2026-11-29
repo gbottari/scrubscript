@@ -135,6 +135,14 @@ def test_bad_or_missing_input_is_quiet(world, monkeypatch, payload):
         f"quiet and exit 0 for: {payload or 'empty input'}"
 
 
+def test_a_session_id_that_is_a_path_writes_nothing_outside_the_start_notes(world):
+    payload = json.dumps({"session_id": "../../escape", "source": "startup",
+                          "transcript_path": str(world.file("aaaaaaaa"))})
+    world.hook(payload)
+    assert not (world.started / "../../escape").exists() and not list(world.started.glob("*")), \
+        "an id that is a path is not noted as a session"
+
+
 def test_a_systemd_run_failure_is_logged(world, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "0")
     monkeypatch.setenv("FAKE_EXIT", "1")
@@ -251,13 +259,14 @@ def test_the_sweep_is_due_for_one_of_many_hooks_at_once(sandbox, monkeypatch):
     assert not scrubscript.sweep_is_due(), "and none finds it due again inside the interval"
 
 
-def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_manager):
+def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_manager, claude_process):
     """Which sessions a sweep scrubs, and the next sweep coming back to the ones it left.
 
     Session 1 ended two hours ago with no hook run. Session 2 was written a minute ago by
     a process that is still there. Session 3 is as old as session 1 and was resumed just
     now. Session 4 ended before the day the first sweep looks back over. Session 6 was
-    written a minute ago, and its process is gone.
+    written a minute ago, and its process is gone. Asking whether session 2's process is
+    still there must not signal it: that process is the user's Claude Code.
     """
     for prefix, minutes in (("11111111", 120), ("22222222", 1), ("33333333", 120), ("44444444", 4320),
                             ("66666666", 1)):
@@ -280,6 +289,8 @@ def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_
     assert not world.leaks("11111111") and '"token [redacted]"' in world.file("11111111").read_text(), \
         f"the sweep scrubs a session that ended with no hook run: {result}"
     assert world.leaks("22222222"), "a session written a minute ago is left alone"
+    assert os.waitpid(claude_process, os.WNOHANG) == (0, 0), \
+        "the sweep leaves the Claude Code process it asked about running"
     assert not world.leaks("66666666"), "a session whose process is gone is scrubbed at once, however recent"
     assert world.leaks("33333333"), "an old session resumed a moment ago is left alone"
     assert world.leaks("44444444"), "the first sweep looks back a day, not further"
@@ -298,6 +309,21 @@ def test_a_sweep_scrubs_what_ended_unseen_and_leaves_what_may_be_live(world, no_
         and not (world.started / sid("33333333")).exists() \
         and "sweep: 2 session(s) scanned, 0 failed, 0 to look at again" in again.output, \
         f"the next sweep comes back to the sessions it left, and drops old start notes: {again}"
+
+
+def test_a_session_a_process_names_is_kept_for_the_next_sweep(world, no_manager, holder):
+    """Too old for the next sweep to find by its time, it is found by the sweep's record."""
+    world.session("88888888", 120)
+    proc = holder(sid("88888888"))
+    first = world.sandbox.run("--sweep")
+    records = list(world.sandbox.state.parent.glob("sweep-*.json"))
+    assert world.leaks("88888888") and len(records) == 1 \
+        and json.loads(records[0].read_text())["rescan"] == [sid("88888888")], \
+        f"a sweep keeps a session a process names for the next sweep: {first}"
+    proc.kill()
+    proc.wait()
+    again = world.sandbox.run("--sweep")
+    assert not world.leaks("88888888"), f"and the next sweep redacts it: {again}"
 
 
 def test_a_second_sweep_leaves_at_once_and_the_one_after_it_does_the_work(world, no_manager, monkeypatch):

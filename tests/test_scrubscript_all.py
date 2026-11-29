@@ -35,6 +35,17 @@ def test_a_full_scrub_is_recorded_and_a_session_written_since_is_rescanned(sandb
     assert not any(session.leaks(r.output) for r in (first, second, third)), "--all prints no key value"
 
 
+def test_a_full_scrub_looks_back_a_quiet_period_for_the_next_one(sandbox, session, monkeypatch):
+    """The record's start is a quiet period before the scrub began, so a session written
+    within the hour after it is still newer than the record."""
+    monkeypatch.setenv("SCRUBSCRIPT_QUIET_MINUTES", "60")
+    sandbox.run("--all", "--apply")
+    with open(session.transcript, "a") as f:
+        f.write(f'{{"c":"token {session.key1}"}}\n')
+    result = sandbox.run("--all")
+    assert "would redact 1 secret" in result.output, f"a session written just after a full scrub is read: {result}"
+
+
 def test_a_session_skipped_as_recent_is_rescanned(sandbox, session, monkeypatch):
     aged(30, session.transcript)
     monkeypatch.setenv("SCRUBSCRIPT_QUIET_MINUTES", "60")

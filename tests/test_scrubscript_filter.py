@@ -4,7 +4,9 @@ over several lines goes as one piece, and text with no secret comes out untouche
 which shapes the stock rules leave alone: Airtable's ids and PostHog's project key.
 """
 
+import base64
 import json
+import re
 import secrets
 import string
 
@@ -29,6 +31,27 @@ def test_filter_redacts_standard_input_and_changes_nothing_else(sandbox):
     for given, expected in cases:
         result = run_split("--filter", stdin=given.encode())
         assert result.out == expected, f"--filter redacts standard input and changes nothing else: {result}"
+
+
+def test_filter_redacts_a_secret_only_base64_holds_on_a_later_line(sandbox):
+    """gitleaks numbers the line it found the secret on, so the text must be cut into lines as it numbers them."""
+    token = fresh_token()
+    blob = base64.b64encode(f"export GITHUB_TOKEN={token}\nexport REGION=us-west-2\n".encode()).decode()
+    result = run_split("--filter", stdin=f"first line\nbase64 of deploy.env: {blob} end\n".encode())
+    found = re.search(r"[A-Za-z0-9+/=]{24,}", result.out)
+    decoded = base64.b64decode(found.group(0)) if found else b""
+    assert result.code == 0 and result.out.startswith("first line\nbase64 of deploy.env: ") \
+        and b"GITHUB_TOKEN=[redacted]\nexport REGION" in decoded and token.encode() not in decoded, \
+        f"--filter redacts a secret only base64 holds, on a later line: {result}"
+
+
+def test_filter_fails_and_prints_nothing_when_a_secret_cannot_be_cut_cleanly(sandbox):
+    """A token that is an object key stays when a key across two strings makes the line be cut per string value."""
+    body = base64.b64encode(bytes(range(7, 70))).decode()
+    given = json.dumps({fresh_token(): 1, "a": BEGIN, "b": body + END}) + "\n"
+    result = run_split("--filter", stdin=given.encode())
+    assert result.code != 0 and result.out == "" and "could not be redacted cleanly" in result.err, \
+        f"--filter fails, and prints nothing, when a secret cannot be cut cleanly: {result}"
 
 
 def test_filter_prints_nothing_when_it_cannot_scan(sandbox, monkeypatch):

@@ -39,6 +39,12 @@ def wait_until(check, what, seconds=120):
         time.sleep(0.1)
 
 
+def running(pid):
+    """Whether the process is there and not a zombie: ps works the same on Linux and macOS."""
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, text=True)
+    return bool(ps.stdout.strip()) and not ps.stdout.strip().startswith("Z")
+
+
 class Ended:
     """A session's end: its transcript, the hook's payload, and the fake systemd-run."""
 
@@ -141,6 +147,14 @@ def test_bad_or_missing_input_schedules_nothing(ended, payload):
     assert ended.end(payload) is None, f"nothing scheduled for: {payload or 'empty input'}"
 
 
+def test_a_session_id_that_is_a_path_schedules_nothing_beside_a_real_transcript(ended):
+    """The id names the unit and the pending lock, so a path in it would lead out of the state folder."""
+    payload = json.dumps({"session_id": "../../escape", "transcript_path": str(ended.transcript)})
+    assert ended.end(payload) is None, "an id that is a path: nothing scheduled"
+    assert not (ended.sandbox.state.parent / "pending" / "../../escape").exists() \
+        and "no session id" in ended.logged(), f"an id that is a path is refused: {ended.logged()}"
+
+
 def test_a_systemd_run_failure_is_logged_and_the_hook_exits_0(ended, monkeypatch):
     monkeypatch.setenv("FAKE_EXIT", "1")
     ended.end(ended.payload("clear"))
@@ -179,7 +193,8 @@ def test_with_no_user_manager_one_detached_scrub_runs_per_session(ended, no_mana
     ended.end(ended.payload("logout"))
     log = ended.logged()
     assert ended.args() is None, "no user manager: nothing handed to systemd-run"
-    assert (ended.sandbox.state.parent / "pending" / SID).stat().st_size, "the pending lock holds a pid"
+    pending = int((ended.sandbox.state.parent / "pending" / SID).read_text())
+    assert running(pending), "the second end leaves the pending scrub running"
     assert log.count("scrub scheduled in 600 s (detached process)") == 1 and \
         "not scheduled (one is already pending)" in log, f"no user manager: one detached scrub per session: {log}"
 
@@ -197,6 +212,9 @@ def test_a_detached_scrub_waits_out_the_delay_then_redacts_and_clears_its_lock(e
     wait_until(lambda: token not in ended.transcript.read_text(), "the detached scrub")
     assert time.monotonic() - began >= 2, "the scrub waits out the delay"
     assert '"token [redacted]"' in ended.transcript.read_text(), "the detached scrub redacts the session"
+    # The scrub must run in the hook's environment, or it reads the user's own config and state.
+    assert list((ended.sandbox.state.parent / "backups").glob("*.age")), \
+        "the detached scrub backs up into the hook's state folder"
     wait_until(lambda: not (ended.sandbox.state.parent / "pending" / SID).exists(), "the lock to clear")
 
 

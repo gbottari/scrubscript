@@ -229,6 +229,32 @@ def claude_process(monkeypatch):
     proc.wait()
 
 
+@pytest.fixture(autouse=True)
+def stays_in_pytest(monkeypatch):
+    """Fail the test if the test's own process calls os.setsid or os._exit.
+
+    detach() calls both, but only in the processes it forks. Called in the process
+    running the tests, they would end it with exit status 0 and pass for a whole run, as
+    under mutmut a mutant that skips the fork did. The pid is taken per test: mutmut runs
+    the tests in a process it forked after loading this file.
+    """
+    me = os.getpid()
+    real_setsid, real_exit = os.setsid, os._exit
+
+    def setsid():
+        if os.getpid() == me:
+            pytest.fail("os.setsid() was called in the process running the tests", pytrace=False)
+        return real_setsid()
+
+    def exit_now(status):
+        if os.getpid() == me:
+            pytest.fail(f"os._exit({status}) was called in the process running the tests", pytrace=False)
+        real_exit(status)
+
+    monkeypatch.setattr(os, "setsid", setsid)
+    monkeypatch.setattr(os, "_exit", exit_now)
+
+
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """A scratch config, state and registry, and an environment that names them."""
