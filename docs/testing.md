@@ -25,8 +25,10 @@ uv run pytest -m real_session
 [mutmut](https://mutmut.readthedocs.io/) changes `scrubscript.py` one small mutation at a time and runs the tests that call the changed function; a mutant that no test fails on marks a behaviour no test checks. It needs Python 3.10 or later.
 
 ```sh
-uv run --python 3.13 mutmut run
+uv run --python 3.13 mutmut run --max-children 2
 uv run --python 3.13 mutmut results
 ```
+
+A run makes about 4,800 mutants. With two children it took about 9 hours on a laptop, and each child, a whole test run, can use up to 900 MB: raise `--max-children` only as far as memory allows. A run that stops goes on from where it was the next time.
 
 mutmut credits a test only with the code it calls in its own process, which is why the tests call `main(argv)` rather than start the script: a mutant in code that only a separate process runs is reported as having no tests. Its work goes to `mutants/`, which git ignores. `mutmut run 'scrubscript.x_sessions_of*'` limits a run to the functions named.
