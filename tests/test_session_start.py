@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 import scrubscript
-from conftest import REPO, fresh_token, session_id
+from conftest import REPO, fresh_token, many_processes, session_id
 
 
 def sid(prefix):
@@ -218,6 +218,7 @@ def test_a_hook_run_by_a_real_parent_records_it_and_the_sweep_reads_it_back(worl
         f"and scrubs it at once once the process is gone: {result}"
 
 
+@many_processes
 def test_sessions_starting_together_start_one_sweep(world, no_manager, monkeypatch):
     """Eight hooks at once, in processes of their own: the race is between processes."""
     monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "10")

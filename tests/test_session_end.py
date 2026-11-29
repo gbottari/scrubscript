@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 import scrubscript
-from conftest import REPO, fresh_token, session_id
+from conftest import REPO, fresh_token, many_processes, session_id
 
 SID = session_id("11111111")
 
@@ -278,6 +278,8 @@ def blocked_on(path):
                if "->" in line and line.split()[-3].endswith(f":{inode}"))
 
 
+# The threaded test above is the one mutmut sees.
+@many_processes
 def test_hook_processes_racing_the_move_lose_no_line(sandbox, monkeypatch):
     """The same race between twenty hook processes, as Claude Code runs them, not threads."""
     big = sandbox.root / "big.log"

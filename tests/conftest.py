@@ -66,6 +66,15 @@ load_quarantined()
 
 
 
+# For a test that starts many scrubscript processes at once. mutmut runs the tests against
+# a copy of scrubscript.py that holds every mutant, about a hundred times its size, and
+# Python compiles a script anew in each process that runs it: about 1 GB and two seconds
+# each, where a plain process takes 34 MB. Eight at once passed a 5 GB memory cap. mutmut
+# credits a test only with code run in the test's own process, so it loses nothing.
+many_processes = pytest.mark.skipif(bool(os.environ.get("MUTANT_UNDER_TEST")),
+                                    reason="many processes at once, each about 1 GB under mutmut")
+
+
 def fresh_token():
     """A GitHub token made at run time, so the tree holds no credential-shaped literal."""
     return "gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36]
