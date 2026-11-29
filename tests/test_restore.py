@@ -380,6 +380,27 @@ def test_a_key_of_the_users_own_backs_up_and_restores_with_identity(sandbox, ins
     assert path.read_text() == original, f"and restores with --identity: {result}"
 
 
+def test_a_restored_file_of_a_session_in_use_stays_queued_until_a_sweep_redacts_it(sandbox, install, holder):
+    """A restore keeps the file's time, so only the queue leads a sweep back to it."""
+    install.transcript.parent.mkdir(parents=True)
+    value = token()
+    install.transcript.write_text(json.dumps({"m": f"token {value}"}) + "\n")
+    sandbox.run("--apply", "--ended", SID)
+    result = install.restore(install.transcript)
+    queue = sandbox.state.parent / "restored"
+    assert value in install.transcript.read_text() and len(list(queue.iterdir())) == 1, \
+        f"a restore puts the value back and queues the file: {result}"
+    proc = holder(SID)
+    held = sweep(sandbox)
+    assert value in install.transcript.read_text() and len(list(queue.iterdir())) == 1, \
+        f"a sweep while a process names the session leaves the file queued: {held}"
+    proc.kill()
+    proc.wait()
+    again = sweep(sandbox)
+    assert value not in install.transcript.read_text() and not list(queue.iterdir()), \
+        f"and the next sweep redacts it and empties the queue: {again}"
+
+
 def test_a_file_with_no_backup_a_restore_finds_nothing_to_put_back(sandbox, install):
     path, _ = install.secret_file("none.txt", "GITHUB_TOKEN=[redacted]\n")
     result = sandbox.run("--restore", str(path))
