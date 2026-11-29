@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 import scrubscript
-from conftest import REPO, fresh_token, session_id
+from conftest import REPO, fresh_token, many_processes, session_id
 
 SID = session_id("11111111")
 
@@ -278,11 +278,8 @@ def blocked_on(path):
                if "->" in line and line.split()[-3].endswith(f":{inode}"))
 
 
-# Under mutmut every process that runs scrubscript loads all of its mutants and mutmut
-# itself, several times a plain process's memory, and twenty at once need gigabytes. mutmut
-# credits a test only with what runs in the test's own process, so it loses nothing here:
-# the threaded test above is the one it sees.
-@pytest.mark.skipif(bool(os.environ.get("MUTANT_UNDER_TEST")), reason="twenty processes at once, each several times its size under mutmut")
+# The threaded test above is the one mutmut sees.
+@many_processes
 def test_hook_processes_racing_the_move_lose_no_line(sandbox, monkeypatch):
     """The same race between twenty hook processes, as Claude Code runs them, not threads."""
     big = sandbox.root / "big.log"
