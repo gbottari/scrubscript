@@ -2509,9 +2509,17 @@ def sweep():
     STATE.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(STATE.parent / "sweep.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return 0
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        return sweep_held()
+    finally:
+        os.close(lock)  # and with it the lock, which a caller that goes on would keep
+
+
+def sweep_held():
+    """sweep(), once it holds the lock."""
     prune_backups()
     reason = not_redacting()
     if reason:
@@ -2585,7 +2593,7 @@ def sweep():
     return 0
 
 
-def main():
+def main(argv=None):
     # No abbreviations: a flag this program does not have must not be read as one it has.
     parser = argparse.ArgumentParser(prog="scrubscript", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"scrubscript {__version__}")
@@ -2619,7 +2627,7 @@ def main():
                         help="as a Claude Code SessionStart hook: start a sweep when one is due")
     parser.add_argument("--sweep", action="store_true",
                         help="scrub the sessions written since the last sweep that are no longer in use")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.session_end:
         session_end()
         return
