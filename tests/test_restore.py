@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from conftest import REPO, at_terminal, fresh_token, session_id
 
 SID = session_id("11111111")
@@ -334,21 +334,30 @@ def test_an_old_format_backup_goes_after_14_days(sandbox, install):
     assert not old.exists() and new.exists(), f"an old-format backup goes after 14 days: {sorted(install.backups.iterdir())}"
 
 
-def test_a_second_setups_code_opens_the_later_backups_only(sandbox, install, monkeypatch):
-    # A second setup starts a new code: it opens the backups made after it, and only
-    # the first code opens those made before.
+def setup_at_terminal():
+    """Run --setup at a terminal, as a person would; the recovery code it showed, or None."""
+    shown = at_terminal("--answer", "Press Enter", "", "--", sys.executable, str(REPO / "scrubscript.py"), "--setup")
+    found = re.search(r"AGE-SECRET-KEY-1[0-9A-Z]+", shown.output)
+    return found.group(0) if found else None
+
+
+def test_a_second_setups_code_opens_the_later_backups_only(sandbox, install):
+    # A second setup on an install that has one starts a new code: it opens the backups
+    # made after it, and only the first code opens those made before.
     kept, kept_original = install.secret_file("kept.txt")
     sandbox.run("--apply", str(kept))
-    second, public = new_key(sandbox, "second.key")
-    (sandbox.config / "backup-recipients.txt").write_text(public)
+    second = setup_at_terminal()
+    assert second and second != install.code, f"a second setup shows a new code: {second}"
     later, later_original = install.secret_file("later.txt")
     sandbox.run("--apply", str(later))
-    result = restore_with(recovery_code(second), kept, later)
+    result = restore_with(second, kept, later)
     assert f"FAILED {kept}: the recovery code does not open" in result.output \
         and later.read_text() == later_original and "[redacted]" in kept.read_text(), \
         f"a second setup's code opens the later backups only: {result}"
     result = restore_with(install.code, kept)
     assert kept.read_text() == kept_original, f"and the first code still opens the earlier ones: {result}"
+    third = setup_at_terminal()
+    assert third and third not in (second, install.code), f"a third setup shows a code of its own: {third}"
 
 
 def test_a_deleted_transcripts_backups_go_and_the_prompt_historys_stay(sandbox, planted):
