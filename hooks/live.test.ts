@@ -94,6 +94,27 @@ test('a scan that did not start does not promise the scrub at the end of the ses
   expect(shown[0]).toContain('--doctor')
 })
 
+test('a Claude Code with no session.info names its version as the cause, once, and not the scan', ON, async ($, on) => {
+  // An engine older than 2.1.326: nothing answers session.info.
+  const shown: string[] = []
+  on('process.run', () => ({ value: filterRan(0) }))
+  on('ui.log', (_: unknown, e: any) => {
+    if (e.to !== 'debug') shown.push(e.text)
+    return { value: undefined }
+  })
+  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
+
+  const sent = await $.prompt.submit(TYPED)
+  await $.prompt.submit(TYPED)
+
+  expect(sent.text).toBe(PROMPT)
+  expect(shown.length).toBe(1)
+  expect(shown[0]).toContain('needs Claude Code 2.1.326 or later')
+  expect(shown[0]).toContain('still runs')
+  expect(shown[0]).not.toContain('did not start, or did not finish')
+  expect(shown[0]).not.toContain('--doctor')
+})
+
 test('a session with no transcript is reported, since nothing can be backed up', ON, async ($, on) => {
   const shown = session(on, () => filterRan(0), '')
 
