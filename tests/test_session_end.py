@@ -204,6 +204,9 @@ def test_a_detached_scrub_waits_out_the_delay_then_redacts_and_clears_its_lock(e
     wait_until(lambda: token not in ended.transcript.read_text(), "the detached scrub")
     assert time.monotonic() - began >= 2, "the scrub waits out the delay"
     assert '"token [redacted]"' in ended.transcript.read_text(), "the detached scrub redacts the session"
+    # The scrub must run in the hook's environment, or it reads the user's own config and state.
+    assert list((ended.sandbox.state.parent / "backups").glob("*.age")), \
+        "the detached scrub backs up into the hook's state folder"
     wait_until(lambda: not (ended.sandbox.state.parent / "pending" / SID).exists(), "the lock to clear")
 
 
