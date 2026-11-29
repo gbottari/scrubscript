@@ -13,6 +13,7 @@ it from the key file backups_on made; the setup itself is the backup suite's to 
 
 import base64
 import collections
+import getpass
 import hashlib
 import json
 import math
@@ -26,6 +27,7 @@ from pathlib import Path
 
 import pytest
 from conftest import REPO, at_terminal, fresh_token, session_id
+from live_support import live, store
 
 SID = session_id("11111111")
 
@@ -241,6 +243,10 @@ def test_a_restore_without_a_terminal_refuses_to_ask_for_the_code(sandbox, grown
         f"a restore without a terminal refuses to ask for the code: {result}"
     assert f"{REPO}/scrubscript.py --restore {changed[0]}" in result.output, \
         f"a refused restore prints the command to run in a terminal: {result}"
+    assert result.err.startswith("scrubscript: run --restore without --identity yourself, in a terminal and outside "
+                                 "Claude Code: the recovery code it asks for would otherwise be written to a "
+                                 "session's transcript and sent to the model. The command to run there:\n"), \
+        f"a refused restore says why: {result}"
 
 
 def test_a_restore_inside_claude_code_refuses_to_ask_for_the_code(grown, monkeypatch):
@@ -399,6 +405,75 @@ def test_a_restored_file_of_a_session_in_use_stays_queued_until_a_sweep_redacts_
     again = sweep(sandbox)
     assert value not in install.transcript.read_text() and not list(queue.iterdir()), \
         f"and the next sweep redacts it and empties the queue: {again}"
+
+
+def at_own_terminal(module):
+    module.at_own_terminal = lambda: True
+
+
+def restore_typing(sandbox, monkeypatch, code, *files):
+    """Restore in-process at a stand-in terminal, typing the code and keeping nothing; (result, prompts shown).
+
+    The in-process twin of restore_with, which mutation testing can see. The code is
+    typed with spaces around it, as a paste can bring.
+    """
+    prompts = []
+
+    def typed(prompt):
+        prompts.append(prompt)
+        return f" {code}  "
+
+    monkeypatch.setattr(getpass, "getpass", typed)
+    result = sandbox.run("--restore", *map(str, files), stdin=b"\n", patch=at_own_terminal)
+    return result, prompts
+
+
+def test_in_process_the_typed_code_gives_back_every_original_byte(sandbox, grown, monkeypatch):
+    result, prompts = restore_typing(sandbox, monkeypatch, grown.code, *grown.paths())
+    assert result.code == 0 and not same_tree(grown.claude, grown.orig) and not list(grown.backups.iterdir()), \
+        f"the typed code gives back every original byte: {result} {same_tree(grown.claude, grown.orig)}"
+    assert prompts == ["Recovery code: "], f"the code is asked for once: {prompts}"
+    assert result.output.endswith("Enter keeps none: None kept.\n") and grown.code not in result.output, \
+        f"the values put back are offered to keep, and the code is not echoed: {result}"
+
+
+def test_in_process_a_wrong_typed_code_restores_nothing_and_keeps_every_backup(sandbox, grown, monkeypatch):
+    wrong = recovery_code_of_new_key(grown)
+    before = sorted(grown.backups.iterdir())
+    result, _ = restore_typing(sandbox, monkeypatch, wrong, *grown.paths())
+    assert result.code == 1 and not grown.leftover() and sorted(grown.backups.iterdir()) == before, \
+        f"a wrong typed code restores nothing and keeps every backup: {result}"
+    assert re.search(r"^FAILED .*: the recovery code does not open [0-9a-f]{16}\.[^ ]*\.age$", result.output, re.M) \
+        and "could not open" not in result.output, f"each file says the code does not open its backup: {result}"
+
+
+def test_in_process_the_typed_code_puts_back_a_scrub_and_live_redaction_and_lists_their_values(
+        sandbox, install, monkeypatch):
+    install.transcript.parent.mkdir(parents=True)
+    marked, scrubbed = sorted([token(), token()])
+    store(install.transcript, live(install.transcript, f"export GITHUB_TOKEN={marked} and the rest\n"))
+    with open(install.transcript, "a") as f:
+        f.write(json.dumps({"m": f"token {scrubbed}"}) + "\n")
+    sandbox.run("--apply", "--ended", SID)
+    assert marked not in install.transcript.read_text() and scrubbed not in install.transcript.read_text()
+    result, _ = restore_typing(sandbox, monkeypatch, install.code, install.transcript)
+    text = install.transcript.read_text()
+    assert result.code == 0 and marked in text and scrubbed in text and not install.ages(), \
+        f"the typed code puts back both backups and removes them: {result}"
+    assert "\nThe next sweep redacts these restored values again, unless you keep them:\n" \
+           "    1  github-pat               ghp_...\n    2  github-pat               ghp_...\n" in result.output, \
+        f"both values are offered to keep, under their rule: {result}"
+
+
+def test_in_process_live_backups_the_typed_code_does_not_open_are_counted_and_kept(sandbox, install, monkeypatch):
+    install.transcript.parent.mkdir(parents=True)
+    for _ in range(2):
+        store(install.transcript, live(install.transcript, f"export GITHUB_TOKEN={token()} and the rest\n"))
+    before = install.ages()
+    result, _ = restore_typing(sandbox, monkeypatch, recovery_code_of_new_key(install), install.transcript)
+    assert result.code == 1 and len(before) == 2 and install.ages() == before \
+        and "  2 live backup(s) cannot be opened with this key, and their markers stay\n" in result.output, \
+        f"live backups a wrong code does not open are counted and kept: {result}"
 
 
 def test_a_file_with_no_backup_a_restore_finds_nothing_to_put_back(sandbox, install):

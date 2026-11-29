@@ -6,17 +6,22 @@ backup, and leaves a kept one; --filter passes a kept value too. The kept list h
 value, and removing an entry has the value redacted again.
 """
 
+import builtins
 import collections
 import hashlib
+import importlib
 import json
 import math
 import os
 import re
+import shutil
 import stat
 import sys
+from types import SimpleNamespace
 
 import pytest
 
+import conftest
 from conftest import REPO, at_terminal, fresh_token, session_id
 
 SID = session_id("11111111")
@@ -219,3 +224,76 @@ def test_a_restore_stopped_at_the_keep_prompt_clears_its_mark_and_queues_the_fil
     assert scrubbed.token in path.read_text() and not (restoring.exists() and list(restoring.iterdir())) \
         and scrubbed.queued(), \
         f"a restore stopped at the keep prompt clears its mark and queues the file: {sorted(scrubbed.state.iterdir())}"
+
+
+@pytest.fixture
+def prompt(sandbox, monkeypatch):
+    """scrubscript loaded for the sandbox, at a stand-in terminal whose prompts are answered from prompt.answers."""
+    sandbox.guard()
+    module = importlib.reload(conftest.scrubscript)
+    monkeypatch.setattr(module, "at_own_terminal", lambda: True)
+    asked = SimpleNamespace(module=module, answers=[], prompts=[])
+
+    def answer(text):
+        asked.prompts.append(text)
+        return asked.answers.pop(0)
+
+    monkeypatch.setattr(builtins, "input", answer)
+    return asked
+
+
+KEPT_HEADER = "# Values scrubscript keeps, picked at a restore. Remove a line to have the value redacted again.\n"
+KEEP_WHICH = "Keep which? Their numbers, separated by spaces; Enter keeps none: "
+
+
+def kept_entry(rule, starts, value):
+    return {"rule": rule, "starts": starts, "sha256": hashlib.sha256(value).hexdigest()}
+
+
+def test_the_keep_prompt_lists_by_rule_then_value_and_keeps_what_is_picked_once(sandbox, prompt, capsys):
+    # Given out of order, with a byte that is not UTF-8 in one value's first four. Not a
+    # number, out of range and repeated answers are passed over; the last one listed can
+    # be picked. The config folder is not there yet.
+    shutil.rmtree(sandbox.config.parent)
+    late, early, other = b"cccc-late", b"bb\xffb-early", b"aaaa-other"
+    values = {late: "rule-a", early: "rule-a", other: "rule-b"}
+    prompt.answers = ["x 99 0 3 3 1"]
+    prompt.module.choose_kept(values)
+    kept = prompt.module.KEPT
+    assert capsys.readouterr().out == (
+        "\nThe next sweep redacts these restored values again, unless you keep them:\n"
+        "    1  rule-a                   bb�b...\n"
+        "    2  rule-a                   cccc...\n"
+        "    3  rule-b                   aaaa...\n"
+        f"Kept 2 value(s), in {kept}.\n"), "the keep prompt lists each value by rule, then value, and says what it kept"
+    assert prompt.prompts == [KEEP_WHICH], f"it asks once which to keep: {prompt.prompts}"
+    entries = [kept_entry("rule-a", "bb�b", early), kept_entry("rule-b", "aaaa", other)]
+    assert kept.read_text() == KEPT_HEADER + "".join(json.dumps(e) + "\n" for e in entries), \
+        f"the kept list holds a header, then the rule, four characters and digest of each one picked: {kept.read_text()}"
+    assert stat.S_IMODE(kept.stat().st_mode) == 0o600, "only the user can read the kept list"
+
+    # A second restore keeping one value already kept and one new adds only the new one.
+    prompt.answers = ["2 1"]
+    prompt.module.choose_kept(values)
+    assert capsys.readouterr().out.endswith(f"Kept 2 value(s), in {kept}.\n")
+    assert kept.read_text() == KEPT_HEADER + "".join(
+        json.dumps(e) + "\n" for e in entries + [kept_entry("rule-a", "cccc", late)]), \
+        f"a value already kept is not written again, nor the header: {kept.read_text()}"
+
+
+@pytest.mark.parametrize("answer", ["", "0 2 x"], ids=["Enter", "none listed"])
+def test_the_keep_prompt_answered_with_none_it_lists_keeps_none(sandbox, prompt, capsys, answer):
+    prompt.answers = [answer]
+    prompt.module.choose_kept({b"aaaa-only": "rule-a"})
+    assert capsys.readouterr().out.endswith("    1  rule-a                   aaaa...\nNone kept.\n") \
+        and not prompt.module.KEPT.exists(), f"an answer that picks nothing keeps nothing: {answer!r}"
+
+
+def test_with_no_terminal_or_nothing_restored_the_keep_prompt_asks_nothing(sandbox, prompt, capsys, monkeypatch):
+    prompt.module.choose_kept({})
+    assert capsys.readouterr().out == "", "with nothing restored, nothing is said"
+    monkeypatch.setattr(prompt.module, "at_own_terminal", lambda: False)
+    prompt.module.choose_kept({b"aaaa-one": "rule-a", b"bbbb-two": "rule-a"})
+    assert capsys.readouterr().out == ("2 restored value(s) are redacted again at the next sweep. To keep one, "
+                                       "restore at a terminal and pick it.\n")
+    assert prompt.prompts == [] and not prompt.module.KEPT.exists(), "without a terminal nothing is asked or kept"

@@ -239,6 +239,18 @@ def test_sessions_starting_together_start_one_sweep(world, no_manager, monkeypat
         f"the detached sweep scrubs a session that ended with no hook run: {log}"
 
 
+def test_with_no_user_manager_an_in_process_session_start_runs_the_sweep_detached_at_once(world, no_manager):
+    """The in-process twin of the test above, so mutation testing sees the hook's side."""
+    world.session("11111111", 120)
+    world.hook(world.payload("00000001", "startup"))
+    assert "sweep started (detached process)" in world.logged(), f"the hook starts a detached sweep: {world.logged()}"
+    deadline = time.monotonic() + 120
+    while world.leaks("11111111") or not list(world.sandbox.state.parent.glob("sweep-*.json")):
+        assert time.monotonic() < deadline, f"no sweep ran: {world.logged()}"
+        time.sleep(0.2)
+    assert '"token [redacted]"' in world.file("11111111").read_text(), "the detached sweep scrubs the session"
+
+
 def test_the_sweep_is_due_for_one_of_many_hooks_at_once(sandbox, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "10")
     importlib.reload(scrubscript)
