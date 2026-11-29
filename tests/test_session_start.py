@@ -63,6 +63,7 @@ class World:
         self.args_file.unlink(missing_ok=True)
         result = self.sandbox.run("--session-start", stdin=payload.encode())
         assert result.code == 0, f"the hook always exits 0: {result}"
+        self.printed = result.out  # standard output alone, which Claude Code reads
         return result.output
 
     def args(self):
@@ -120,9 +121,10 @@ def test_the_registry_follows_claude_config_dir(world, monkeypatch):
 def test_a_start_inside_the_interval_starts_no_sweep_and_is_still_noted(world):
     world.hook(world.payload("aaaaaaaa", "startup"))
     world.sandbox.hook_log.write_text("")
-    world.hook(world.payload("bbbbbbbb", "resume"))
-    assert world.args() is None and world.logged() == "" and (world.started / sid("bbbbbbbb")).exists(), \
-        "a start inside the interval starts no sweep, and is still noted"
+    said = world.hook(world.payload("bbbbbbbb", "resume"))
+    assert world.printed == b"" and world.args() is None and world.logged() == "" \
+        and (world.started / sid("bbbbbbbb")).exists(), \
+        f"a start inside the interval prints nothing, starts no sweep, and is still noted: {said}"
 
 
 @pytest.mark.parametrize("payload", ['{"session_id":"../../etc"}', "{}", "[]", "not json", ""],
@@ -136,9 +138,9 @@ def test_bad_or_missing_input_is_quiet(world, monkeypatch, payload):
 def test_a_systemd_run_failure_is_logged(world, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "0")
     monkeypatch.setenv("FAKE_EXIT", "1")
-    world.hook(world.payload("cccccccc", "startup"))
-    assert f"session={sid('cccccccc')}: no sweep (systemd-run failed" in world.logged(), \
-        "systemd-run failure logged, exit 0"
+    said = world.hook(world.payload("cccccccc", "startup"))
+    assert world.printed == b"" and f"session={sid('cccccccc')}: no sweep (systemd-run failed" in world.logged(), \
+        f"systemd-run failure logged, nothing printed, exit 0: {said}"
 
 
 def test_no_gitleaks_means_no_sweep_and_the_reason_is_logged(world, monkeypatch):

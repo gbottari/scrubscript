@@ -54,7 +54,8 @@ class Ended:
         """Run the hook on a payload; the systemd-run arguments it was given, or None."""
         self.args_file.unlink(missing_ok=True)
         result = self.sandbox.run("--session-end", stdin=payload.encode())
-        assert result.code == 0, f"the hook always exits 0: {result}"
+        # Claude Code reads a hook's standard output, so the hook prints nothing there.
+        assert result.code == 0 and result.out == b"", f"the hook exits 0 and prints nothing: {result}"
         return self.args()
 
     def args(self):
