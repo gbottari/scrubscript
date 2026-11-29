@@ -52,8 +52,10 @@ jobs:
       - run: tests/live-backup-test.sh
       - run: tests/live-restore-test.sh
       - run: tests/marker-test.sh
-      - run: tests/session-path-test.sh
       - run: tests/symlink-test.sh
+      # The suites ported to pytest; the rest above move here one by one.
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: uv run --frozen --python "${{ matrix.python }}" pytest
 
   # The one-line audit a visitor runs: the built package through uvx, with only
   # gitleaks installed.

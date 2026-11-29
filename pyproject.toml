@@ -33,3 +33,17 @@ py-modules = ["scrubscript"]
 
 [tool.setuptools.dynamic]
 version = { attr = "scrubscript.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mutmut]
+source_paths = ["scrubscript.py"]
+pytest_add_cli_args_test_selection = ["tests"]
+
+[dependency-groups]
+dev = [
+    "mutmut>=3.8.1 ; python_full_version >= '3.10'",
+    "pytest>=8.4.2",
+]

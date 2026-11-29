@@ -1,0 +1,153 @@
+"""Shared fixtures: a scratch home for scrubscript, and two ways to run it there.
+
+A test runs scrubscript in-process with sandbox.run(...), which calls main(argv) on a
+freshly loaded module, as a new process would load it. That is what mutation testing
+needs: mutmut credits a mutant's death only to code a test calls in its own process,
+and a test that starts scrubscript.py as a separate process counts for nothing.
+sandbox.cli(...) runs the script by path, for the few checks that are about the
+command line itself.
+"""
+
+import hashlib
+import importlib
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+# A temp folder whose path holds a session id belongs to that session as far as
+# scrubscript can tell, so when that session is live every file under it counts as in
+# use. An agent's scratch folder is such a path: run the tests from the system's.
+if SESSION_ID.search(tempfile.gettempdir()):
+    os.environ["TMPDIR"] = "/tmp"
+    tempfile.tempdir = None
+
+import scrubscript  # noqa: E402  (after the temp folder is settled)
+
+
+def fresh_token():
+    """A GitHub token made at run time, so the tree holds no credential-shaped literal."""
+    return "gh" "p_" + hashlib.sha256(os.urandom(16)).hexdigest()[:36]
+
+
+def session_id(prefix):
+    """A session id unique to this run: a suite running beside this one names none of it."""
+    return f"{prefix}-2222-4333-8444-{os.getpid():012d}"
+
+
+@dataclass
+class Result:
+    code: int
+    output: str  # standard output and standard error, in the order written
+
+    def __str__(self):
+        return f"exit {self.code}: {self.output}"
+
+
+class Sandbox:
+    def __init__(self, root):
+        self.root = root
+        self.claude = root / "claude"
+        self.projects = self.claude / "projects"
+        self.state = root / "state" / "last-full-scrub.json"
+        self.hook_log = root / "log"
+        self.registry = root / "registry"
+        self.config = root / "config" / "scrubscript"
+        self.bin = root / "bin"
+        self.key = None
+        for folder in (self.bin, self.registry, self.config, self.projects):
+            folder.mkdir(parents=True)
+
+    def tool(self, name, script):
+        """Put a command on PATH ahead of the real one."""
+        path = self.bin / name
+        path.write_text(script)
+        path.chmod(0o755)
+
+    def backups_on(self):
+        """Make an age key and turn backups on with its public half; the key's path."""
+        self.key = self.root / "backup.key"
+        subprocess.run(["age-keygen", "-o", str(self.key)], check=True, capture_output=True)
+        public = subprocess.run(["age-keygen", "-y", str(self.key)], check=True, capture_output=True, text=True)
+        (self.config / "backup-recipients.txt").write_text(public.stdout)
+        return self.key
+
+    def run(self, *argv, stdin=b""):
+        """Run main(argv) in-process on a fresh load of scrubscript; its exit code and output."""
+        saved_env, saved_argv = dict(os.environ), sys.argv
+        saved = sys.stdin, sys.stdout, sys.stderr
+        sink = io.BytesIO()
+        out = io.TextIOWrapper(sink, encoding="utf-8", write_through=True)
+        sys.stdin = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
+        sys.stdout = sys.stderr = out
+        sys.argv = [str(REPO / "scrubscript.py"), *argv]
+        code = 0
+        try:
+            importlib.reload(scrubscript).main(list(argv))
+        except SystemExit as stop:
+            code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
+            if not isinstance(stop.code, (int, type(None))):
+                print(stop.code)
+        finally:
+            sys.stdin, sys.stdout, sys.stderr = saved
+            sys.argv = saved_argv
+            os.environ.clear()
+            os.environ.update(saved_env)
+        return Result(code, sink.getvalue().decode("utf-8", "replace"))
+
+    def cli(self, *argv, stdin=b""):
+        """Run scrubscript.py by path in a process of its own."""
+        proc = subprocess.run([sys.executable, str(REPO / "scrubscript.py"), *argv], input=stdin,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return Result(proc.returncode, proc.stdout.decode("utf-8", "replace"))
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    """A scratch config, state and registry, and an environment that names them."""
+    box = Sandbox(tmp_path.resolve())
+    # No systemd user manager: work that would go to a unit runs as a detached process.
+    box.tool("systemd-run", "#!/bin/sh\nexit 1\n")
+    monkeypatch.setenv("PATH", f"{box.bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(box.claude))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(box.config.parent))
+    # Nothing of the developer's own setup or session: its settings, or the CLAUDECODE
+    # that makes --apply refuse.
+    for name in [n for n in os.environ if n.startswith("SCRUBSCRIPT_")] + ["CLAUDECODE", "XDG_STATE_HOME"]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SCRUBSCRIPT_HOOK_LOG", str(box.hook_log))
+    monkeypatch.setenv("SCRUBSCRIPT_STATE", str(box.state))
+    monkeypatch.setenv("SCRUBSCRIPT_REGISTRY", str(box.registry))
+    yield box
+    monkeypatch.undo()
+    importlib.reload(scrubscript)
+
+
+@pytest.fixture
+def holder():
+    """Start a process whose command line names a session, as a running claude does."""
+    procs = []
+
+    def hold(sid):
+        # Named python3, not by its path: the path of a virtual environment in a checkout
+        # holds "scrubscript", and a command line that does is taken for a scrub run.
+        proc = subprocess.Popen(["python3", "-c", "import time; print(flush=True); time.sleep(120)",
+                                 "--resume", sid], executable=sys.executable, stdout=subprocess.PIPE)
+        proc.stdout.readline()  # it is running
+        procs.append(proc)
+        return proc
+
+    yield hold
+    for proc in procs:
+        proc.kill()
+        proc.wait()
+
