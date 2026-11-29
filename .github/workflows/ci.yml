@@ -44,7 +44,7 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install age
       - uses: astral-sh/setup-uv@v10.4.0
-      - run: uv run --frozen --python "${{ matrix.python }}" pytest
+      - run: uv run --frozen --python "${{ matrix.python }}" pytest --durations=20
 
   # The one-line audit a visitor runs: the built package through uvx, with only
   # gitleaks installed.
