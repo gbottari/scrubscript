@@ -135,6 +135,14 @@ def test_bad_or_missing_input_is_quiet(world, monkeypatch, payload):
         f"quiet and exit 0 for: {payload or 'empty input'}"
 
 
+def test_a_session_id_that_is_a_path_writes_nothing_outside_the_start_notes(world):
+    payload = json.dumps({"session_id": "../../escape", "source": "startup",
+                          "transcript_path": str(world.file("aaaaaaaa"))})
+    world.hook(payload)
+    assert not (world.started / "../../escape").exists() and not list(world.started.glob("*")), \
+        "an id that is a path is not noted as a session"
+
+
 def test_a_systemd_run_failure_is_logged(world, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_SWEEP_MINUTES", "0")
     monkeypatch.setenv("FAKE_EXIT", "1")

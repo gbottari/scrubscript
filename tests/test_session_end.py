@@ -147,6 +147,14 @@ def test_bad_or_missing_input_schedules_nothing(ended, payload):
     assert ended.end(payload) is None, f"nothing scheduled for: {payload or 'empty input'}"
 
 
+def test_a_session_id_that_is_a_path_schedules_nothing_beside_a_real_transcript(ended):
+    """The id names the unit and the pending lock, so a path in it would lead out of the state folder."""
+    payload = json.dumps({"session_id": "../../escape", "transcript_path": str(ended.transcript)})
+    assert ended.end(payload) is None, "an id that is a path: nothing scheduled"
+    assert not (ended.sandbox.state.parent / "pending" / "../../escape").exists() \
+        and "no session id" in ended.logged(), f"an id that is a path is refused: {ended.logged()}"
+
+
 def test_a_systemd_run_failure_is_logged_and_the_hook_exits_0(ended, monkeypatch):
     monkeypatch.setenv("FAKE_EXIT", "1")
     ended.end(ended.payload("clear"))
