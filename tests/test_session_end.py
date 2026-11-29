@@ -14,6 +14,7 @@ import signal
 import stat
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -248,6 +249,43 @@ def test_a_full_log_moves_aside_once_losing_no_line_of_any_writer(sandbox, monke
     old = moved.read_text()
     assert "second 00001 " in old and "first " not in old and not big.with_name("big.log.2").exists() \
         and len(big.read_text().splitlines()) == 1, "the next move replaces the old lines: two files at most"
+
+
+def blocked_on(path):
+    """How many processes wait for a lock on path, from the kernel's lock table; Linux only."""
+    inode = os.stat(path).st_ino
+    return sum(1 for line in Path("/proc/locks").read_text().splitlines()
+               if "->" in line and line.split()[-3].endswith(f":{inode}"))
+
+
+def test_hook_processes_racing_the_move_lose_no_line(sandbox, monkeypatch):
+    """The same race between twenty hook processes, as Claude Code runs them, not threads."""
+    import fcntl
+    import subprocess
+    import sys
+    big = sandbox.root / "big.log"
+    monkeypatch.setenv("SCRUBSCRIPT_HOOK_LOG", str(big))
+    fill(big, "first")
+    holder = os.open(big, os.O_WRONLY | os.O_APPEND)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    hooks = [subprocess.Popen([sys.executable, str(REPO / "scrubscript.py"), "--session-end"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+             for _ in range(20)]
+    for hook in hooks:
+        hook.stdin.write(b"{}")
+        hook.stdin.close()
+    if Path("/proc/locks").exists():
+        wait_until(lambda: blocked_on(big) == 20, "every hook to wait at the lock", seconds=30)
+    else:
+        time.sleep(3)  # no lock table to read: give the hooks time to reach the lock
+    os.close(holder)
+    outputs = [hook.communicate(timeout=60)[0] for hook in hooks]
+    moved = big.with_name("big.log.1")
+    ends = sum(path.read_text().count("SessionEnd reason=? session=?: no session id") for path in (big, moved))
+    assert all(hook.returncode == 0 for hook in hooks) and not any(outputs), f"every hook exits 0 quietly: {outputs}"
+    assert moved.read_text().startswith("first 00001") and "\nfirst 12000 " in moved.read_text() \
+        and big.stat().st_size < 100000 and ends == 20, \
+        f"a full log moves aside once, losing no line of any hook process: {ends} of 20 hook lines"
 
 
 def test_doctor_finds_the_last_session_end_line_in_the_moved_log(sandbox, monkeypatch):
