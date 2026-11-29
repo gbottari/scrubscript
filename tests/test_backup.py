@@ -175,6 +175,49 @@ def test_no_choice_a_sweep_by_hand_scrubs_nothing_and_keeps_the_wait(sandbox, un
         f"no choice: a sweep scrubs nothing and records nothing: {result}"
 
 
+def test_the_first_sweep_after_a_wait_looks_back_a_day_before_the_wait_began(sandbox, world):
+    # The wait began five days ago. A session last written five and a half days ago is
+    # in the look-back; one written seven days ago is not.
+    world.sweep_not_due()
+    (world.state / "waiting-since").touch()
+    then = time.time() - 5 * 86400
+    os.utime(world.state / "waiting-since", (then, then))
+    world.session("33333333", 5 * 1440 + 720)
+    world.session("44444444", 7 * 1440)
+    sandbox.backups_on()
+    result = sweep(sandbox)
+    assert result.code == 0 and not world.leaks("33333333") and world.leaks("44444444"), \
+        f"the first sweep after a wait looks back to a day before it began, and no further: {result}"
+    assert not (world.state / "waiting-since").exists(), "and clears the mark of the wait"
+
+
+class Tty:
+    def __init__(self, tty):
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+@pytest.mark.parametrize("claudecode, stdin, stdout, own", [
+    (None, True, True, True),
+    ("1", True, True, False),
+    (None, False, True, False),
+    (None, True, False, False),
+], ids=["a terminal", "inside Claude Code", "input not a terminal", "output not a terminal"])
+def test_at_own_terminal_needs_both_streams_on_a_terminal_and_no_claude_code(monkeypatch, claudecode, stdin, stdout, own):
+    """The unit twin of the refusal tests run at a real terminal."""
+    if claudecode:
+        monkeypatch.setenv("CLAUDECODE", claudecode)
+    else:
+        monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.setattr(sys, "stdin", Tty(stdin))
+    monkeypatch.setattr(sys, "stdout", Tty(stdout))
+    found = conftest.scrubscript.at_own_terminal()
+    monkeypatch.undo()
+    assert found is own
+
+
 def listing(folder):
     """Every path under a folder, so a refusal can be shown to have written nothing there."""
     return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
