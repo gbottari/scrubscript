@@ -1995,10 +1995,11 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
 
-# Raise it with any change that lets the scan find or redact what it missed before, such as
-# reading JSON strings decoded or redacting a percent-encoded secret: a session recorded as
-# scrubbed was only read the earlier way.
-SCAN_VERSION = 3
+# Raise it with any change that lets the scan find what it missed before, such as reading
+# JSON strings decoded: a session recorded as scrubbed was only read the earlier way. A
+# change that redacts what a scan already found and left needs none: --all rescans every
+# session it left unfinished.
+SCAN_VERSION = 2
 
 
 def fingerprint():
