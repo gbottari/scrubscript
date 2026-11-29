@@ -1638,12 +1638,13 @@ TEMPORARY_ALLOWLIST = f"""
 description = "scrubscript's temporary files"
 paths = ['''(?:^|/)\\.[^/]+\\.[a-z0-9_]{{8}}{re.escape(TEMPORARY_MARK)}$''']
 """
-# A copy last written this long ago was left by a run that was killed. A scrub writes its
-# copy line by line, and a scrub of a 589 MB transcript took minutes; after the last line
-# it only seals the backup and renames. A day is far past any run still at work, and a
-# copy removed under a run that is, as across a suspend, only fails that run's rename:
+# A copy last written this long ago was left by a run that was killed. It must not stay
+# long: a killed restore's copy holds the restored values in plain text, and no scan reads
+# a marked copy. A run writes its copy line by line, and after the last line only seals
+# the backup and renames, so a copy not written to for an hour is dead. A copy removed
+# under a run that is still alive, as across a suspend, only fails that run's rename:
 # the original stays as it was.
-LEFTOVER_SECONDS = 86400
+LEFTOVER_SECONDS = 3600
 
 
 def temporary_beside(path):

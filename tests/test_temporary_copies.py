@@ -1,5 +1,5 @@
 """The copy a scrub or restore writes beside a file before it replaces it: named with a
-mark no other tool uses, kept out of every scan, and, once a kill has left it a day, removed
+mark no other tool uses, kept out of every scan, and, once a kill has left it an hour, removed
 by the sweep. A file without the mark is never removed, however much it looks like one.
 """
 
@@ -11,7 +11,7 @@ from pathlib import Path
 from conftest import fresh_token
 from scrubscript_support import aged, session  # noqa: F401  (a fixture)
 
-DAY_MINUTES = 24 * 60
+HOUR_MINUTES = 60
 
 
 def marked(beside):
@@ -29,7 +29,7 @@ def test_a_scrub_writes_its_copy_under_a_marked_name(sandbox, session, monkeypat
         f"the transcript is replaced from a copy whose name carries the mark: {copies} {result}"
 
 
-def test_a_sweep_removes_only_marked_copies_a_day_old(sandbox, session):
+def test_a_sweep_removes_only_marked_copies_an_hour_old(sandbox, session):
     subagent = session.proj / session.sid / "subagents" / "agent-a.jsonl"
     subagent.parent.mkdir()
     subagent.write_text("{}\n")
@@ -38,23 +38,23 @@ def test_a_sweep_removes_only_marked_copies_a_day_old(sandbox, session):
     edited.write_text("notes\n")
     old = [marked(session.transcript), marked(subagent), marked(edited)]
     fresh = marked(session.tool_result)
-    day_less_an_hour = fresh.with_name(f".{session.tool_result.name}.a1b2c3d4.scrubscript-tmp")
+    hour_less_five_minutes = fresh.with_name(f".{session.tool_result.name}.a1b2c3d4.scrubscript-tmp")
     # What a scrub before the mark left, and what an editor or another tool leaves.
     unmarked = [subagent.with_name(f".{subagent.name}.k3q_8z0w"), subagent.with_name(f".{subagent.name}.swp"),
                 subagent.with_name(f".{subagent.name}.k3q_8z0w.scrubscript-tmp.bak"),
                 subagent.with_name(f"{subagent.name}.k3q_8z0w.scrubscript-tmp")]
-    for path in old + [fresh, day_less_an_hour] + unmarked:
+    for path in old + [fresh, hour_less_five_minutes] + unmarked:
         path.write_text("{}\n")
     outside = sandbox.root / "elsewhere.txt"
     outside.write_text("kept\n")
     link = marked(session.proj / "linked.jsonl")
     link.symlink_to(outside)
-    aged(2 * DAY_MINUTES, *old, *unmarked, link)
-    aged(30, fresh)
-    aged(DAY_MINUTES - 60, day_less_an_hour)
+    aged(2 * HOUR_MINUTES, *old, *unmarked, link)
+    aged(1, fresh)
+    aged(HOUR_MINUTES - 5, hour_less_five_minutes)
     result = sandbox.run("--sweep")
-    assert not any(path.exists() for path in old), f"a marked copy a day old is removed: {result}"
-    assert fresh.exists() and day_less_an_hour.exists(), f"a marked copy younger than a day stays: {result}"
+    assert not any(path.exists() for path in old), f"a marked copy an hour old is removed: {result}"
+    assert fresh.exists() and hour_less_five_minutes.exists(), f"a marked copy younger than an hour stays: {result}"
     assert all(path.exists() for path in unmarked), f"no file without the mark is touched: {result}"
     assert link.is_symlink() and outside.read_text() == "kept\n", f"a link is not a copy of ours: {result}"
 
@@ -88,7 +88,7 @@ def test_gitleaks_is_told_to_pass_over_a_marked_copy(sandbox, session):
 def test_doctor_lists_an_unmarked_copy_and_leaves_it(sandbox, session):
     left = session.transcript.with_name(f".{session.transcript.name}.k3q_8z0w")
     left.write_text("{}\n")
-    aged(2 * DAY_MINUTES, left)
+    aged(2 * HOUR_MINUTES, left)
     sandbox.run("--sweep")
     result = sandbox.run("--doctor")
     assert left.exists() and re.search(r"^WARN +1 file\(s\) named like the temporary copy .*" + re.escape(str(left)),
