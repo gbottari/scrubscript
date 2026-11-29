@@ -126,4 +126,4 @@ Nothing is rewritten without `--apply`, and a secret's value is never printed. `
 
 ## 📌 Status
 
-Version 0.2.0, maintained by one person. CI runs the tests on Linux and macOS, with Python 3.9 and 3.13, and one real Claude Code session with the plugin loaded. scrubscript makes no network calls. MIT licence.
+Version 0.3.0, maintained by one person. CI runs the tests on Linux and macOS, with Python 3.9 and 3.13, and one real Claude Code session with the plugin loaded. scrubscript makes no network calls. MIT licence.
