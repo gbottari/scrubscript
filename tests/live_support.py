@@ -4,51 +4,15 @@ live-redaction pieces are filtered with --filter --live, as hooks/live.ts runs i
 then stored in a transcript the way Claude Code writes them.
 """
 
-import importlib
-import io
 import json
-import os
 import sys
-from dataclasses import dataclass
 
-import scrubscript
-from conftest import REPO, guard
-
-
-@dataclass
-class Split:
-    code: int
-    out: bytes  # standard output, byte for byte
-    err: str  # standard error
-
-    def __str__(self):
-        return f"exit {self.code}: {self.out.decode('utf-8', 'replace')} {self.err}"
+from conftest import REPO, run_main
 
 
 def split(*argv, stdin=b""):
-    """Run main(argv) in-process like sandbox.run, with standard output and error kept apart."""
-    guard()
-    saved_env, saved_argv = dict(os.environ), sys.argv
-    saved = sys.stdin, sys.stdout, sys.stderr
-    out_bytes, err_bytes = io.BytesIO(), io.BytesIO()
-    out = io.TextIOWrapper(out_bytes, encoding="utf-8", write_through=True)
-    err = io.TextIOWrapper(err_bytes, encoding="utf-8", write_through=True)
-    sys.stdin = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
-    sys.stdout, sys.stderr = out, err
-    sys.argv = [str(REPO / "scrubscript.py"), *argv]
-    code = 0
-    try:
-        importlib.reload(scrubscript).main(list(argv))
-    except SystemExit as stop:
-        code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
-        if not isinstance(stop.code, (int, type(None))):
-            print(stop.code, file=err)
-    finally:
-        sys.stdin, sys.stdout, sys.stderr = saved
-        sys.argv = saved_argv
-        os.environ.clear()
-        os.environ.update(saved_env)
-    return Split(code, out_bytes.getvalue(), err_bytes.getvalue().decode("utf-8", "replace"))
+    """Run main(argv) in-process; the Result's out holds standard output byte for byte."""
+    return run_main(argv, stdin)
 
 
 def live(transcript, text, as_json=False):

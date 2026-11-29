@@ -70,9 +70,59 @@ def guard(root=None):
 class Result:
     code: int
     output: str  # standard output and standard error, in the order written
+    out: bytes = b""  # standard output alone, byte for byte
+    err: str = ""  # standard error alone
 
     def __str__(self):
         return f"exit {self.code}: {self.output}"
+
+
+class _Sink(io.BytesIO):
+    """One stream's bytes, also written to the record of both streams in order."""
+
+    def __init__(self, both):
+        super().__init__()
+        self.both = both
+
+    def write(self, data):
+        self.both.write(data)
+        return super().write(data)
+
+
+def run_main(argv, stdin=b"", patch=None):
+    """Run main(argv) in-process on a fresh load of scrubscript, as a new process would load it.
+
+    patch, if given, is called with the freshly loaded module before main runs. The
+    environment, argv and the standard streams are put back afterwards.
+    """
+    guard()
+    saved_env, saved_argv = dict(os.environ), sys.argv
+    saved = sys.stdin, sys.stdout, sys.stderr
+    both = io.BytesIO()
+    out_sink, err_sink = _Sink(both), _Sink(both)
+    # Held here until the end: a wrapper closes its buffer when it is collected.
+    out = io.TextIOWrapper(out_sink, encoding="utf-8", write_through=True)
+    err = io.TextIOWrapper(err_sink, encoding="utf-8", write_through=True)
+    sys.stdin = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
+    sys.stdout, sys.stderr = out, err
+    sys.argv = [str(REPO / "scrubscript.py"), *argv]
+    code = 0
+    try:
+        module = importlib.reload(scrubscript)
+        if patch:
+            patch(module)
+        module.main(list(argv))
+    except SystemExit as stop:
+        code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
+        if not isinstance(stop.code, (int, type(None))):
+            print(stop.code, file=sys.stderr)
+    finally:
+        sys.stdin, sys.stdout, sys.stderr = saved
+        sys.argv = saved_argv
+        os.environ.clear()
+        os.environ.update(saved_env)
+    return Result(code, both.getvalue().decode("utf-8", "replace"), out_sink.getvalue(),
+                  err_sink.getvalue().decode("utf-8", "replace"))
 
 
 def at_terminal(*args):
@@ -115,29 +165,10 @@ class Sandbox:
         (self.config / "backup-recipients.txt").write_text(public.stdout)
         return self.key
 
-    def run(self, *argv, stdin=b""):
-        """Run main(argv) in-process on a fresh load of scrubscript; its exit code and output."""
+    def run(self, *argv, stdin=b"", patch=None):
+        """Run main(argv) in-process: run_main, checked against this sandbox."""
         self.guard()
-        saved_env, saved_argv = dict(os.environ), sys.argv
-        saved = sys.stdin, sys.stdout, sys.stderr
-        sink = io.BytesIO()
-        out = io.TextIOWrapper(sink, encoding="utf-8", write_through=True)
-        sys.stdin = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
-        sys.stdout = sys.stderr = out
-        sys.argv = [str(REPO / "scrubscript.py"), *argv]
-        code = 0
-        try:
-            importlib.reload(scrubscript).main(list(argv))
-        except SystemExit as stop:
-            code = stop.code if isinstance(stop.code, int) else (0 if stop.code is None else 1)
-            if not isinstance(stop.code, (int, type(None))):
-                print(stop.code)
-        finally:
-            sys.stdin, sys.stdout, sys.stderr = saved
-            sys.argv = saved_argv
-            os.environ.clear()
-            os.environ.update(saved_env)
-        return Result(code, sink.getvalue().decode("utf-8", "replace"))
+        return run_main(argv, stdin, patch)
 
     def guard(self):
         guard(self.root)

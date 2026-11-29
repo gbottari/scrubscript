@@ -43,17 +43,6 @@ jobs:
       - name: Install age (macOS)
         if: runner.os == 'macOS'
         run: brew install age
-      - run: tests/scrubscript-test.sh
-      - run: tests/session-end-test.sh
-      - run: tests/session-start-test.sh
-      - run: tests/backup-test.sh
-      - run: tests/restore-test.sh
-      - run: tests/keep-test.sh
-      - run: tests/live-backup-test.sh
-      - run: tests/live-restore-test.sh
-      - run: tests/marker-test.sh
-      - run: tests/symlink-test.sh
-      # The suites ported to pytest; the rest above move here one by one.
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv run --frozen --python "${{ matrix.python }}" pytest
 
@@ -132,7 +121,9 @@ jobs:
         run: |
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
             | sudo tar -xz -C /usr/local/bin gitleaks
-      - name: Shell scripts pass shellcheck
-        run: shellcheck --severity=warning tests/*.sh
+      - uses: astral-sh/setup-uv@v10.4.0
+      # F811 is how a pytest fixture is imported and then named as a test's argument.
+      - name: The tests have no unused import or undefined name
+        run: uvx ruff check --select F --ignore F811 tests
       - name: The tree holds no credential-shaped literal
         run: gitleaks dir . --no-banner --exit-code 1
