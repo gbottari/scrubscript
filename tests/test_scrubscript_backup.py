@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 
 import pytest
 from conftest import fresh_token
@@ -130,6 +131,23 @@ def test_a_backup_holds_format_2_byte_for_byte_and_restores(sandbox, tmp_path):
     result = sandbox.run("--restore", "--identity", str(sandbox.key), str(path))
     assert result.code == 0 and path.read_text() == f"before\ntoken {token} end\n", \
         f"a backup in format 2 restores: {result}"
+
+
+def test_the_sweep_removes_a_backup_left_half_written_once_no_scrub_can_be_writing_it(sandbox, tmp_path):
+    """A scrub killed while age wrote its backup leaves it under its .partial name, with no
+    sidecar when it was the file's first. A sweep removes it once it is a day old, and
+    leaves one that a scrub could still be writing."""
+    sandbox.backups_on()
+    folder = sandbox.state.parent / "backups"
+    folder.mkdir(parents=True)
+    old, fresh = folder / f"{'a' * 16}.1.age.partial", folder / f"{'b' * 16}.2.age.partial"
+    old.write_bytes(b"left by a killed scrub")
+    fresh.write_bytes(b"age is writing this")
+    then = time.time() - 86400 - 60
+    os.utime(old, (then, then))
+    result = sandbox.run("--sweep")
+    assert not old.exists() and fresh.exists(), \
+        f"an old half-written backup goes and a fresh one stays: {sorted(p.name for p in folder.iterdir())} {result}"
 
 
 class Started(subprocess.Popen):

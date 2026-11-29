@@ -1512,6 +1512,12 @@ def seal(path, records, kind=None):
 # Backups made before sidecars name nothing, cannot be read, and expired after this long.
 OLD_BACKUP_SECONDS = 14 * 86400
 
+# A backup still named .partial this long after age last wrote to it was left by a scrub
+# that was killed: the file is made when the scrub reaches its first changed line, and a
+# scrub of a 589 MB transcript took minutes, so a day is far past any scrub still
+# writing, and a stale one kept that long costs nothing.
+PARTIAL_SECONDS = 86400
+
 
 # How long a live backup waits for its transcript to appear. The file is made seconds
 # after a session's first record; an hour also covers a clock step or a slow first turn.
@@ -1524,7 +1530,8 @@ def prune_backups():
     A live backup is filed before Claude Code has written its transcript, so one younger
     than LIVE_GRACE_SECONDS stays, with its sidecar, while the file is missing. A backup
     in the older format has no sidecar and is not read any more, so it is removed once
-    it is as old as that format kept a backup.
+    it is as old as that format kept a backup. A backup a killed scrub left half
+    written, under its .partial name, is removed once no scrub can still be writing it.
     """
     folder, now = backup_folder(), time.time()
     for sidecar in folder.glob("*.path"):
@@ -1554,6 +1561,12 @@ def prune_backups():
             if not (folder / f"{backup.name.split('.')[0]}.path").exists() \
                     and now - backup.stat().st_mtime > OLD_BACKUP_SECONDS:
                 backup.unlink()
+        except OSError:
+            pass
+    for writing in folder.glob(f"*.age{PARTIAL}"):
+        try:
+            if now - writing.stat().st_mtime > PARTIAL_SECONDS:
+                writing.unlink()
         except OSError:
             pass
 
