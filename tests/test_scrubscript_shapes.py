@@ -194,6 +194,20 @@ def test_a_key_straddling_two_strings_far_into_a_line_leaves_the_keys_alone(sand
         f"a key past byte 64 of a line is still left alone: {doc} {result}"
 
 
+def test_a_key_with_crlf_or_lf_line_ends_is_redacted_in_a_plain_file(sandbox, tmp_path):
+    """With CRLF each line of the match holds its \\r. A body line may end in any base64 letter."""
+    sandbox.backups_on()
+    body = key_lines()
+    body[1] = body[1][:-1] + "X"
+    for eol in ("\r\n", "\n"):
+        path = tmp_path / "key.txt"
+        path.write_bytes(("$ cat deploy.key" + eol + eol.join([BEGIN, *body, END]) + eol + "$ echo done" + eol).encode())
+        result = sandbox.run("--apply", str(path))
+        text = path.read_bytes().decode()
+        assert text == f"$ cat deploy.key{eol}[redacted]{eol}$ echo done{eol}", \
+            f"a key with {eol!r} line ends is redacted: {text!r} {result}"
+
+
 def test_a_json_document_over_many_lines_is_redacted_and_still_parses(sandbox, tmp_path):
     """A JSON file can be one document over many lines, as Gemini CLI writes its chats, so
     no line parses alone. Its secrets are redacted, one in a string value and a key whose
