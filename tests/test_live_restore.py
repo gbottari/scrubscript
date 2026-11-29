@@ -8,6 +8,7 @@ filed before its transcript exists, until the transcript has had time to appear.
 """
 
 import base64
+import builtins
 import errno
 import hashlib
 import json
@@ -258,3 +259,37 @@ def test_an_unreadable_session_file_keeps_the_backup_for_another_try(box, shape,
     result = restore(box, transcript)
     assert result.code == 0 and value in held.read_text() and not live_backups(box, transcript), \
         f"and once the {shape} is readable a second restore finishes: {result}"
+
+
+def test_live_backups_whose_markers_are_in_different_files_are_all_put_back_and_removed(box):
+    # One piece stands in the transcript and another only in a tool result, each with a
+    # marker of its own backup.
+    sid, transcript = box.session(52)
+    long = transcript.with_suffix("") / "tool-results" / "long.txt"
+    long.parent.mkdir(parents=True)
+    first, second = fresh_token(), fresh_token()
+    store(transcript, live(transcript, f"export GITHUB_TOKEN={first} and the rest\n"))
+    long.write_text(live(transcript, f"export GITHUB_TOKEN={second} and the rest\n"))
+    assert len(live_backups(box, transcript)) == 2, "each piece has a backup of its own"
+    result = restore(box, transcript)
+    assert result.code == 0 and first in transcript.read_text() and second in long.read_text() \
+        and not live_backups(box, transcript), \
+        f"every live backup is put back and removed, whichever file holds its markers: {result}"
+
+
+def test_a_restore_marks_each_file_with_its_own_pid_until_the_keep_choice_is_made(box, monkeypatch):
+    sid, transcript = box.session(53)
+    store(transcript, live(transcript, f"export GITHUB_TOKEN={fresh_token()} and the rest\n"))
+    marks = {}
+
+    def keep_none(prompt):
+        folder = box.state.parent / "restoring"
+        marks.update({p.name: p.read_text() for p in folder.iterdir()})
+        return ""
+
+    monkeypatch.setattr(builtins, "input", keep_none)
+    result = box.run("--restore", "--identity", str(box.key), str(transcript),
+                     patch=lambda module: setattr(module, "at_own_terminal", lambda: True))
+    assert result.code == 0 and marks == {name_of(transcript): str(os.getpid())}, \
+        f"while the keep choice waits, the file is marked with the restore's pid: {marks} {result}"
+    assert not list((box.state.parent / "restoring").iterdir()), "and the mark goes once it is made"
