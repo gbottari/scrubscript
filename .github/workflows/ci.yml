@@ -76,7 +76,7 @@ jobs:
       - name: Install gitleaks (macOS)
         if: runner.os == 'macOS'
         run: brew install gitleaks
-      - run: tests/package-test.sh
+      - run: uv run --frozen pytest -m package
 
   # One real Claude Code session with the plugin loaded. It needs no login.
   real-session:
@@ -117,7 +117,8 @@ jobs:
         if: matrix.claude != 'latest'
         run: npm install -g "@anthropic-ai/claude-code@${{ matrix.claude }}"
       - run: claude --version
-      - run: tests/real-session-test.sh
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: uv run --frozen pytest -m real_session
       # hooks/live.test.ts, which needs a Claude Code that runs hooks modules, and no login.
       - name: The hooks module passes its tests
         if: matrix.claude == 'latest'
