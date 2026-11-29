@@ -13,6 +13,7 @@ import string
 
 import conftest
 from conftest import fresh_token
+from live_support import live
 from scrubscript_support import AWS, BEGIN, END, key_lines, run_split, script
 
 
@@ -51,6 +52,63 @@ def test_escape_splitting_straddling_and_base64_secrets_are_redacted(sandbox, tm
     found = re.search(r"[A-Za-z0-9+/=]{24,}", docs[3]["m"]).group(0)
     assert b"AWS_ACCESS_KEY_ID=[redacted]\nexport REGION" in base64.b64decode(found), f"base64 not re-encoded: {message}"
     assert docs[4]["m"] == "token [redacted]", message
+
+
+def scrub_one_record(sandbox, tmp_path, text):
+    """Scrub a JSONL file holding one record with text as its message; the message after."""
+    if sandbox.key is None:
+        sandbox.backups_on()
+    path = tmp_path / "blob" / "t.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"m": text}) + "\n")
+    result = sandbox.run("--apply", str(path))
+    assert result.code == 0, str(result)
+    return json.loads(path.read_text())["m"]
+
+
+def wrapped(encoded, width=76):
+    return "\n".join(encoded[i:i + width] for i in range(0, len(encoded), width))
+
+
+def test_a_wrapped_base64_blob_is_redacted_at_its_wrap_width_and_a_live_restore_gives_it_back(sandbox, tmp_path):
+    """Inside a JSON string a wrapped blob's line breaks are \\n escapes, so the run is one
+    piece of the raw line. gitleaks decodes the first chunk alone, so the token is in it.
+    Where a word stands before the first break it reads as a chunk too, and gitleaks finds
+    the token in a flat copy further on."""
+    sandbox.backups_on()
+    token = fresh_token()
+    # gitleaks reads a decoded run only when it is printable text. A length divisible by
+    # three leaves no padding, so the run goes on to take the \n after its last chunk.
+    # Six chunks and two, so a wrong step through them or a wrong count of them shows,
+    # and six that end in padding, which the blob keeps.
+    head = f"t={token}\n".encode()
+    payloads = [head + b"export REGION=us-west-2\n" * n + tail for n, tail in ((11, b"# "), (2, b"# "), (11, b""))]
+    for payload in payloads:
+        encoded = base64.b64encode(payload).decode()
+        redacted = payload.replace(token.encode(), b"[redacted]")
+        for before, after in (("", "\nend"), ("begin\n", "\nend, flat: " + encoded)):
+            now = scrub_one_record(sandbox, tmp_path, before + wrapped(encoded) + after)
+            lines = now.split("\n")
+            chunks = lines[1:-1] if before else lines[:-1]
+            assert "\n".join(chunks) == wrapped(base64.b64encode(redacted).decode()), \
+                f"a wrapped blob is decoded, redacted and encoded again at its wrap width: {[len(c) for c in chunks]}"
+            assert lines[0] == before.strip() or not before, f"the word before the blob stays: {now!r}"
+
+    # Live, the run is one span: its marker stands for the whole wrapped run.
+    transcript = sandbox.projects / "-x" / f"{conftest.session_id('12121212')}.jsonl"
+    transcript.parent.mkdir()
+    encoded = base64.b64encode(payloads[0]).decode()
+    marker = r"\[redacted:[0-9a-f]{12}\]"
+    for text, shape in ((wrapped(encoded) + "\nend", f"{marker}\nend"),
+                        ("begin\n" + wrapped(encoded) + "\nend, flat: " + encoded, f"begin\n{marker}\nend, flat: {marker}")):
+        record = {"stdout": text}
+        piece = live(transcript, json.dumps(record, separators=(",", ":")), as_json=True)
+        assert re.fullmatch(shape, json.loads(piece)["stdout"]), f"live redaction replaces the wrapped run: {piece}"
+        transcript.write_text(json.dumps({"type": "user", "toolUseResult": json.loads(piece)},
+                                         separators=(",", ":")) + "\n")
+        result = sandbox.run("--restore", "--identity", str(sandbox.key), str(transcript))
+        assert json.loads(transcript.read_text())["toolUseResult"] == record, \
+            f"and a live restore gives back the original bytes: {result}"
 
 
 def test_a_key_over_line_breaks_is_redacted_in_a_plain_file_and_across_jsonl_records(sandbox, tmp_path):
