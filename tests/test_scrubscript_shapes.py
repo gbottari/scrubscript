@@ -140,6 +140,17 @@ def test_an_unpadded_base64_blob_is_redacted_and_stays_unpadded(sandbox, tmp_pat
             f"an unpadded blob is redacted and stays unpadded: {now!r}"
 
 
+def test_of_two_secrets_in_a_blob_one_inside_the_other_the_longer_goes_whole(sandbox, tmp_path):
+    """The longer starts with a byte that sorts before the shorter, so only an order by length replaces it first."""
+    (sandbox.config / "rules.toml").write_text("[[rules]]\nid = \"auth-pair\"\nregex = '''AUTH=ghp_[A-Za-z0-9]{36}'''\n")
+    token = fresh_token()
+    payload = f"export AUTH={token}\nexport REGION=us-west-2\n".encode()
+    now = scrub_one_record(sandbox, tmp_path, "blob " + base64.b64encode(payload).decode() + " end")
+    decoded = base64.b64decode(now[len("blob "):-len(" end")])
+    assert decoded == b"export [redacted]\nexport REGION=us-west-2\n", \
+        f"of two secrets one inside the other, the longer goes whole: {decoded!r}"
+
+
 def test_a_key_over_line_breaks_is_redacted_in_a_plain_file_and_across_jsonl_records(sandbox, tmp_path):
     """A private key printed the way it is written runs over line breaks, so no one line
     holds the match. In a plain file the match is replaced as one piece; in JSONL each
