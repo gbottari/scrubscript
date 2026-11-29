@@ -182,6 +182,18 @@ def test_a_key_over_jsonl_records_leaves_each_record_its_own_text_and_no_byte_of
         f"each record keeps its own text and loses every byte of the key: {docs} {result}"
 
 
+def test_a_key_straddling_two_strings_far_into_a_line_leaves_the_keys_alone(sandbox, tmp_path):
+    """An object key is told by the colon after it, wherever in the line it ends."""
+    sandbox.backups_on()
+    body = base64.b64encode(bytes(range(7, 70))).decode()
+    path = tmp_path / "t.jsonl"
+    path.write_text(json.dumps({"pad": "x" * 80, "a": BEGIN, "b": body + END}) + "\n")
+    result = sandbox.run("--apply", str(path))
+    doc = json.loads(path.read_text())
+    assert set(doc) == {"pad", "a", "b"} and body[:20] not in path.read_text(), \
+        f"a key past byte 64 of a line is still left alone: {doc} {result}"
+
+
 def test_a_json_document_over_many_lines_is_redacted_and_still_parses(sandbox, tmp_path):
     """A JSON file can be one document over many lines, as Gemini CLI writes its chats, so
     no line parses alone. Its secrets are redacted, one in a string value and a key whose
