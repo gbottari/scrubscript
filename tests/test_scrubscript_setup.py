@@ -7,6 +7,7 @@ the script, the plugin manifest and the README.
 import importlib
 import json
 import re
+import subprocess
 
 import pytest
 
@@ -82,6 +83,14 @@ def test_version_matches_the_plugin_manifest(sandbox):
     result = sandbox.run("--version")
     assert result.code == 0 and result.output.strip() == f"scrubscript {manifest_version()}", \
         f"--version matches the plugin manifest: {result} against {manifest_version()}"
+
+
+def test_the_script_runs_by_its_own_path(sandbox):
+    """Every install runs scrubscript.py by its path, so its shebang, its executable bit
+    and its __main__ guard are what start it. Everything else runs main() in-process."""
+    run = subprocess.run([str(REPO / "scrubscript.py"), "--version"], capture_output=True, text=True)
+    assert run.returncode == 0 and run.stdout.strip() == f"scrubscript {manifest_version()}", \
+        f"scrubscript.py runs by its path: exit {run.returncode} {run.stdout}{run.stderr}"
 
 
 def test_the_readme_names_the_version():
