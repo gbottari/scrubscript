@@ -48,6 +48,8 @@ addopts = ["-m", "not package and not real_session and not manual"]
 
 [tool.mutmut]
 source_paths = ["scrubscript.py"]
+# What the tests read beside the script, which mutmut's copy of the tree would lack.
+also_copy = [".claude-plugin", "README.md", "hooks"]
 pytest_add_cli_args_test_selection = ["tests"]
 
 [dependency-groups]

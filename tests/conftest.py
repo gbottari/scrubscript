@@ -13,6 +13,7 @@ import importlib
 import io
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -198,8 +199,27 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("SCRUBSCRIPT_STATE", str(box.state))
     monkeypatch.setenv("SCRUBSCRIPT_REGISTRY", str(box.registry))
     yield box
+    stop_left_behind(box.root)
     monkeypatch.undo()
     importlib.reload(scrubscript)
+
+
+def stop_left_behind(root):
+    """Kill every process still running with this sandbox in its environment.
+
+    A test that schedules a detached scrub or sweep leaves a process that outlives it,
+    and under mutmut every mutant's run would leave another, until they fill memory.
+    Linux only: elsewhere there is no /proc to read another process's environment from.
+    """
+    mark = f"={root}".encode()
+    for proc in Path("/proc").glob("[0-9]*"):
+        if int(proc.name) == os.getpid():
+            continue
+        try:
+            if any(mark in entry for entry in (proc / "environ").read_bytes().split(b"\0")):
+                os.kill(int(proc.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            continue
 
 
 @pytest.fixture
