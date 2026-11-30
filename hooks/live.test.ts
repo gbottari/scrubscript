@@ -82,6 +82,39 @@ test('a filter that never starts is reported too', ON, async ($, on) => {
   expect(shown.length).toBe(1)
 })
 
+test('a scan that did not start does not promise the scrub at the end of the session', ON, async ($, on) => {
+  const shown = session(on, () => {
+    throw new Error('spawn python3 ENOENT')
+  })
+
+  await $.prompt.submit(TYPED)
+
+  expect(shown[0]).not.toContain('still runs')
+  expect(shown[0]).toContain('may not run either')
+  expect(shown[0]).toContain('--doctor')
+})
+
+test('a Claude Code with no session.info names its version as the cause, once, and not the scan', ON, async ($, on) => {
+  // An engine older than 2.1.326: nothing answers session.info.
+  const shown: string[] = []
+  on('process.run', () => ({ value: filterRan(0) }))
+  on('ui.log', (_: unknown, e: any) => {
+    if (e.to !== 'debug') shown.push(e.text)
+    return { value: undefined }
+  })
+  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }))
+
+  const sent = await $.prompt.submit(TYPED)
+  await $.prompt.submit(TYPED)
+
+  expect(sent.text).toBe(PROMPT)
+  expect(shown.length).toBe(1)
+  expect(shown[0]).toContain('needs Claude Code 2.1.326 or later')
+  expect(shown[0]).toContain('still runs')
+  expect(shown[0]).not.toContain('did not start, or did not finish')
+  expect(shown[0]).not.toContain('--doctor')
+})
+
 test('a session with no transcript is reported, since nothing can be backed up', ON, async ($, on) => {
   const shown = session(on, () => filterRan(0), '')
 
@@ -160,6 +193,17 @@ test('a Write that keeps a marker the file already holds goes through', ON, asyn
   expect(written.length).toBe(1)
 })
 
+test('a Write that puts a marker the file holds once in more places is refused', ON, async ($, on) => {
+  const { written } = disk(on, { '/work/config.env': `# was ${MARKER}\nDEPLOY_KEY=the-real-value\n` })
+
+  const twice: any = await $.tool.call({ tool: 'Write', file_path: '/work/config.env', content: `# was ${MARKER}\nDEPLOY_KEY=${MARKER}\n` })
+  const once: any = await $.tool.call({ tool: 'Write', file_path: '/work/config.env', content: `# was ${MARKER}\nDEPLOY_KEY=other\n` })
+
+  expect(twice.deny).toContain(MARKER)
+  expect(once.deny).toBeUndefined()
+  expect(written.length).toBe(1)
+})
+
 test('a Write of a new file goes through, marker or not', ON, async ($, on) => {
   const { written } = disk(on, {})
 
@@ -184,6 +228,62 @@ test('a notebook cell rewritten with a marker the notebook does not hold is refu
 
   expect(written.length).toBe(0)
   expect(ran.deny).toContain(MARKER)
+})
+
+function notebook(...cells: unknown[]): string {
+  return JSON.stringify({ cells })
+}
+const NB = '/work/run.ipynb'
+
+test('a notebook cell may take a marker its own source holds, as a string or a list of strings', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: `# ${MARKER}\n` }, { id: 'b2', source: ['x = 1\n', `# ${MARKER}\n`] }) })
+
+  const fromString: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'a1', new_source: `# ${MARKER}\ny = 2\n` })
+  const fromList: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'b2', new_source: `# ${MARKER}\n` })
+
+  expect(fromString.deny).toBeUndefined()
+  expect(fromList.deny).toBeUndefined()
+  expect(written.length).toBe(2)
+})
+
+test('a marker held by one notebook cell does not authorize it in another cell', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: `# ${MARKER}\n` }, { id: 'b2', source: 'key = "the-real-value"' }) })
+
+  const ran: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'b2', new_source: `key = "${MARKER}"` })
+
+  expect(written.length).toBe(0)
+  expect(ran.deny).toContain(MARKER)
+})
+
+test('a cell named by its position, in a notebook whose cells carry no id, takes no marker', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ source: 'key = "the-real-value"' }, { source: `# ${MARKER}\n` }) })
+
+  const second: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-1', new_source: `# ${MARKER}\n` })
+  const first: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'cell-0', new_source: `# ${MARKER}\n` })
+
+  expect(second.deny).toContain('could not be read')
+  expect(first.deny).toContain('could not be read')
+  expect(written.length).toBe(0)
+})
+
+test('a cell that cannot be found, or a notebook that is not JSON, takes no marker', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: `# ${MARKER}\n` }), '/work/bad.ipynb': 'not json' })
+
+  const missing: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'nope', new_source: `# ${MARKER}\n` })
+  const unparsable: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: '/work/bad.ipynb', cell_id: 'a1', new_source: `# ${MARKER}\n` })
+
+  expect(missing.deny).toContain('could not be read')
+  expect(unparsable.deny).toContain('could not be read')
+  expect(written.length).toBe(0)
+})
+
+test('a cell inserted with a marker in its text replaces nothing and goes through', ON, async ($, on) => {
+  const { written } = disk(on, { [NB]: notebook({ id: 'a1', source: 'key = "the-real-value"' }) })
+
+  const ran: any = await $.tool.call({ tool: 'NotebookEdit', notebook_path: NB, cell_id: 'a1', edit_mode: 'insert', cell_type: 'markdown', new_source: `An example: ${MARKER}` })
+
+  expect(ran.deny).toBeUndefined()
+  expect(written.length).toBe(1)
 })
 
 test('a notebook too long to be checked takes no marker', ON, async ($, on) => {

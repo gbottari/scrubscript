@@ -35,7 +35,8 @@ Each secret gitleaks reports is replaced everywhere it occurs in that file. File
 line by line, so memory peaks at the longest line. In JSON and JSONL every edited
 line must still parse: a match that would split an escape or that runs across
 strings is cut per string value instead, and a secret gitleaks found only inside
-base64 is redacted in the decoded blob, which is then encoded again. A match that
+base64 is redacted in the decoded blob, which is then encoded again; one found only
+after percent-decoding is replaced where the line stores it encoded. A match that
 runs over line breaks, such as a private key printed the way it is written, is
 replaced as one piece in plain text and cut record by record in JSONL. --apply rescans
 what it rewrote, since removing one secret can expose another gitleaks did not
@@ -89,6 +90,7 @@ sweep, and one sweep runs at a time.
 import argparse
 import base64
 import binascii
+import contextlib
 import fcntl
 import functools
 import getpass
@@ -99,6 +101,8 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -106,7 +110,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # Claude Code keeps its files here, or in the folder CLAUDE_CONFIG_DIR names.
 CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
@@ -132,6 +136,9 @@ STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/stat
 STATE = Path(os.environ.get("SCRUBSCRIPT_STATE", STATE_HOME / "scrubscript/last-full-scrub.json"))
 # What the two hooks did, and the output of the scrubs and sweeps they started.
 HOOK_LOG = Path(os.environ.get("SCRUBSCRIPT_HOOK_LOG", STATE.parent / "hooks.log"))
+# Weeks of lines on a busy machine; the older ones are kept in a second file.
+HOOK_LOG_MAX = 1 << 20
+MOVED_HOOK_LOG = HOOK_LOG.with_name(HOOK_LOG.name + ".1")
 # How long after a session ends its scrub starts: long enough for Claude Code to
 # finish writing and exit, short enough that the secret is not left lying.
 DELAY_SECONDS = round(float(os.environ.get("SCRUBSCRIPT_DELAY_SECONDS", "5")))
@@ -186,6 +193,23 @@ description = "Airtable object ids, such as a field id"
 targetRules = ["generic-api-key", "airtable-api-key"]
 regexTarget = "secret"
 regexes = ['''^(?:app|tbl|fld|rec|viw|sel|usr|wsp)[A-Za-z0-9]{14}$''']
+
+# No stock rule knows PostHog's personal API keys, and generic-api-key misses one behind
+# "Bearer " or inside JSON-escaped quotes, as an MCP server's config holds it. No upper
+# length: a ceiling set to the key's length today misses it when PostHog changes it.
+[[rules]]
+id = "posthog-personal-api-key"
+description = "PostHog personal API key"
+regex = '''\b(phx_[A-Za-z0-9]{40,})\b'''
+entropy = 3.5
+keywords = ["phx_"]
+
+# A PostHog project key, phc_, is public by design: it ships in every page that sends events.
+[[allowlists]]
+description = "PostHog project keys"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^phc_[A-Za-z0-9]{40,44}$''']
 """
 DEFAULT_RULES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "scrubscript/rules.toml"
 # The public half of the key the backups are encrypted to, written by --setup beside
@@ -331,7 +355,8 @@ def resolve(arg):
         )
         if not targets:
             sys.exit(f"scrubscript: no session {arg} under {PROJECTS}")
-        named = [DEBUG / f"{arg}.txt", *sorted(TELEMETRY.glob(f"*.{arg}.*")), FILE_HISTORY / arg]
+        named = [DEBUG / f"{arg}.txt", *sorted(p for p in TELEMETRY.glob(f"*.{arg}.*") if not is_temporary(p)),
+                 FILE_HISTORY / arg]
         return targets + [p for p in named if p.exists()], True
     path = Path(arg)
     if not path.exists():
@@ -343,7 +368,7 @@ def strays():
     """What sessions with no transcript left beside the projects folder, which no session's scrub reaches."""
     known = set(session_ids())
     left = [p for folder in (DEBUG, TELEMETRY) for p in sorted(folder.glob("*"))
-            if p.is_file() and not p.is_symlink()]
+            if p.is_file() and not p.is_symlink() and not is_temporary(p)]
     left += [p for p in sorted(FILE_HISTORY.glob("*")) if p.is_dir()]
     return [p for p in left if not known & set(SESSION_ID.findall(p.name))]
 
@@ -351,7 +376,7 @@ def strays():
 def files_under(targets):
     for target in targets:
         if target.is_dir():
-            yield from (p for p in target.rglob("*") if p.is_file())
+            yield from (p for p in target.rglob("*") if p.is_file() and not is_temporary(p))
         else:
             yield target
 
@@ -428,29 +453,202 @@ def scan(targets, workdir, text=None):
     """
     binary = need_gitleaks()
     config = workdir / "gitleaks.toml"
-    config.write_text(gitleaks_config())
-    findings = []
-    for i, target in enumerate(targets if text is None else ["standard input"]):
-        report = workdir / f"report-{i}.json"
+    # Not in gitleaks_config(): what it holds is the scan's fingerprint, and leaving
+    # scrubscript's own copies out finds nothing a scan before it missed.
+    config.write_text(gitleaks_config() + TEMPORARY_ALLOWLIST)
+
+    def run(target, n, view_text=None, decode=True):
+        report = workdir / f"report-{n}.json"
+        given = text if view_text is None else view_text
         proc = subprocess.run(
-            [binary, *(["dir", str(target)] if text is None else ["stdin"]), "--config", str(config),
+            [binary, *(["dir", str(target)] if given is None else ["stdin"]), "--config", str(config),
+             *([] if decode else ["--max-decode-depth", "0"]),
              "--gitleaks-ignore-path", str(workdir), "--no-banner", "--no-color",
              "--log-level", "error", "--exit-code", "0",
              "--report-format", "json", "--report-path", str(report)],
-            input=text, capture_output=True,
+            input=given, capture_output=True,
         )
+        if proc.returncode != 0 and not decode and b"--max-decode-depth" in proc.stderr:
+            # A gitleaks before 8.20 has no such flag, and decodes nothing anyway.
+            return run(target, n, view_text)
         if proc.returncode != 0:
             # Asked only now, so that a scan that works pays nothing for the question.
             if gitleaks_too_old():
                 print(not_redacting_message(OLD_GITLEAKS), file=sys.stderr)
                 sys.exit(NOT_REDACTING)
             sys.exit(f"scrubscript: gitleaks failed on {target}:\n{proc.stderr.decode(errors='replace')}")
-        findings += around_markers(json.loads(report.read_text() or "[]"))
+        found = around_markers(json.loads(report.read_text() or "[]"))
         report.unlink()
+        return found
+
+    findings = []
+    for i, target in enumerate(targets if text is None else ["standard input"]):
+        findings += run(target, i)
+    findings += unescaped_findings(targets, workdir, text, findings, run)
     kept = kept_digests()
     for f in findings:
         f["Kept"] = bool(kept) and digest_of(f["Secret"].encode()) in kept
     return findings
+
+
+# How many levels of JSON string inside JSON string are decoded: text a tool printed is
+# one level down in a transcript, and a transcript quoted in a subagent's is two.
+UNESCAPE_DEPTH = 4
+ESCAPED_QUOTE = b'\\"'
+
+
+def unescaped(line, depth=1):
+    """(depth, text) for each JSON string in the line that holds an escaped quote, decoded,
+    and in turn for each such string inside that text, down to UNESCAPE_DEPTH."""
+    for token in JSON_STRING.finditer(line):
+        if ESCAPED_QUOTE not in token.group(0):
+            continue
+        try:
+            text = json.loads(token.group(0)).encode(errors="surrogatepass")
+        except ValueError:
+            continue
+        yield depth, text
+        if depth < UNESCAPE_DEPTH:
+            yield from unescaped(text, depth + 1)
+
+
+# A line no rule matches across: generic-api-key reaches over line breaks, between a name
+# and its value, through whitespace, quotes, word characters and assignment operators.
+VIEW_SEPARATOR = b"~\n"
+
+
+def near_quotes(parts):
+    """The indices of the lines worth scanning decoded: each line holding a quote, with the
+    lines around it out to the nearest line that is not blank on each side. A line with no
+    quote reads as it does in the raw text, but a match can begin or end on it."""
+    keep = set()
+    for k, part in enumerate(parts):
+        if b'"' not in part:
+            continue
+        keep.add(k)
+        for step in (-1, 1):
+            j = k + step
+            while 0 <= j < len(parts):
+                keep.add(j)
+                if parts[j].strip():
+                    break
+                j += step
+    return sorted(keep)
+
+
+def stored_forms(secret, depth):
+    """The forms a secret found at this depth can take in the raw line: JSON-escaped once
+    per level, by a writer that keeps non-ASCII as it is, as Claude Code does, or not."""
+    forms = []
+    for ascii_only in (False, True):
+        form = secret
+        for _ in range(depth):
+            form = json.dumps(form, ensure_ascii=ascii_only)[1:-1]
+        forms.append(form.encode(errors="surrogatepass"))
+    return forms
+
+
+def unescaped_findings(targets, workdir, text, raw_findings, run):
+    """What gitleaks finds in the JSON strings of these files or this text once their
+    escapes are undone, each placed on its raw line in the form that line stores it.
+
+    Inside a JSON string a double quote is stored as \\", and generic-api-key, which
+    reads `NAME = "value"`, finds nothing there. So each string that holds one is decoded
+    and scanned as the text it stands for, which is what a scan of that text in plain
+    would read. A finding the raw scan made already is dropped, and so is one that runs
+    over a separator, since no file holds what it matched. One whose form is on no raw
+    line stays in its decoded form, so it is reported as found only after decoding.
+    run(target, name, text) scans a folder, or text when given.
+    """
+    sources = [None] if text is not None else [p for p in files_under(targets) if not p.is_symlink()]
+    views = workdir / "views"
+    # For each source, the (raw line number, depth) of each line of its view, and the
+    # numbers of its view's separator lines.
+    origin = defaultdict(list)
+    separators = defaultdict(set)
+    view_text = []
+
+    def view_of(lines, i, out):
+        for number, line in enumerate(lines, 1):
+            if ESCAPED_QUOTE not in line:
+                continue
+            for depth, piece in unescaped(line):
+                parts = piece.split(b"\n")
+                previous = None
+                for k in near_quotes(parts):
+                    # Lines that are not neighbours in the piece must not read as neighbours.
+                    if previous != k - 1:
+                        origin[i].append((number, depth))
+                        separators[i].add(len(origin[i]))
+                        out(VIEW_SEPARATOR)
+                    origin[i].append((number, depth))
+                    out(parts[k] + b"\n")
+                    previous = k
+
+    def source_of(file):
+        try:
+            return int(Path(file).relative_to(views).parts[0])
+        except ValueError:
+            return int(Path(file).resolve().relative_to(views.resolve()).parts[0])
+
+    def raw_lines(i):
+        return contextlib.nullcontext(text.split(b"\n")) if text is not None else open(sources[i], "rb")
+
+    for i, source in enumerate(sources):
+        if source is None:
+            view_of(text.split(b"\n"), i, view_text.append)
+            continue
+        try:
+            with open(source, "rb") as src:
+                if not any(ESCAPED_QUOTE in line for line in src):
+                    continue
+                src.seek(0)
+                # The source's whole path, so gitleaks' allowlists of paths still apply.
+                view = views / str(i) / str(source.resolve()).lstrip("/")
+                view.parent.mkdir(parents=True)
+                with open(view, "wb") as out:
+                    view_of(src, i, out.write)
+        except OSError:
+            continue
+    if not origin:
+        return []
+    # Not decoded: a base64 run reads the same raw as decoded, and the raw scan decodes it.
+    if text is not None:
+        found = run("standard input", "view", b"".join(view_text), decode=False)
+    else:
+        found = run(views, "view", decode=False)
+
+    seen = {(f.get("File"), f["StartLine"], f["Secret"]) for f in raw_findings}
+    placed = defaultdict(list)
+    for f in found:
+        if text is None:
+            i = source_of(f["File"])
+            f["File"] = str(sources[i])
+        else:
+            i = 0
+        # The private-key rule matches over any lines, separators too, and a match that
+        # takes one in joins text no file holds together: there is nothing to redact.
+        first = f["StartLine"]
+        if separators[i] & set(range(first, first + f["Secret"].count("\n") + 1)):
+            continue
+        number, depth = origin[i][first - 1]
+        f["StartLine"] = number
+        placed[(i, number)].append((f, depth))
+    out = []
+    for i in sorted({i for i, _ in placed}):
+        wanted = {number for j, number in placed if j == i}
+        with raw_lines(i) as lines:
+            for number, line in enumerate(lines, 1):
+                if number not in wanted:
+                    continue
+                for f, depth in placed[(i, number)]:
+                    form = next((s for s in stored_forms(f["Secret"], depth) if s in line), None)
+                    if form is not None:
+                        f["Secret"] = form.decode(errors="surrogatepass")
+                    if (f.get("File"), number, f["Secret"]) not in seen:
+                        seen.add((f.get("File"), number, f["Secret"]))
+                        out.append(f)
+    return out
 
 
 def replacement(value):
@@ -813,6 +1011,42 @@ def redact_base64(line, secrets):
     return BASE64_RUN.sub(recode, line), done
 
 
+def percent_encoded(secret):
+    """A pattern for the secret as a URL stores it: each byte as itself or as %XX, in either case."""
+    def byte_form(byte):
+        hex_digits = b"".join(b"[%s%s]" % (c.upper(), c.lower()) if c.isalpha() else c
+                              for c in (bytes([d]) for d in b"%02X" % byte))
+        return b"(?:%s|%%%s)" % (re.escape(bytes([byte])), hex_digits)
+    return re.compile(b"".join(byte_form(byte) for byte in secret))
+
+
+def redact_percent(line, secrets, check_json):
+    """(new line, secrets redacted) for secrets gitleaks found only by percent-decoding.
+
+    Each stretch of the line that decodes to a secret is replaced whole, as the line
+    stores it, and the rest of the line is left as it was. In JSON a replace that would
+    not parse is cut per string value instead, as redact_line cuts one.
+    """
+    if b"%" not in line:
+        return line, set()
+    patterns = {secret: percent_encoded(secret) for secret in secrets}
+    patterns = {secret: pattern for secret, pattern in patterns.items() if pattern.search(line)}
+    merged = []
+    for a, b in sorted(m.span() for pattern in patterns.values() for m in pattern.finditer(line)):
+        if merged and a < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    if not merged:
+        return line, set()
+    new = line
+    for a, b in reversed(merged):
+        new = new[:a] + replacement(line[a:b]) + new[b:]
+    if check_json is DOCUMENT or (check_json and not parses(new)):
+        new = cut_spans(line, merged)
+    return new, {secret for secret, pattern in patterns.items() if not pattern.search(new)}
+
+
 def history_view(sessions, folder):
     """(a copy of the prompt history holding only these sessions' prompts, the pastes they name).
 
@@ -951,6 +1185,10 @@ def redacted(lines, findings, check_json):
             encoded = [s for s in by_line.get(number, ()) if s not in present]
             if new is not None and encoded:
                 new, done = redact_base64(new, encoded)
+                present = present + sorted(done)
+                encoded = [s for s in encoded if s not in done]
+            if new is not None and encoded:
+                new, done = redact_percent(new, encoded, as_json)
                 present = present + sorted(done)
             if new is None or left_in(new, present, kept) or \
                     (as_json and as_json is not DOCUMENT and new.strip() and not parses(new)):
@@ -1224,54 +1462,115 @@ def stretch(was, now, line, occurrence, secrets):
             "secrets": [{"rule": rule, "value": base64.b64encode(value).decode()} for rule, value in secrets]}
 
 
-def keep_changes(path, changes):
-    """Encrypt what puts each changed line back, before the rewrite; returns the backup."""
-    return seal(path, changes)
-
-
 # The middle of a live backup's name, and its format: each record names one marker.
 LIVE, LIVE_FORMAT = "live", 3
+# The end of a backup's name while age is writing it.
+PARTIAL = ".partial"
 
 
-def seal(path, changes, kind=None):
-    """Encrypt these records, filed with one file; returns the backup.
+class Sealing:
+    """A backup filed with one file, its records encrypted as they are added.
 
     The backup is encrypted to the public key in the recipients file, so this machine
-    can write it and only the holder of the secret key can read it. The records reach
-    age on its standard input: no readable copy of them touches the disk. A sidecar
-    beside the backups names the file, so the sweep can tell when it is gone without
-    opening one, and removes the file's backups of either kind with it.
+    can write it and only the holder of the secret key can read it. Each record goes to
+    age's standard input as it is added: no readable copy of the records touches the
+    disk, and none is held here, so a scrub holds one line's record at a time however
+    much its backup keeps. age writes beside the backup's name, under a name no restore
+    or sweep reads as a backup, and only finish() gives the backup its name, once age
+    has exited 0; every other way out must call abandon(), which stops age and removes
+    what it wrote, and which does nothing after finish(). A sidecar beside the backups
+    names the file, so the sweep can tell when it is gone without opening one, and
+    removes the file's backups of either kind with it.
     """
-    recipient = backup_target()
-    binary = age()
-    if not binary:
-        raise OSError("age is not installed, and it encrypts the backup")
-    if not recipient:
-        raise OSError("backups are not set up")
-    folder = backup_folder()
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    name = path_key(path)
-    backup = folder / f"{name}.{kind + '.' if kind else ''}{time.time_ns()}.age"
-    records = [{"path": str(path.resolve()), "format": LIVE_FORMAT if kind == LIVE else BACKUP_FORMAT,
-                **({"kind": kind} if kind else {})}] + changes
-    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as dst:
-        run = subprocess.run([binary, "-R", recipient], input="".join(json.dumps(r) + "\n" for r in records).encode(),
-                             stdout=dst, stderr=subprocess.PIPE)
-    if run.returncode != 0:
-        backup.unlink()
-        raise OSError(f"age: {run.stderr.decode(errors='replace').strip()}")
-    sidecar = folder / f"{name}.path"
+
+    def __init__(self, path, kind=None):
+        recipient = backup_target()
+        binary = age()
+        if not binary:
+            raise OSError("age is not installed, and it encrypts the backup")
+        if not recipient:
+            raise OSError("backups are not set up")
+        self.path, self.folder = path, backup_folder()
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        self.backup = self.folder / f"{path_key(path)}.{kind + '.' if kind else ''}{time.time_ns()}.age"
+        self.writing = self.backup.with_name(self.backup.name + PARTIAL)
+        self.errors = tempfile.TemporaryFile()
+        try:
+            with os.fdopen(os.open(self.writing, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
+                self.age = subprocess.Popen([binary, "-R", recipient], stdin=subprocess.PIPE, stdout=dst,
+                                            stderr=self.errors)
+        except BaseException:
+            self.writing.unlink(missing_ok=True)
+            self.errors.close()
+            raise
+        try:
+            self.add({"path": str(path.resolve()), "format": LIVE_FORMAT if kind == LIVE else BACKUP_FORMAT,
+                      **({"kind": kind} if kind else {})})
+        except BaseException:
+            self.abandon()
+            raise
+
+    def add(self, record):
+        try:
+            self.age.stdin.write(json.dumps(record).encode())
+            self.age.stdin.write(b"\n")
+        except BrokenPipeError:
+            raise self.failure() from None
+
+    def failure(self):
+        """age's own account of why it stopped, once it has exited."""
+        self.age.wait()
+        self.errors.seek(0)
+        return OSError(f"age: {self.errors.read().decode(errors='replace').strip()}")
+
+    def finish(self):
+        """Wait for age to seal what was added; returns the backup, under its name."""
+        try:
+            self.age.stdin.close()
+        except BrokenPipeError:
+            pass
+        if self.age.wait() != 0:
+            raise self.failure()
+        os.replace(self.writing, self.backup)
+        self.errors.close()
+        sidecar = self.folder / f"{path_key(self.path)}.path"
+        try:
+            with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as named:
+                named.write(str(self.path.resolve()) + "\n")
+        except FileExistsError:
+            pass
+        return self.backup
+
+    def abandon(self):
+        if self.age.poll() is None:
+            self.age.kill()
+        self.age.wait()
+        with contextlib.suppress(BrokenPipeError):
+            self.age.stdin.close()
+        self.errors.close()
+        self.writing.unlink(missing_ok=True)
+
+
+def seal(path, records, kind=None):
+    """Encrypt these records, filed with one file; returns the backup."""
+    sealing = Sealing(path, kind)
     try:
-        with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as named:
-            named.write(str(path.resolve()) + "\n")
-    except FileExistsError:
-        pass
-    return backup
+        for record in records:
+            sealing.add(record)
+        return sealing.finish()
+    except BaseException:
+        sealing.abandon()
+        raise
 
 
 # Backups made before sidecars name nothing, cannot be read, and expired after this long.
 OLD_BACKUP_SECONDS = 14 * 86400
+
+# A backup still named .partial this long after age last wrote to it was left by a scrub
+# that was killed: the file is made when the scrub reaches its first changed line, and a
+# scrub of a 589 MB transcript took minutes, so a day is far past any scrub still
+# writing, and a stale one kept that long costs nothing.
+PARTIAL_SECONDS = 86400
 
 
 # How long a live backup waits for its transcript to appear. The file is made seconds
@@ -1285,7 +1584,8 @@ def prune_backups():
     A live backup is filed before Claude Code has written its transcript, so one younger
     than LIVE_GRACE_SECONDS stays, with its sidecar, while the file is missing. A backup
     in the older format has no sidecar and is not read any more, so it is removed once
-    it is as old as that format kept a backup.
+    it is as old as that format kept a backup. A backup a killed scrub left half
+    written, under its .partial name, is removed once no scrub can still be writing it.
     """
     folder, now = backup_folder(), time.time()
     for sidecar in folder.glob("*.path"):
@@ -1298,8 +1598,10 @@ def prune_backups():
         for backup in folder.glob(f"{sidecar.stem}.*"):
             if backup == sidecar:
                 continue
+            # A live backup age is still writing is spared too: finish() needs it to rename.
+            named = backup.name.removesuffix(PARTIAL)
             try:
-                if backup.name.startswith(f"{sidecar.stem}.{LIVE}.") and backup.suffix == ".age" \
+                if named.startswith(f"{sidecar.stem}.{LIVE}.") and named.endswith(".age") \
                         and now - backup.stat().st_mtime < LIVE_GRACE_SECONDS:
                     waiting = True
                     continue
@@ -1315,6 +1617,81 @@ def prune_backups():
                 backup.unlink()
         except OSError:
             pass
+    for writing in folder.glob(f"*.age{PARTIAL}"):
+        try:
+            if now - writing.stat().st_mtime > PARTIAL_SECONDS:
+                writing.unlink()
+        except OSError:
+            pass
+
+
+# A file is rewritten through a copy beside it, which a kill leaves behind. Its name ends
+# in this, which no other tool gives a file: only a name that does is ever taken for
+# scrubscript's own, kept out of every scan and restore, and removed.
+TEMPORARY_MARK = ".scrubscript-tmp"
+# tempfile's name for prefix ".<name>.": eight characters of its own alphabet, then the mark.
+TEMPORARY_NAME = re.compile(r"\..+\.[a-z0-9_]{8}" + re.escape(TEMPORARY_MARK))
+# The same, for gitleaks, which matches it against a file's whole path.
+TEMPORARY_ALLOWLIST = f"""
+# scrubscript's own temporary copies, as a scrub or restore is writing them or a kill left them.
+[[allowlists]]
+description = "scrubscript's temporary files"
+paths = ['''(?:^|/)\\.[^/]+\\.[a-z0-9_]{{8}}{re.escape(TEMPORARY_MARK)}$''']
+"""
+# A copy last written this long ago was left by a run that was killed. It must not stay
+# long: a killed restore's copy holds the restored values in plain text, and no scan reads
+# a marked copy. A run writes its copy line by line, and after the last line only seals
+# the backup and renames, so a copy not written to for an hour is dead. A copy removed
+# under a run that is still alive, as across a suspend, only fails that run's rename:
+# the original stays as it was.
+LEFTOVER_SECONDS = 3600
+
+
+def temporary_beside(path):
+    """An open file beside path, for the copy that replaces it, under a marked name."""
+    return tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=TEMPORARY_MARK,
+                                       delete=False)
+
+
+def is_temporary(path):
+    return TEMPORARY_NAME.fullmatch(Path(path).name) is not None
+
+
+# How versions before TEMPORARY_MARK named the copy of a file: nothing in it is proof.
+UNMARKED_NAME = re.compile(r"\.(.+)\.[a-z0-9_]{8}")
+
+
+def scrubbed_places():
+    """Every file in the folders scrubs rewrite files in, and the copies beside the prompt history."""
+    for top in (PROJECTS, PASTES, DEBUG, TELEMETRY, FILE_HISTORY):
+        for root, _, names in os.walk(top):
+            yield from (Path(root) / name for name in names)
+    yield from HISTORY.parent.glob(f".{HISTORY.name}.*")
+
+
+def unmarked_leftovers():
+    """Files named the way older versions named a temporary copy, beside the file it would copy."""
+    return [path for path in scrubbed_places()
+            if (named := UNMARKED_NAME.fullmatch(path.name)) and (path.parent / named.group(1)).is_file()]
+
+
+def remove_leftovers():
+    """Remove the temporary copies killed runs left beside the files scrubs rewrite.
+
+    Only a regular file of this user's whose name carries the mark, last written more
+    than LEFTOVER_SECONDS ago. A file named like the copies of older versions, without
+    the mark, could be another tool's, and is never touched: --doctor lists them.
+    """
+    now, me = time.time(), os.getuid()
+    for path in scrubbed_places():
+        if not is_temporary(path):
+            continue
+        try:
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_uid == me and now - st.st_mtime > LEFTOVER_SECONDS:
+                path.unlink()
+        except OSError:
+            continue
 
 
 def put_back(path, records):
@@ -1330,7 +1707,7 @@ def put_back(path, records):
         wanted[record["line"]][record["occurrence"]] = record
     before, st, lock, restored = stamp(path), path.stat(), None, []
     seen = Counter()
-    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    out = temporary_beside(path)
     try:
         with out, open(path, "rb") as src:
             for line in src:
@@ -1375,7 +1752,7 @@ def session_files(transcript):
             unread.append(error.filename)
 
     for root, _, names in os.walk(transcript.with_suffix(""), onerror=note):
-        found += [path for name in names if (path := Path(root) / name).is_file()]
+        found += [path for name in names if (path := Path(root) / name).is_file() and not is_temporary(path)]
     return [transcript] + sorted(found), unread
 
 
@@ -1437,7 +1814,7 @@ def put_back_live(transcript, records, restored):
             partial = None
             try:
                 st = path.stat()
-                partial = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+                partial = temporary_beside(path)
                 with partial:
                     partial.write(new)
                 os.chmod(partial.name, st.st_mode & 0o7777)
@@ -1694,11 +2071,11 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     elif stamp(path) != scanned_stamp:
         return f"SKIP {path}: changed since the scan ({summary})"
 
-    seen, kept, lock = set(), None, None
-    changes, occurrences = [], Counter()
+    seen, kept, lock, sealing = set(), None, None, None
+    occurrences = Counter()
     rule_of = {f["Secret"].encode(): f["RuleID"] for f in findings}
     check_json = json_layout(path)
-    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) if apply else None
+    out = temporary_beside(path) if apply else None
     try:
         with open(path, "rb") as src:
             try:
@@ -1708,8 +2085,16 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
                         out.write(new)
                         digest = hashlib.sha256(new).hexdigest()
                         if new != held:
-                            changes.append(stretch(held, new, digest, occurrences[digest],
-                                                   [(rule_of.get(s, "?"), s) for s in present]))
+                            record = stretch(held, new, digest, occurrences[digest],
+                                             [(rule_of.get(s, "?"), s) for s in present])
+                            # Sealed as it is made, so the backup is never held whole.
+                            try:
+                                sealing = sealing or Sealing(path)
+                                sealing.add(record)
+                            except OSError as error:
+                                out.close()
+                                os.unlink(out.name)
+                                return f"SKIP {path}: its original could not be kept ({error.strerror or error})"
                         occurrences[digest] += 1
             except Unclean:
                 if out:
@@ -1730,7 +2115,8 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             else:
                 st = path.stat()
                 try:
-                    kept = keep_changes(path, changes)
+                    sealing = sealing or Sealing(path)
+                    kept = sealing.finish()
                 except OSError as error:
                     os.unlink(out.name)
                     return f"SKIP {path}: its original could not be kept ({error.strerror or error})"
@@ -1743,6 +2129,9 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
             os.unlink(out.name)
         raise
     finally:
+        # A scrub that skips the file, or fails, leaves no backup and no age running.
+        if sealing:
+            sealing.abandon()
         if lock:
             os.rmdir(lock)
 
@@ -1762,9 +2151,16 @@ def scrub_file(path, findings, apply, scanned_stamp, appended_to=False):
     return f"{verb} {len(seen)} secret(s) in {path}: {summary}" + (f"; {'; '.join(notes)}" if notes else "")
 
 
+# Raise it with any change that lets the scan find what it missed before, such as reading
+# JSON strings decoded: a session recorded as scrubbed was only read the earlier way. A
+# change that redacts what a scan already found and left needs none: --all rescans every
+# session it left unfinished.
+SCAN_VERSION = 2
+
+
 def fingerprint():
-    """What a recorded scrub was run with: a new rule or gitleaks build voids it."""
-    digest = hashlib.sha256(gitleaks_config().encode())
+    """What a recorded scrub was run with: a new rule, gitleaks build or SCAN_VERSION voids it."""
+    digest = hashlib.sha256(f"{SCAN_VERSION}\n{gitleaks_config()}".encode())
     with open(need_gitleaks(), "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
@@ -1789,6 +2185,8 @@ def newest_by_session():
         # <project>/<id>.jsonl, or anything under <project>/<id>/.
         parts = Path(root).relative_to(PROJECTS).parts
         for name in files:
+            if is_temporary(name):
+                continue
             if len(parts) == 1:
                 sid = name.removesuffix(".jsonl") if name.endswith(".jsonl") else None
             else:
@@ -1875,15 +2273,24 @@ def doctor():
     except OSError as e:
         report("FAIL", f"cannot write the state folder {STATE.parent}: {e}")
 
+    unmarked = unmarked_leftovers()
+    if unmarked:
+        report("WARN", f"{len(unmarked)} file(s) named like the temporary copy of the file beside them, as a scrub "
+               f"killed under an older scrubscript left one: {unmarked[0]}"
+               + (f" and {len(unmarked) - 1} more" if len(unmarked) > 1 else "")
+               + ". Scrubs read them as session files; scrubscript never removes them, so check and delete them by hand")
+
     if systemd_user():
         report("ok", f"scrubs run as systemd user units, capped at {MEMORY_MAX}")
     else:
         report("ok", "scrubs run as detached processes, with no memory cap (no systemd user manager)")
 
-    try:
-        ends = [line for line in HOOK_LOG.read_text().splitlines() if " SessionEnd " in line]
-    except OSError:
-        ends = []
+    ends = []
+    for log in (MOVED_HOOK_LOG, HOOK_LOG):
+        try:
+            ends += [line for line in log.read_text().splitlines() if " SessionEnd " in line]
+        except OSError:
+            pass
     if ends:
         report("ok", f"last SessionEnd hook: {ends[-1].split(' ', 1)[0]}")
     else:
@@ -1941,7 +2348,7 @@ def detach(name, cmd, env, delay):
         os.close(ready_r)
         os.close(ready_w)
         null = os.open(os.devnull, os.O_RDONLY)
-        log = os.open(HOOK_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log = open_hook_log()
         os.dup2(null, 0)
         os.dup2(log, 1)
         os.dup2(log, 2)
@@ -1975,6 +2382,11 @@ def start_apart(name, args, projects, delay):
         f"--setenv={key}={value}" for key, value in sorted(env.items()) if key.startswith("SCRUBSCRIPT_")]
     # AccuracySec: a timer may fire up to a minute late by default, far past the delay.
     timer = [f"--on-active={delay}s", "--timer-property=AccuracySec=1s"] if delay else []
+    # The unit would create a missing log under the user manager's umask, readable by all.
+    try:
+        os.close(open_hook_log())
+    except OSError:
+        pass
     run = subprocess.run(
         ["systemd-run", "--user", "--quiet", "--collect", *timer,
          f"--unit=scrubscript-{name}", "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=0",
@@ -1984,6 +2396,16 @@ def start_apart(name, args, projects, delay):
     # The unit name is taken while a unit of that name exists, so a failure is
     # usually one already pending.
     return run.returncode == 0, "" if run.returncode == 0 else "systemd-run failed; one may already be pending"
+
+
+def projects_of(transcript):
+    """The projects folder a hook's transcript path names.
+
+    The prompt history and the other files beside the projects folder are found from
+    it, so it must not be resolved: a projects folder, or one project's folder, that
+    is a link into another volume would lead away from the config folder.
+    """
+    return Path(os.path.abspath(transcript)).parent.parent
 
 
 def schedule(sid, projects):
@@ -2006,9 +2428,42 @@ def hook_payload():
     return payload if isinstance(payload, dict) else {}
 
 
+def open_hook_log():
+    """The hook log, opened to append and owner-only: it names sessions and the files scrubbed.
+
+    A log of HOOK_LOG_MAX bytes or more is first moved to MOVED_HOOK_LOG, replacing the
+    one there, so the two hold the newest lines in at most about twice that. The log is
+    moved, never cut, because writers take no lock and a unit's output arrives through a
+    descriptor systemd opened: a writer that opened it before the move goes on appending
+    to the moved file until it exits. Of the writers that find it full at once, each
+    moves it only if it is still the file they opened, so it is moved once.
+    """
+    fd = append_owner_only(HOOK_LOG)
+    if os.fstat(fd).st_size >= HOOK_LOG_MAX:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.path.samestat(os.fstat(fd), os.stat(HOOK_LOG)):
+                os.replace(HOOK_LOG, MOVED_HOOK_LOG)
+        except OSError:
+            pass  # moved by another writer, and not yet made again
+        os.close(fd)
+        fd = append_owner_only(HOOK_LOG)
+    return fd
+
+
+def append_owner_only(path):
+    """Open path to append, made 0600, and tighten one made earlier where that is allowed."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass  # a writer must not fail on the mode: the detached scrub opens the log to start
+    return fd
+
+
 def log_hook(event, detail, sid, result):
     try:
-        with open(HOOK_LOG, "a") as log:
+        with os.fdopen(open_hook_log(), "a") as log:
             log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {event} {detail} "
                       f"session={sid}: {result}\n")
     except OSError:
@@ -2034,7 +2489,7 @@ def session_end():
             # A headless run that saves no transcript still ends a session.
             sid, result = named, f"no transcript at {transcript or '?'}; nothing to scrub"
         else:
-            sid, result = named, schedule(named, Path(transcript).resolve().parent.parent)
+            sid, result = named, schedule(named, projects_of(transcript))
         if not_redacting() in WAITS:
             mark_waiting()
     except Exception as error:  # noqa: BLE001 - see the docstring
@@ -2114,7 +2569,7 @@ def session_start():
             STARTED.mkdir(parents=True, exist_ok=True)
             (STARTED / sid).write_text(str(claude_process(sid) or ""))
         transcript = payload.get("transcript_path")
-        projects = Path(transcript).resolve().parent.parent if isinstance(transcript, str) else PROJECTS
+        projects = projects_of(transcript) if isinstance(transcript, str) else PROJECTS
         reason = not_redacting()
         if reason:
             if reason in WAITS:
@@ -2143,13 +2598,14 @@ def scope_prefix():
 
 
 def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None):
-    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, ids whose run failed).
+    """Scrub each session, or path, in a run of its own; (ids left unfinished, ids skipped as in use, the exit
+    status of each run that failed, by id).
 
     ended says the sessions are known to be over, so their runs drop the quiet period.
     tally, a folder, gets each run's list of secrets, in a file named for its place in sessions.
     """
     me = os.path.abspath(__file__)
-    unfinished, skipped, failed = set(), set(), set()
+    unfinished, skipped, failed = set(), set(), {}
     for i, sid in enumerate(sessions):
         cmd = scope + [sys.executable, me, *(["--apply"] if apply else []),
                        *(["--ended"] if ended else []), sid]
@@ -2157,7 +2613,7 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         lines = proc.stdout.splitlines()
         if proc.returncode != 0:
-            failed.add(sid)
+            failed[sid] = proc.returncode
             lines.append(f"FAILED {sid}: exit {proc.returncode}")
         for line in lines:
             if line.startswith("SKIP"):
@@ -2169,6 +2625,29 @@ def scrub_each(sessions, apply, scope, show_skips=True, ended=False, tally=None)
             if any(mark in line for mark in UNFINISHED):
                 unfinished.add(sid)
     return unfinished, skipped, failed
+
+
+def ended_by_signal(failed, capped):
+    """A line for each run a signal ended, which its exit status alone does not say.
+
+    Under systemd, a run that passes the memory cap of its scope is killed with SIGKILL,
+    and so is one killed by hand or by the kernel's own out-of-memory killer: the line
+    names the cap as the likely cause, not the certain one.
+    """
+    lines = []
+    for sid, code in sorted(failed.items()):
+        if code >= 0:
+            continue
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = "a signal"
+        line = f"the run of {sid} was ended by {name} (signal {-code})"
+        if -code == signal.SIGKILL and capped:
+            line += (f", which under systemd is most likely the memory cap on each run, SCRUBSCRIPT_MEMORY_MAX "
+                     f"({MEMORY_MAX} here): unless something else killed it, raise that and run --all again")
+        lines.append(line)
+    return lines
 
 
 def closing_count(tally, n_sessions, apply, unscanned, unread):
@@ -2238,7 +2717,9 @@ def run_all(apply, full):
         print(f"{len(sessions)} sessions: {len(sessions) - len(changed)} unchanged since the last full scrub, "
               f"{len(unfinished)} left unfinished")
         print(closing_count(tally, len(changed), apply, len(sessions) - len(changed),
-                            len((skipped | failed) & set(changed))))
+                            len((skipped | set(failed)) & set(changed))))
+        for line in ended_by_signal(failed, bool(scope)):
+            print(line)
     if apply:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({
@@ -2270,10 +2751,19 @@ def sweep():
     STATE.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(STATE.parent / "sweep.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return 0
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        return sweep_held()
+    finally:
+        os.close(lock)  # and with it the lock, which a caller that goes on would keep
+
+
+def sweep_held():
+    """sweep(), once it holds the lock."""
     prune_backups()
+    remove_leftovers()
     reason = not_redacting()
     if reason:
         print(not_redacting_message(reason), file=sys.stderr)
@@ -2346,7 +2836,7 @@ def sweep():
     return 0
 
 
-def main():
+def main(argv=None):
     # No abbreviations: a flag this program does not have must not be read as one it has.
     parser = argparse.ArgumentParser(prog="scrubscript", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"scrubscript {__version__}")
@@ -2380,7 +2870,7 @@ def main():
                         help="as a Claude Code SessionStart hook: start a sweep when one is due")
     parser.add_argument("--sweep", action="store_true",
                         help="scrub the sessions written since the last sweep that are no longer in use")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.session_end:
         session_end()
         return
@@ -2429,7 +2919,7 @@ def main():
             print(f"SKIP session {' '.join(sorted(named))}: a process still names it")
             continue
         if is_session:
-            newest = max(max(p.stat().st_mtime for p in files_under(t)), started_at(arg))
+            newest = max(max((p.stat().st_mtime for p in files_under(t)), default=0), started_at(arg))
             if time.time() - newest < quiet:
                 print(f"SKIP session {arg}: written or started in the last {quiet // 60} min; "
                       "add --ended if the session is over")
@@ -2454,8 +2944,9 @@ def main():
             for f in findings:
                 found = Path(f["File"])
                 by_file[HISTORY if view and found.resolve() == view.resolve() else found].append(f)
-            # A file whose only findings are kept values has nothing to redact.
-            by_file = {path: found for path, found in by_file.items() if unkept(found)}
+            # A file whose only findings are kept values has nothing to redact. A gitleaks
+            # that ignores the allowlist of scrubscript's own copies still reports them.
+            by_file = {path: found for path, found in by_file.items() if unkept(found) and not is_temporary(path)}
         rewritten = []
         for path in sorted(by_file):
             is_history = path.resolve() == HISTORY.resolve()

@@ -128,7 +128,8 @@ Nothing is rewritten without `--apply`, and a secret's value is never printed. `
 - [Settings](https://github.com/gbottari/scrubscript/blob/main/docs/settings.md): environment variables, and rules of your own for gitleaks.
 - [How it works](https://github.com/gbottari/scrubscript/blob/main/docs/how-it-works.md) and [Limits](https://github.com/gbottari/scrubscript/blob/main/docs/limits.md).
 - [Troubleshooting](https://github.com/gbottari/scrubscript/blob/main/docs/troubleshooting.md), and [installing without the plugin](https://github.com/gbottari/scrubscript/blob/main/INSTALL.md).
+- [Testing](https://github.com/gbottari/scrubscript/blob/main/docs/testing.md): running the tests, and mutation testing with mutmut.
 
 ## 📌 Status
 
-Version 0.2.0, maintained by one person. CI runs the tests on Linux and macOS, with Python 3.9 and 3.13, and one real Claude Code session with the plugin loaded. scrubscript makes no network calls. MIT licence.
+Version 0.3.0, maintained by one person. CI runs the tests on Linux and macOS, with Python 3.9 and 3.13, and one real Claude Code session with the plugin loaded. scrubscript makes no network calls. MIT licence.

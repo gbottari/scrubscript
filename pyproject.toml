@@ -33,3 +33,27 @@ py-modules = ["scrubscript"]
 
 [tool.setuptools.dynamic]
 version = { attr = "scrubscript.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# Run on their own, each by its marker: the package build needs uv, and the session
+# tests need claude on PATH; manual ones touch a logged-in session's real state.
+markers = [
+    "package: builds the package and runs it through uvx (CI's package job)",
+    "real_session: runs a real Claude Code session with no login (CI's real-session job)",
+    "manual: runs a logged-in session against your real state; run by hand only",
+]
+addopts = ["-m", "not package and not real_session and not manual"]
+
+[tool.mutmut]
+source_paths = ["scrubscript.py"]
+# What the tests read beside the script, which mutmut's copy of the tree would lack.
+also_copy = [".claude-plugin", "README.md", "hooks"]
+pytest_add_cli_args_test_selection = ["tests"]
+
+[dependency-groups]
+dev = [
+    "mutmut>=3.8.1 ; python_full_version >= '3.10'",
+    "pytest>=8.4.2",
+]
