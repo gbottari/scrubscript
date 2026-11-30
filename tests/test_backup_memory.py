@@ -13,10 +13,13 @@ import sys
 
 from conftest import REPO, fresh_token
 
-# Many lines of a moderate size: what one line's record costs while it is made is several
-# times the line, more where the allocator gives nothing back, and must stay well under
-# the bound, while a backup held whole grows with the number of lines.
-LINES, LINE_BYTES = 64, 1 << 18
+# A file large enough to tell the two apart: a backup held whole grows with the file,
+# while what one line's record costs while it is made does not. That cost is several
+# times the line, and on macOS with Python 3.9 freed memory stays counted: a scrub of
+# 16 MB needed 8 to 12 MB more than a dry run there, with lines of 256 KB and of 1 MB.
+# The sizes are fixed, so where gitleaks cuts a long line into pieces is the same on
+# every run: at these, no token lies across a cut.
+LINES, LINE_BYTES = 128, 1 << 18
 
 # Runs scrubscript.py as its own command line would, then writes the process's peak
 # resident memory, in bytes, to the file named first. ru_maxrss is in kilobytes on
