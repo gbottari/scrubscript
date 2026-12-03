@@ -199,6 +199,14 @@ targetRules = ["generic-api-key", "airtable-api-key"]
 regexTarget = "secret"
 regexes = ['''^(?:app|tbl|fld|rec|viw|sel|usr|wsp)[A-Za-z0-9]{14}$''']
 
+# The stock age-secret-key rule knows only classic keys; age 1.3's post-quantum identity,
+# which --setup shows as the recovery code, carries "PQ-" before the bech32 separator.
+[[rules]]
+id = "age-secret-key-pq"
+description = "Post-quantum age secret key"
+regex = '''\b(AGE-SECRET-KEY-PQ-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58})\b'''
+keywords = ["AGE-SECRET-KEY-PQ-1"]
+
 # No stock rule knows PostHog's personal API keys, and generic-api-key misses one behind
 # "Bearer " or inside JSON-escaped quotes, as an MCP server's config holds it. No upper
 # length: a ceiling set to the key's length today misses it when PostHog changes it.
