@@ -18,7 +18,7 @@ It asks for the recovery code and hands it to `age` on its standard input. It re
 
 Backups live in `~/.local/state/scrubscript/backups`. A backup lasts as long as its file: the sweep removes the backups of a file that is gone, and none expires by age. Live redaction files a backup before Claude Code has written the transcript, so a live backup younger than an hour stays while its transcript is missing. A backup made by an earlier scrubscript, which kept whole lines, is not read, and the sweep removes it 14 days after it was made, as that version did. One recovery code opens every backup made since its setup, so a code that leaks exposes every redacted secret whose file still exists: rotate the keys that leaked anyway.
 
-A lost recovery code cannot be replaced, and the backups made for it stay closed. Running `--setup` again starts a new code for the backups made from then on.
+A lost recovery code cannot be replaced, and the backups made for it stay closed. Running `--setup` again starts a new code for the backups made from then on. `scrubscript --rekey`, run in a terminal of your own with the old code, moves every backup that code opens onto the new key, so the old code is no longer needed; `--identity FILE` gives it the old key from a file instead. It decrypts into a pipe that encrypts again, so nothing is written in plain text, and a backup the old code does not open is left as it is.
 
 An earlier scrubscript offered `--no-backups`, to redact with no undo. It is gone: an install that chose it redacts nothing until `--setup` is run, and the next session start says so.
 

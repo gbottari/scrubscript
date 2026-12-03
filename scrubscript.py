@@ -1353,7 +1353,7 @@ def classic_key_message():
     """
     return (f"scrubscript backs up redactions to a key in {RECIPIENTS} that is not a post-quantum age key, so a "
             f"quantum computer could open them. In a terminal no agent can read, run `{own_command()} --setup` "
-            f"(age 1.3 or later) for a post-quantum key; backups made before keep needing the recovery code you have now.")
+            f"(age 1.3 or later) for a post-quantum key, then `--rekey` with the recovery code you have now to move the older backups onto it.")
 
 
 def not_redacting_short(reason):
@@ -1467,7 +1467,8 @@ def setup():
     print("Backups are on: every redaction can be undone with the recovery code you saved.")
     if again:
         print("Backups made before this keep needing the recovery code you had then; the new one opens "
-              "the backups made from now on.")
+              f"the backups made from now on. To move the older ones onto the new key, run `{own_command()} --rekey` "
+              "and give it the code you had then.")
     return catch_up()
 
 
@@ -1938,6 +1939,76 @@ def restore_live(path, binary, opener, code, values, restored):
 def escape(text):
     """Text as it stands inside a JSON string in a transcript line."""
     return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
+def rekey(identity):
+    """--rekey: encrypt every backup the old key opens to the recipients file instead; 0 when none failed.
+
+    Moves the backups made before a --setup onto its new post-quantum key, so the old
+    recovery code is no longer needed and a copy taken before the move is the only one
+    a quantum computer could open. The old code is asked for at the terminal, or read
+    from --identity FILE, as --restore does. age decrypts into a pipe that a second age
+    encrypts from, so no plaintext reaches the disk. A backup the old key does not
+    open, such as one already on the new key, is left as it is. Each backup keeps its
+    name, mode and time, which the sweep reads to decide when it goes.
+    """
+    binary = age()
+    if not binary:
+        sys.exit(f"scrubscript: age is not installed, and it opens the backups. Install it ({install_hint('age')}).")
+    if backup_problem() or not post_quantum_recipients():
+        sys.exit(f"scrubscript: --rekey moves the backups onto the post-quantum key in {RECIPIENTS}, and there is "
+                 f"none to use. In a terminal, run `{own_command()} --setup` first, then --rekey with the old code.")
+    backups = sorted([*backup_folder().glob("*.age"), *backup_folder().glob("*.age.unplaced")])
+    if not backups:
+        print(f"no backups in {backup_folder()}: nothing to re-encrypt")
+        return 0
+    if identity:
+        opener, code = ["-i", identity], None
+    else:
+        refuse_outside_terminal("--rekey without --identity", "the recovery code it asks for would otherwise "
+                                "be written to a session's transcript and sent to the model")
+        opener, code = ["-i", "-"], getpass.getpass("Old recovery code: ").strip().encode() + b"\n"
+    moved, kept, failed = 0, 0, 0
+    for backup in backups:
+        outcome = rekey_one(binary, opener, code, backup)
+        moved, kept, failed = moved + (outcome == "moved"), kept + (outcome == "kept"), failed + (outcome == "failed")
+    print(f"re-encrypted {moved} backup(s) to {RECIPIENTS}; left {kept} the old key does not open as they were"
+          + (f"; {failed} could not be re-encrypted and were left as they were" if failed else ""))
+    return 1 if failed else 0
+
+
+def rekey_one(binary, opener, code, backup):
+    """Re-encrypt one backup in place; "moved", "kept" when the old key does not open it, or "failed"."""
+    partial = backup.with_name(f".{backup.name}.rekey")
+    try:
+        before = backup.stat()
+        with open(partial, "wb") as sealed:
+            opened = subprocess.Popen([binary, "--decrypt", *opener, str(backup)], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            sealing = subprocess.Popen([binary, "-R", str(RECIPIENTS)], stdin=opened.stdout, stdout=sealed,
+                                       stderr=subprocess.PIPE)
+            opened.stdout.close()
+            opened.stdin.write(code or b"")
+            opened.stdin.close()
+            sealing_error = sealing.communicate()[1]
+            opened.wait()
+        if opened.returncode != 0:
+            return "kept"
+        if sealing.returncode != 0:
+            print(f"FAILED {backup.name}: {sealing_error.decode(errors='replace').strip()}")
+            return "failed"
+        os.chmod(partial, stat.S_IMODE(before.st_mode))
+        os.utime(partial, ns=(before.st_atime_ns, before.st_mtime_ns))
+        # A --restore meanwhile may have put the backup back and removed it.
+        if not backup.exists():
+            return "kept"
+        os.replace(partial, backup)
+        return "moved"
+    except OSError as error:
+        print(f"FAILED {backup.name}: {error}")
+        return "failed"
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def restore(paths, identity):
@@ -2905,7 +2976,10 @@ def main(argv=None):
     parser.add_argument("--restore", action="store_true",
                         help="put back what the encrypted backups of these files hold; asks for the recovery code")
     parser.add_argument("--identity", metavar="FILE",
-                        help="with --restore, an age identity file that opens the backups, in place of the code")
+                        help="with --restore or --rekey, an age identity file that opens the backups, "
+                             "in place of the code")
+    parser.add_argument("--rekey", action="store_true",
+                        help="move every backup the old recovery code opens onto the key --setup made since")
     parser.add_argument("--setup", action="store_true",
                         help="turn backups on: make a key, keep its public half, show the recovery code once")
     parser.add_argument("--filter", action="store_true",
@@ -2948,6 +3022,8 @@ def main(argv=None):
     if args.marker_sent:
         marker_sent(args.marker_sent, args.live, args.targets)
         return
+    if args.rekey:
+        sys.exit(rekey(args.identity))
     if args.restore:
         if not args.targets:
             parser.error("--restore takes the files to restore")

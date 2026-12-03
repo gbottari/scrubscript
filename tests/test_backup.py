@@ -351,7 +351,8 @@ RECIPIENTS_HEADER = ("# The public key scrubscript encrypts its backups to. Its 
                      "# recovery code --setup showed once; it is kept nowhere on this machine.\n"
                      "# age refuses to mix post-quantum and classic keys: a key added here must be post-quantum too.\n")
 AGAIN = ("Backups made before this keep needing the recovery code you had then; the new one opens "
-         "the backups made from now on.\n")
+         "the backups made from now on. To move the older ones onto the new key, run `{command} --rekey` "
+         "and give it the code you had then.\n")
 
 
 def at_own_terminal(module):
@@ -404,7 +405,7 @@ def test_setup_in_process_shows_the_code_once_keeps_the_public_key_and_scrubs_wh
     code = shown[0]
     caught_up = "Scrubbing the sessions that ended in the meantime...\n"
     said = (SCREEN.format(code=code) + "Backups are on: every redaction can be undone with the recovery code "
-            "you saved.\n" + (AGAIN if before == "set up" else "") + caught_up)
+            "you saved.\n" + (AGAIN.format(command=conftest.scrubscript.own_command()) if before == "set up" else "") + caught_up)
     assert result.out.decode().startswith(said), f"setup shows the code on its own screen, then catches up: {result}"
     assert result.out.count(code.encode()) == 1, "the recovery code is shown once"
     recipient = subprocess.run(["age-keygen", "-y"], input=code + "\n", capture_output=True, text=True).stdout
