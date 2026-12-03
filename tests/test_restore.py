@@ -343,7 +343,7 @@ def test_an_old_format_backup_goes_after_14_days(sandbox, install):
 def setup_at_terminal():
     """Run --setup at a terminal, as a person would; the recovery code it showed, or None."""
     shown = at_terminal("--answer", "Press Enter", "", "--", sys.executable, str(REPO / "scrubscript.py"), "--setup")
-    found = re.search(r"AGE-SECRET-KEY-1[0-9A-Z]+", shown.output)
+    found = re.search(r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+", shown.output)
     return found.group(0) if found else None
 
 

@@ -7,6 +7,7 @@ recovery code once, on a terminal; it refuses to run without one or inside Claud
 and scrubs what ended before it ran. A set-up install whose age is gone redacts nothing.
 """
 
+import base64
 import json
 import os
 import re
@@ -24,6 +25,11 @@ from conftest import REPO, at_terminal, fresh_token, session_id
 ID = {name: session_id(name) for name in ("11111111", "22222222", "33333333", "44444444",
                                           "55555555", "66666666", "88888888")}
 NOT_REDACTING = 4
+# A classic age secret key, or a post-quantum one from age 1.3's age-keygen -pq.
+RECOVERY_CODE = r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+"
+# Whether the age-keygen on PATH makes post-quantum keys.
+POST_QUANTUM = subprocess.run(["age-keygen", "-pq"], capture_output=True).returncode == 0
+needs_post_quantum = pytest.mark.skipif(not POST_QUANTUM, reason="this age-keygen makes no post-quantum key")
 
 
 def setup_at_terminal(reply=""):
@@ -319,7 +325,7 @@ def test_setup_keeps_only_the_public_key_and_scrubs_what_ended_meanwhile(sandbox
     unset.session("44444444", 5 * 1440 + 720)
 
     result = setup_at_terminal()
-    shown = re.search(r"AGE-SECRET-KEY-1[0-9A-Z]*", result.output)
+    shown = re.search(RECOVERY_CODE, result.output)
     code = shown.group(0) if shown else None
     recipients = unset.recipients.read_text() if unset.recipients.exists() else ""
     assert result.code == 0 and code and recipients.startswith("# ") and "\nage1" in recipients \
@@ -395,7 +401,7 @@ def test_setup_in_process_shows_the_code_once_keeps_the_public_key_and_scrubs_wh
     unset.session("44444444", 5 * 1440 + 720)
 
     result = setup_here(sandbox)
-    shown = re.findall(r"AGE-SECRET-KEY-1[0-9A-Z]+", result.output)
+    shown = re.findall(RECOVERY_CODE, result.output)
     assert result.code == 0 and len(shown) == 1, f"setup exits 0 and shows one recovery code: {result}"
     code = shown[0]
     caught_up = "Scrubbing the sessions that ended in the meantime...\n"
@@ -404,7 +410,9 @@ def test_setup_in_process_shows_the_code_once_keeps_the_public_key_and_scrubs_wh
     assert result.out.decode().startswith(said), f"setup shows the code on its own screen, then catches up: {result}"
     assert result.out.count(code.encode()) == 1, "the recovery code is shown once"
     recipient = subprocess.run(["age-keygen", "-y"], input=code + "\n", capture_output=True, text=True).stdout
-    assert recipient.startswith("age1") and unset.recipients.read_text() == RECIPIENTS_HEADER + recipient, \
+    header = RECIPIENTS_HEADER + (conftest.scrubscript.MIXING if POST_QUANTUM else "")
+    assert recipient.startswith("age1pq1" if POST_QUANTUM else "age1") \
+        and unset.recipients.read_text() == header + recipient, \
         f"setup keeps the public half of the code it showed, and nothing else: {unset.recipients.read_text()}"
     assert not (sandbox.config / "no-backups").exists(), "setup leaves no no-backups mark"
     for path in sandbox.root.rglob("*"):
@@ -423,8 +431,68 @@ def test_setup_runs_the_age_keygen_beside_the_age_it_is_given(sandbox, monkeypat
     monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
     result = setup_here(sandbox)
     ran = calls.read_text().splitlines() if calls.exists() else []
-    assert result.code == 0 and ran == ["run ", "run -y"], \
+    made = ["run -pq"] if POST_QUANTUM else ["run -pq", "run "]
+    assert result.code == 0 and ran == made + ["run -y"], \
         f"setup runs the age-keygen beside SCRUBSCRIPT_AGE, not the one on PATH: {ran} {result}"
+
+
+def test_setup_with_an_age_keygen_that_makes_no_post_quantum_key_makes_a_classic_one_and_says_so(
+        sandbox, monkeypatch):
+    # The age-keygen of age 1.2 and earlier, which has no -pq.
+    age = age_folder(sandbox, '#!/bin/sh\n[ "$1" = -pq ] && { echo "flag provided but not defined: -pq" >&2; exit 2; }\n'
+                              'exec "REAL" "$@"\n')
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
+    result = setup_here(sandbox)
+    recipients = (sandbox.config / "backup-recipients.txt").read_text()
+    assert result.code == 0 and re.search(r"AGE-SECRET-KEY-1[0-9A-Z]+", result.output) \
+        and recipients.startswith(RECIPIENTS_HEADER + "age1") and "age1pq1" not in recipients \
+        and "makes no post-quantum key, so the backups are encrypted to a classic one" in result.output, \
+        f"an age-keygen with no -pq: setup makes a classic key and says so: {result}"
+
+
+@needs_post_quantum
+def test_setup_makes_a_post_quantum_key_that_opens_its_backups(sandbox, world):
+    world.session("88888888", 0)
+    result = setup_here(sandbox)
+    code = re.search(RECOVERY_CODE, result.output).group(0)
+    recipients = world.recipients.read_text()
+    assert code.startswith("AGE-SECRET-KEY-PQ-1") and "\nage1pq1" in recipients \
+        and "post-quantum key" not in result.output, f"setup makes a post-quantum key when it can: {result}"
+    sandbox.run("--apply", "--ended", ID["88888888"])
+    backup = world.backups()[0]
+    opened = subprocess.run(["age", "--decrypt", "-i", "-", str(backup)], input=f"{code}\n".encode(),
+                            capture_output=True)
+    assert not world.leaks("88888888") and opened.returncode == 0 and base64.b64encode(world.token.encode()) in opened.stdout, \
+        f"the scrub's backup opens with the post-quantum recovery code: {opened.stderr}"
+
+
+@needs_post_quantum
+def test_a_recipients_file_mixing_post_quantum_and_classic_keys_redacts_nothing_and_says_why(sandbox, world):
+    # A user who adds a classic key of their own beside the post-quantum one --setup made.
+    sandbox.backups_on()
+    classic = world.recipients.read_text()
+    setup_here(sandbox)
+    world.recipients.write_text(world.recipients.read_text() + classic)
+    world.session("88888888", 0)
+    original = world.file("88888888").read_bytes()
+    result = sandbox.run("--apply", "--ended", ID["88888888"])
+    assert result.code == NOT_REDACTING and world.file("88888888").read_bytes() == original \
+        and "can't mix post-quantum and classic recipients" in result.output and str(world.recipients) in result.output, \
+        f"a recipients file mixing key kinds: nothing is redacted, and age's reason is given: {result}"
+
+
+@pytest.mark.parametrize("kind", ["classic", "post-quantum"])
+def test_doctor_warns_about_a_classic_key_alone(sandbox, world, kind):
+    if kind == "classic":
+        sandbox.backups_on()
+    elif POST_QUANTUM:
+        setup_here(sandbox)
+    else:
+        pytest.skip("this age-keygen makes no post-quantum key")
+    result = sandbox.run("--doctor")
+    warned = re.search(r"^WARN .*not a post-quantum age key.*--setup", result.output, re.M)
+    assert result.code == 0 and bool(warned) == (kind == "classic"), \
+        f"--doctor warns about a classic key, and only about one: {result}"
 
 
 def refused(sandbox, result, says):

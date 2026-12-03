@@ -41,7 +41,7 @@ def paths(sandbox):
 def setup_at_terminal():
     """Turn backups on as a person does; the recovery code --setup shows."""
     shown = at_terminal("--answer", "Press Enter", "", "--", *script(), "--setup").output
-    found = re.search(r"AGE-SECRET-KEY-1[0-9A-Z]*", shown)
+    found = re.search(r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]*", shown)
     assert found, f"setup shows a recovery code: {shown}"
     return found.group(0)
 

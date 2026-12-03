@@ -44,8 +44,12 @@ report beside it. A file it still cannot redact cleanly is left untouched.
 
 Nothing is rewritten until the user sets up backups, at a terminal: --setup makes
 an age key pair, keeps its public half beside the rules file and shows the secret
-half once, as the recovery code. No scrub runs without a backup. The recipients file is an ordinary age recipients file: a public key of your own, age or SSH,
-put in it by hand takes the place of the one --setup made. Each
+half once, as the recovery code. The key is post-quantum when age-keygen can make one
+(age 1.3 or later), and --doctor warns about a classic key. No scrub runs without a
+backup. The recipients file is an ordinary age recipients file: a public key of your
+own, age or SSH, put in it by hand takes the place of the one --setup made. age
+refuses a file that mixes post-quantum and classic keys, and its refusal is given as
+the reason nothing is redacted. Each
 redacted stretch of a line is kept encrypted to that key, in the state folder, before
 the file is rewritten, and a file whose backup cannot be made is not redacted. Nothing
 on this machine can read a backup. --restore puts each stretch back where its line is
@@ -1369,9 +1373,38 @@ def write_choice(path, text):
     os.replace(partial, path)
 
 
+# age refuses to encrypt to post-quantum and classic keys together.
+MIXING = "# age refuses to mix post-quantum and classic keys: a key added here must be post-quantum too.\n"
+
+
+def make_secret_key(keygen, *flags):
+    """A new age secret key from age-keygen, or None when it made none.
+
+    age-keygen older than age 1.3 rejects -pq, the flag for a post-quantum key. A
+    failure with no flag given ends the setup, with age-keygen's own error.
+    """
+    made = subprocess.run([keygen, *flags], capture_output=True)
+    secret = next((line for line in made.stdout.decode(errors="replace").splitlines()
+                   if line.startswith("AGE-SECRET-KEY-")), None)
+    if made.returncode == 0 and secret:
+        return secret
+    if flags:
+        return None
+    sys.exit(f"scrubscript: age-keygen failed: {made.stderr.decode(errors='replace').strip()}")
+
+
+def post_quantum_recipients():
+    """Whether every key in the recipients file is a post-quantum age key."""
+    keys = [line.strip() for line in RECIPIENTS.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    return bool(keys) and all(key.startswith("age1pq1") for key in keys)
+
+
 def setup():
     """--setup: make a key pair, keep the public half, show the secret half once as the recovery code.
 
+    The key is post-quantum (hybrid ML-KEM-768 and X25519) when age-keygen can make
+    one, and classic X25519 otherwise, said once backups are on.
     The secret key comes from age-keygen through a pipe and goes nowhere but the
     terminal. A backup is encrypted to the public half and opened with that key, and only
     once that works is the key recorded.
@@ -1382,11 +1415,9 @@ def setup():
     if not binary or not keygen:
         sys.exit(f"scrubscript: age is not installed, and it encrypts the backups. Install it "
                  f"({install_hint('age')}), then run --setup again. Nothing was changed.")
-    made = subprocess.run([keygen], capture_output=True)
-    secret = next((line for line in made.stdout.decode(errors="replace").splitlines()
-                   if line.startswith("AGE-SECRET-KEY-")), None)
-    if made.returncode != 0 or not secret:
-        sys.exit(f"scrubscript: age-keygen failed: {made.stderr.decode(errors='replace').strip()}")
+    secret, quantum = make_secret_key(keygen, "-pq"), True
+    if not secret:
+        secret, quantum = make_secret_key(keygen), False
     public = subprocess.run([keygen, "-y"], input=f"{secret}\n".encode(), capture_output=True)
     recipient = public.stdout.decode().strip()
     # A backup made and opened before anything is recorded: the key must work.
@@ -1415,9 +1446,13 @@ def setup():
     # Recorded only now: a setup stopped before Enter leaves no key whose code was not saved.
     again = RECIPIENTS.is_file()
     write_choice(RECIPIENTS, "# The public key scrubscript encrypts its backups to. Its secret half is the\n"
-                 "# recovery code --setup showed once; it is kept nowhere on this machine.\n" + recipient + "\n")
+                 "# recovery code --setup showed once; it is kept nowhere on this machine.\n"
+                 + (MIXING if quantum else "") + recipient + "\n")
     OPTED_OUT.unlink(missing_ok=True)
     print("Backups are on: every redaction can be undone with the recovery code you saved.")
+    if not quantum:
+        print(f"{keygen} makes no post-quantum key, so the backups are encrypted to a classic one. "
+              "Once age 1.3 or later is installed, run --setup again for a post-quantum key.")
     if again:
         print("Backups made before this keep needing the recovery code you had then; the new one opens "
               "the backups made from now on.")
@@ -2258,6 +2293,10 @@ def doctor():
         report("FAIL", not_redacting_message(reason))
     else:
         report("ok", f"each redaction is kept encrypted to {backup_target()}, in {backup_folder()}")
+        if not post_quantum_recipients():
+            report("WARN", f"{RECIPIENTS} holds a key that is not a post-quantum age key, so a quantum computer "
+                   f"could open the backups made to it. In a terminal, run `{own_command()} --setup` for a "
+                   "post-quantum key (age 1.3 or later); backups made before keep needing the recovery code you have now")
 
     if PROJECTS.is_dir():
         report("ok", f"{sum(1 for _ in session_ids())} session(s) under {PROJECTS}")
