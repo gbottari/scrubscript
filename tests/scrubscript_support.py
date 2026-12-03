@@ -70,7 +70,7 @@ def every_line_parses(path):
 
 def keypair(path):
     """Make an age key at path; its public half."""
-    subprocess.run(["age-keygen", "-o", str(path)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq", "-o", str(path)], check=True, capture_output=True)
     return subprocess.run(["age-keygen", "-y", str(path)], check=True, capture_output=True,
                           text=True).stdout.strip()
 

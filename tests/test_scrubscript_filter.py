@@ -1,7 +1,8 @@
 """--filter redacts text on its way into a transcript: standard input comes out with each
 secret replaced and every other byte as it was, a line that is JSON stays JSON, a key
 over several lines goes as one piece, and text with no secret comes out untouched. Also
-which shapes the stock rules leave alone: Airtable's ids and PostHog's project key.
+which shapes the stock rules leave alone: Airtable's ids and PostHog's project key; and the
+secrets they miss: a post-quantum age key.
 """
 
 import base64
@@ -9,6 +10,7 @@ import json
 import re
 import secrets
 import string
+import subprocess
 
 from conftest import fresh_token
 from scrubscript_support import BEGIN, END, key_lines, run_split, script
@@ -96,3 +98,11 @@ def test_a_posthog_personal_key_is_redacted_and_a_project_key_left_alone(sandbox
     assert alone not in in_json.out and in_json.out, f"{message}: in JSON"
     assert 'POSTHOG_OLD_HEADER = "Bearer [redacted]"' in result.out, f"{message}: older"
     assert f'POSTHOG_PROJECT_KEY = "{project}"' in result.out, f"{message}: project key kept"
+
+
+def test_a_post_quantum_age_secret_key_is_redacted(sandbox):
+    """The recovery code --setup shows; the stock rule knows only the classic shape."""
+    made = subprocess.run(["age-keygen", "-pq"], check=True, capture_output=True, text=True).stdout
+    code = next(line for line in made.splitlines() if line.startswith("AGE-SECRET-KEY-PQ-1"))
+    result = run_split("--filter", stdin=f"my recovery code is {code}\n".encode())
+    assert result.out == "my recovery code is [redacted]\n", f"a post-quantum age secret key is redacted: {result}"

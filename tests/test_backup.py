@@ -7,6 +7,7 @@ recovery code once, on a terminal; it refuses to run without one or inside Claud
 and scrubs what ended before it ran. A set-up install whose age is gone redacts nothing.
 """
 
+import base64
 import json
 import os
 import re
@@ -24,6 +25,8 @@ from conftest import REPO, at_terminal, fresh_token, session_id
 ID = {name: session_id(name) for name in ("11111111", "22222222", "33333333", "44444444",
                                           "55555555", "66666666", "88888888")}
 NOT_REDACTING = 4
+# A classic age secret key, or a post-quantum one from age 1.3's age-keygen -pq.
+RECOVERY_CODE = r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+"
 
 
 def setup_at_terminal(reply=""):
@@ -120,7 +123,7 @@ def test_no_choice_a_dry_run_and_filter_still_work(sandbox, unset):
 
 def test_a_key_in_the_environment_is_not_a_choice(sandbox, unset, monkeypatch):
     key = sandbox.root / "env.key"
-    subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq", "-o", str(key)], check=True, capture_output=True)
     public = subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True)
     monkeypatch.setenv("SCRUBSCRIPT_BACKUP_TO", public.stdout.strip())
     result = sandbox.run("--apply", "--ended", ID["11111111"])
@@ -319,7 +322,7 @@ def test_setup_keeps_only_the_public_key_and_scrubs_what_ended_meanwhile(sandbox
     unset.session("44444444", 5 * 1440 + 720)
 
     result = setup_at_terminal()
-    shown = re.search(r"AGE-SECRET-KEY-1[0-9A-Z]*", result.output)
+    shown = re.search(RECOVERY_CODE, result.output)
     code = shown.group(0) if shown else None
     recipients = unset.recipients.read_text() if unset.recipients.exists() else ""
     assert result.code == 0 and code and recipients.startswith("# ") and "\nage1" in recipients \
@@ -345,7 +348,8 @@ SCREEN = ("\x1b[?1049h\x1b[H"
           "\nPress Enter once the code is saved. "
           "\x1b[?1049l")
 RECIPIENTS_HEADER = ("# The public key scrubscript encrypts its backups to. Its secret half is the\n"
-                     "# recovery code --setup showed once; it is kept nowhere on this machine.\n")
+                     "# recovery code --setup showed once; it is kept nowhere on this machine.\n"
+                     "# age refuses to mix post-quantum and classic keys: a key added here must be post-quantum too.\n")
 AGAIN = ("Backups made before this keep needing the recovery code you had then; the new one opens "
          "the backups made from now on.\n")
 
@@ -395,7 +399,7 @@ def test_setup_in_process_shows_the_code_once_keeps_the_public_key_and_scrubs_wh
     unset.session("44444444", 5 * 1440 + 720)
 
     result = setup_here(sandbox)
-    shown = re.findall(r"AGE-SECRET-KEY-1[0-9A-Z]+", result.output)
+    shown = re.findall(RECOVERY_CODE, result.output)
     assert result.code == 0 and len(shown) == 1, f"setup exits 0 and shows one recovery code: {result}"
     code = shown[0]
     caught_up = "Scrubbing the sessions that ended in the meantime...\n"
@@ -404,7 +408,8 @@ def test_setup_in_process_shows_the_code_once_keeps_the_public_key_and_scrubs_wh
     assert result.out.decode().startswith(said), f"setup shows the code on its own screen, then catches up: {result}"
     assert result.out.count(code.encode()) == 1, "the recovery code is shown once"
     recipient = subprocess.run(["age-keygen", "-y"], input=code + "\n", capture_output=True, text=True).stdout
-    assert recipient.startswith("age1") and unset.recipients.read_text() == RECIPIENTS_HEADER + recipient, \
+    assert code.startswith("AGE-SECRET-KEY-PQ-1") and recipient.startswith("age1pq1") \
+        and unset.recipients.read_text() == RECIPIENTS_HEADER + recipient, \
         f"setup keeps the public half of the code it showed, and nothing else: {unset.recipients.read_text()}"
     assert not (sandbox.config / "no-backups").exists(), "setup leaves no no-backups mark"
     for path in sandbox.root.rglob("*"):
@@ -423,8 +428,99 @@ def test_setup_runs_the_age_keygen_beside_the_age_it_is_given(sandbox, monkeypat
     monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
     result = setup_here(sandbox)
     ran = calls.read_text().splitlines() if calls.exists() else []
-    assert result.code == 0 and ran == ["run ", "run -y"], \
+    assert result.code == 0 and ran == ["run -pq", "run -y"], \
         f"setup runs the age-keygen beside SCRUBSCRIPT_AGE, not the one on PATH: {ran} {result}"
+
+
+def classic_recipient(sandbox):
+    """The public half of a new classic X25519 age key."""
+    key = sandbox.root / "classic.key"
+    subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+    return subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True).stdout
+
+
+def test_setup_with_an_age_keygen_that_makes_no_post_quantum_key_refuses(sandbox, monkeypatch):
+    # The age-keygen of age 1.2 and earlier, which has no -pq.
+    age = age_folder(sandbox, '#!/bin/sh\n[ "$1" = -pq ] && { echo "flag provided but not defined: -pq" >&2; exit 2; }\n'
+                              'exec "REAL" "$@"\n')
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
+    refused(sandbox, setup_here(sandbox), "age-keygen could not make a post-quantum key, which takes age 1.3 or later "
+                                          f"({conftest.scrubscript.install_hint('age')}): flag provided but not defined: -pq")
+
+
+def test_setup_makes_a_post_quantum_key_that_opens_its_backups(sandbox, world):
+    world.session("88888888", 0)
+    result = setup_here(sandbox)
+    code = re.search(RECOVERY_CODE, result.output).group(0)
+    recipients = world.recipients.read_text()
+    assert code.startswith("AGE-SECRET-KEY-PQ-1") and "\nage1pq1" in recipients \
+        and "post-quantum key" not in result.output, f"setup makes a post-quantum key when it can: {result}"
+    sandbox.run("--apply", "--ended", ID["88888888"])
+    backup = world.backups()[0]
+    opened = subprocess.run(["age", "--decrypt", "-i", "-", str(backup)], input=f"{code}\n".encode(),
+                            capture_output=True)
+    assert not world.leaks("88888888") and opened.returncode == 0 and base64.b64encode(world.token.encode()) in opened.stdout, \
+        f"the scrub's backup opens with the post-quantum recovery code: {opened.stderr}"
+
+
+def test_a_recipients_file_mixing_post_quantum_and_classic_keys_redacts_nothing_and_says_why(sandbox, world):
+    # A user who adds a classic key of their own beside the post-quantum one --setup made.
+    sandbox.backups_on()
+    world.recipients.write_text(world.recipients.read_text() + classic_recipient(sandbox))
+    world.session("88888888", 0)
+    original = world.file("88888888").read_bytes()
+    result = sandbox.run("--apply", "--ended", ID["88888888"])
+    assert result.code == NOT_REDACTING and world.file("88888888").read_bytes() == original \
+        and "can't mix post-quantum and classic recipients" in result.output and str(world.recipients) in result.output, \
+        f"a recipients file mixing key kinds: nothing is redacted, and age's reason is given: {result}"
+
+
+@pytest.mark.parametrize("kind", ["classic", "SSH"])
+def test_a_classic_key_alone_still_gets_backups_and_doctor_and_each_session_start_say_to_replace_it(
+        sandbox, world, monkeypatch, kind):
+    # A backup a quantum computer could open is still safer than the secret left in the transcript.
+    if kind == "classic":
+        world.recipients.write_text(classic_recipient(sandbox))
+    else:
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(sandbox.root / "id")], check=True)
+        world.recipients.write_text((sandbox.root / "id.pub").read_text())
+    world.sweep_not_due()
+    world.session("88888888", 0)
+    applied = sandbox.run("--apply", "--ended", ID["88888888"])
+    doctor = sandbox.run("--doctor")
+    said = world.notice(sandbox.run("--session-start", stdin=world.payload("66666666")))
+    assert applied.code == 0 and not world.leaks("88888888") and world.backups(), \
+        f"a {kind} key alone: the scrub redacts and backs up: {applied}"
+    assert doctor.code == 1 and re.search(r"^FAIL .*not a post-quantum age key.*--setup", doctor.output, re.M), \
+        f"a {kind} key alone: --doctor fails and names --setup: {doctor}"
+    assert "not a post-quantum age key" in said and "--setup" in said \
+        and "classic backup key" in world.hook_log(), f"a {kind} key alone: a session start says to replace it: {said}"
+
+
+@pytest.mark.parametrize("recipients", ["a comment that is not UTF-8", "a hardware-token key"])
+def test_a_post_quantum_recipients_file_gets_no_notice_and_the_sweep_still_starts(sandbox, world, monkeypatch,
+                                                                                    recipients):
+    # age accepts both; the hardware-token key is checked by its prefix alone, so
+    # age is not asked to encrypt to it.
+    sandbox.backups_on()
+    if recipients == "a comment that is not UTF-8":
+        world.recipients.write_bytes(b"# caf\xe9\n" + world.recipients.read_bytes())
+    else:
+        world.recipients.write_text(world.recipients.read_text() + "age1tagpq1qqqq\n")
+        monkeypatch.setattr(conftest.scrubscript, "RECIPIENTS", world.recipients)
+        assert conftest.scrubscript.post_quantum_recipients(), "a hardware-token key is post-quantum"
+        return
+    world.session("88888888", 300)
+    result = sandbox.run("--session-start", stdin=world.payload("66666666"))
+    assert not result.output and "sweep started" in world.hook_log() and "failed" not in world.hook_log(), \
+        f"{recipients}: no notice, and the sweep still starts: {result} {world.hook_log()}"
+    assert sandbox.run("--doctor").code == 0, "and --doctor passes"
+
+
+def test_doctor_passes_a_post_quantum_key(sandbox):
+    sandbox.backups_on()
+    result = sandbox.run("--doctor")
+    assert "post-quantum" not in result.output, f"--doctor says nothing about a post-quantum key: {result}"
 
 
 def refused(sandbox, result, says):
@@ -457,7 +553,8 @@ def test_setup_in_process_whose_age_keygen_fails_says_so(sandbox, monkeypatch, p
     made = '"REAL" "$@" 2>/dev/null' if prints == "a key" else "printf '\\377\\n'"
     age = age_folder(sandbox, f"#!/bin/sh\n{made}\nprintf 'keygen \\377 failed\\n' >&2\nexit 1\n")
     monkeypatch.setenv("SCRUBSCRIPT_AGE", str(age))
-    refused(sandbox, setup_here(sandbox), "age-keygen failed: keygen � failed")
+    refused(sandbox, setup_here(sandbox), "age-keygen could not make a post-quantum key, which takes age 1.3 or later "
+                                          f"({conftest.scrubscript.install_hint('age')}): keygen � failed")
 
 
 def test_setup_in_process_whose_test_backup_cannot_be_opened_says_why(sandbox, monkeypatch):

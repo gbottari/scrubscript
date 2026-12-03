@@ -62,7 +62,7 @@ def test_restored_copies_let_a_second_rewind_give_back_the_file():
     try:
         said = subprocess.run([*TERMINAL, "--answer", "Press Enter", "", "--", *SCRIPT, "--setup"],
                               env=scrub_env, capture_output=True, text=True).stdout
-        code = next(iter(re.findall(r"AGE-SECRET-KEY-1[0-9A-Z]+", said)), None)
+        code = next(iter(re.findall(r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+", said)), None)
         assert code is not None, "setup shows a recovery code"
 
         run = subprocess.run(

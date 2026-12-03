@@ -1,6 +1,6 @@
 # Testing
 
-The tests are pytest tests in `tests/`. They need gitleaks and age on PATH, and [uv](https://docs.astral.sh/uv/) to install pytest and mutmut, which are development dependencies only: scrubscript itself has none.
+The tests are pytest tests in `tests/`. They need gitleaks and age 1.3 or later on PATH, and [uv](https://docs.astral.sh/uv/) to install pytest and mutmut, which are development dependencies only: scrubscript itself has none.
 
 ```sh
 uv run pytest

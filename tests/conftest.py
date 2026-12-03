@@ -218,7 +218,7 @@ class Sandbox:
     def backups_on(self):
         """Make an age key and turn backups on with its public half; the key's path."""
         self.key = self.root / "backup.key"
-        subprocess.run(["age-keygen", "-o", str(self.key)], check=True, capture_output=True)
+        subprocess.run(["age-keygen", "-pq", "-o", str(self.key)], check=True, capture_output=True)
         public = subprocess.run(["age-keygen", "-y", str(self.key)], check=True, capture_output=True, text=True)
         (self.config / "backup-recipients.txt").write_text(public.stdout)
         return self.key

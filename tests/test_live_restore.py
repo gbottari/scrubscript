@@ -195,7 +195,7 @@ def test_a_backup_in_an_older_form_is_named_as_such_and_left_alone_and_a_wrong_k
         f"a backup in an older form is named as such, and left alone: {result}"
 
     wrong = box.root / "wrong.key"
-    subprocess.run(["age-keygen", "-o", str(wrong)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq", "-o", str(wrong)], check=True, capture_output=True)
     result = restore(box, transcript, wrong)
     assert result.code == 1 and "cannot be opened" in result.output and "earlier development version" not in result.output, \
         f"a key that does not open it is still reported as that: {result}"
