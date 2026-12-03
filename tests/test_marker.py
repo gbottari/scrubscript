@@ -201,7 +201,7 @@ def test_after_a_second_setup_the_newer_key_puts_back_only_its_own_and_the_older
     a, b = fresh_token(), fresh_token()
     box.piece(f"GITHUB_TOKEN={a}")
     newer = box.root / "newer.key"
-    subprocess.run(["age-keygen", "-o", str(newer)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq", "-o", str(newer)], check=True, capture_output=True)
     recipients.write_text(subprocess.run(["age-keygen", "-y", str(newer)], check=True, capture_output=True,
                                          text=True).stdout)
     box.piece(f"GITHUB_TOKEN={b}")

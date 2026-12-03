@@ -45,7 +45,7 @@ def recovery_code(key):
 def new_key(sandbox, name):
     """Another age key, and its public half."""
     key = sandbox.root / name
-    subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq", "-o", str(key)], check=True, capture_output=True)
     public = subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True)
     return key, public.stdout
 
