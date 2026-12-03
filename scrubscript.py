@@ -1388,11 +1388,18 @@ def write_choice(path, text):
     os.replace(partial, path)
 
 
+# Post-quantum recipients: age's own, and age-plugin-tagpq's hardware-token ones.
+POST_QUANTUM_PREFIXES = ("age1pq1", "age1tagpq1")
+
+
 def post_quantum_recipients():
-    """Whether every key in the recipients file is a post-quantum age key."""
-    keys = [line.strip() for line in RECIPIENTS.read_text().splitlines()
+    """Whether every key in the recipients file is a post-quantum age key.
+
+    Read as bytes: age accepts a comment that is not UTF-8, so this must too.
+    """
+    keys = [line.strip() for line in RECIPIENTS.read_bytes().decode(errors="replace").splitlines()
             if line.strip() and not line.lstrip().startswith("#")]
-    return bool(keys) and all(key.startswith("age1pq1") for key in keys)
+    return bool(keys) and all(key.startswith(POST_QUANTUM_PREFIXES) for key in keys)
 
 
 def setup():
@@ -1400,6 +1407,7 @@ def setup():
 
     The key is post-quantum (hybrid ML-KEM-768 and X25519), so setup takes age 1.3 or
     later; no classic key is made.
+
     The secret key comes from age-keygen through a pipe and goes nowhere but the
     terminal. A backup is encrypted to the public half and opened with that key, and only
     once that works is the key recorded.

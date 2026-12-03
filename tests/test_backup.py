@@ -497,6 +497,26 @@ def test_a_classic_key_alone_still_gets_backups_and_doctor_and_each_session_star
         and "classic backup key" in world.hook_log(), f"a {kind} key alone: a session start says to replace it: {said}"
 
 
+@pytest.mark.parametrize("recipients", ["a comment that is not UTF-8", "a hardware-token key"])
+def test_a_post_quantum_recipients_file_gets_no_notice_and_the_sweep_still_starts(sandbox, world, monkeypatch,
+                                                                                    recipients):
+    # age accepts both; the hardware-token key is checked by its prefix alone, so
+    # age is not asked to encrypt to it.
+    sandbox.backups_on()
+    if recipients == "a comment that is not UTF-8":
+        world.recipients.write_bytes(b"# caf\xe9\n" + world.recipients.read_bytes())
+    else:
+        world.recipients.write_text(world.recipients.read_text() + "age1tagpq1qqqq\n")
+        monkeypatch.setattr(conftest.scrubscript, "RECIPIENTS", world.recipients)
+        assert conftest.scrubscript.post_quantum_recipients(), "a hardware-token key is post-quantum"
+        return
+    world.session("88888888", 300)
+    result = sandbox.run("--session-start", stdin=world.payload("66666666"))
+    assert not result.output and "sweep started" in world.hook_log() and "failed" not in world.hook_log(), \
+        f"{recipients}: no notice, and the sweep still starts: {result} {world.hook_log()}"
+    assert sandbox.run("--doctor").code == 0, "and --doctor passes"
+
+
 def test_doctor_passes_a_post_quantum_key(sandbox):
     sandbox.backups_on()
     result = sandbox.run("--doctor")
