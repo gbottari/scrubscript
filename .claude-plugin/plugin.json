@@ -1,7 +1,7 @@
 {
   "name": "scrubscript",
   "displayName": "scrubscript",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Keep secrets out of your Claude Code transcripts: gitleaks finds them, and scrubscript redacts them when a session ends or, if you turn it on, as they come in",
   "author": {
     "name": "Giulio Bottari",
