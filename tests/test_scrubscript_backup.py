@@ -9,11 +9,13 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import subprocess
+import sys
 import time
 
 import pytest
-from conftest import fresh_token
+from conftest import REPO, fresh_token
 from scrubscript_support import (BEGIN, END, History, every_line_parses, key_lines, keypair,  # noqa: F401
                                  script, session)
 
@@ -229,3 +231,28 @@ def test_an_age_that_fails_on_the_records_leaves_the_file_and_no_backup(sandbox,
     assert "its original could not be kept (age: no space left)" in result.output \
         and left == {"changed": False, "backups": [], "running": []}, \
         f"an age that fails leaves the file as it is, no backup and no age running: {left} {result}"
+
+
+def test_a_scrub_killed_while_age_writes_leaves_no_backup_under_a_backup_name(sandbox, two_tokens, tmp_path,
+                                                                             monkeypatch):
+    """A scrub the memory cap kills while age runs must leave no empty file that a restore
+    or the sweep takes for a backup: only the .partial name the sweep clears later."""
+    started = tmp_path / "age-started"
+    fake = script(tmp_path / "stalling-age", "#!/bin/sh\nIFS= read -r first\n"
+                  f'[ "$first" = probe ] && exit 0\ntouch {started}\nexec sleep 60\n')
+    monkeypatch.setenv("SCRUBSCRIPT_AGE", str(fake))
+    original = two_tokens.read_bytes()
+    scrub = subprocess.Popen([sys.executable, str(REPO / "scrubscript.py"), "--apply", str(two_tokens)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 30
+        while not started.exists() and scrub.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.exists(), "the scrub reached age"
+    finally:
+        os.killpg(scrub.pid, signal.SIGKILL)
+        scrub.wait()
+    folder = sandbox.state.parent / "backups"
+    named = sorted(p.name for p in folder.iterdir() if p.suffix == ".age")
+    assert two_tokens.read_bytes() == original and not named, \
+        f"a killed scrub leaves the file as it was and nothing under a backup's name: {named}"
