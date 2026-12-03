@@ -481,3 +481,58 @@ def test_a_file_with_no_backup_a_restore_finds_nothing_to_put_back(sandbox, inst
     result = sandbox.run("--restore", str(path))
     assert result.code != 0 and "nothing to put back" in result.output, \
         f"a file with no backup: a restore finds nothing to put back: {result}"
+
+
+def rekey_world(sandbox, install):
+    """A backup made under the first key, one under a key the first does not open, and a new key in place."""
+    recipients = sandbox.config / "backup-recipients.txt"
+    first, first_original = install.secret_file("first.txt")
+    sandbox.run("--apply", str(first))
+    other_key, other_public = new_key(sandbox, "other.key")
+    recipients.write_text(other_public)
+    other, _ = install.secret_file("other.txt")
+    sandbox.run("--apply", str(other))
+    new, new_public = new_key(sandbox, "new.key")
+    recipients.write_text(new_public)
+    backups = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in install.backups.glob("*.age")}
+    assert len(backups) == 2, f"one backup of each file: {backups}"
+    return first, first_original, new, backups
+
+
+def test_rekey_moves_the_backups_the_old_key_opens_onto_the_new_key(sandbox, install):
+    first, first_original, new, before = rekey_world(sandbox, install)
+    result = sandbox.run("--rekey", "--identity", str(install.key))
+    assert result.code == 0 and "re-encrypted 1 backup(s)" in result.output and "left 1" in result.output, \
+        f"--rekey re-encrypts the backup the old key opens and leaves the other: {result}"
+    changed = [path for path, (data, _) in before.items() if path.read_bytes() != data]
+    assert len(changed) == 1 and all(path.stat().st_mtime_ns == mtime for path, (_, mtime) in before.items()), \
+        "one backup changed, and each keeps its time"
+    assert not list(install.backups.glob(".*")), "no partial file is left"
+    assert install.restore(first).code == 1, "the old key no longer opens it"
+    result = install.restore(first, identity=new)
+    assert result.code == 0 and first.read_text() == first_original, f"the new key opens it: {result}"
+
+
+def test_rekey_at_a_terminal_asks_for_the_old_code(sandbox, install):
+    first, first_original, new, _ = rekey_world(sandbox, install)
+    result = at_terminal("--answer", "Old recovery code: ", install.code,
+                         "--", sys.executable, str(REPO / "scrubscript.py"), "--rekey")
+    assert result.code == 0 and "re-encrypted 1 backup(s)" in result.output and install.code not in result.output, \
+        f"--rekey at a terminal asks for the old code and does not show it: {result}"
+    assert install.restore(first, identity=new).code == 0, "the new key opens the moved backup"
+
+
+def test_rekey_refuses_without_a_post_quantum_key_and_outside_a_terminal(sandbox, install):
+    first, _ = install.secret_file("first.txt")
+    sandbox.run("--apply", str(first))
+    before = {path: path.read_bytes() for path in install.backups.glob("*.age")}
+    no_code = sandbox.run("--rekey")
+    classic = sandbox.root / "classic.key"
+    subprocess.run(["age-keygen", "-o", str(classic)], check=True, capture_output=True)
+    (sandbox.config / "backup-recipients.txt").write_text(
+        subprocess.run(["age-keygen", "-y", str(classic)], check=True, capture_output=True, text=True).stdout)
+    no_key = sandbox.run("--rekey", "--identity", str(install.key))
+    assert no_code.code != 0 and "run --rekey without --identity yourself, in a terminal" in no_code.output, \
+        f"--rekey asks for the code only at a terminal: {no_code}"
+    assert no_key.code != 0 and "--setup` first" in no_key.output, f"--rekey needs a post-quantum key: {no_key}"
+    assert {path: path.read_bytes() for path in install.backups.glob("*.age")} == before, "and changes no backup"

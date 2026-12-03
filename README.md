@@ -111,6 +111,7 @@ scrubscript --status                 # when the last full scrub ran, how many se
 scrubscript --doctor                 # check gitleaks, your rules, the folders and the hooks
 scrubscript --setup                  # set up backups, and see the recovery code once
 scrubscript --restore path/to/file   # put back what scrubscript redacted there; asks for the recovery code
+scrubscript --rekey                  # after a new --setup, move the older backups onto its key; asks for the old code
 ```
 
 Nothing is rewritten without `--apply`, and a secret's value is never printed. `--apply` skips a session written in the last 60 minutes, in case it is still in use; `--ended` says it is over. The first `--all --apply` over a long history takes a while; after that, `--all` reads only the sessions written since.
