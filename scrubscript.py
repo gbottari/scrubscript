@@ -115,7 +115,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Claude Code keeps its files here, or in the folder CLAUDE_CONFIG_DIR names.
 CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
