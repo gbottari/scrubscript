@@ -38,6 +38,12 @@ uvx scrubscript --all
 
 It lists each file that holds a secret, never the secret itself, and ends with the total, as in the recording above.
 
+With [Homebrew](https://brew.sh), on macOS or Linux, one line installs scrubscript with gitleaks and age, and the audit is then `scrubscript --all`:
+
+```
+brew install gbottari/scrubscript/scrubscript
+```
+
 ## 🚀 Install
 
 You need Linux or macOS, Python 3.9 or later, [gitleaks](https://github.com/gitleaks/gitleaks#installing) 8.19.1 or later, which finds the secrets, and [age](https://github.com/FiloSottile/age) 1.3 or later, which encrypts the backup every redaction keeps to a post-quantum key: `brew install gitleaks age`, or your package manager if it packages those versions. Without age, scrubscript redacts nothing.
