@@ -12,6 +12,11 @@ Each is an environment variable.
 | `SCRUBSCRIPT_MEMORY_MAX` | `2G` | Memory cap per scrub, under systemd. A scrub that passes it is killed with SIGKILL, and `--all` says so in its closing lines |
 | `SCRUBSCRIPT_GITLEAKS` | `gitleaks` | The gitleaks binary |
 | `SCRUBSCRIPT_PROJECTS` | `projects` under `~/.claude`, or under `CLAUDE_CONFIG_DIR` | Where the transcripts are |
+| `SCRUBSCRIPT_STATE` | `scrubscript/last-full-scrub.json` under `XDG_STATE_HOME`, or under `~/.local/state` | The file that records the last full scrub, and so the folder scrubscript keeps its own files in |
+
+`SCRUBSCRIPT_STATE` moves more than one file. Everything scrubscript keeps beside that file moves with it: the backups (`backups`), the hook log (`hooks.log`, and the older one beside it), the sweep records (`sweep-*.json`), the sweep's lock and start mark, the started marks (`started`), and the folders and marks for waiting, pending, restoring and restored files. Setting `XDG_STATE_HOME` moves them the same way.
+
+`--restore` and `--rekey` look for backups only in that folder. If you set `SCRUBSCRIPT_STATE` or `XDG_STATE_HOME` for a scrub, set the same value when you run `--restore` or `--rekey`.
 
 ## Your own rules
 
