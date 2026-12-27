@@ -9,6 +9,11 @@ a second rewind gives back the original file, byte for byte.
 The session is saved in your own ~/.claude, as any session is. scrubscript's choice and
 state are this test's own, under ~/.cache, and the test scrubs the session again when
 it is done.
+
+A run leaves the session's project folder and its file-history copies in your config
+folder, and its state in ~/.cache/scrubscript-rewind-test-state until the next run deletes
+it. An installed scrubscript also scrubs the session 10 minutes after it ends.
+docs/testing.md says how to clear up.
 """
 
 import json
@@ -48,6 +53,9 @@ def test_restored_copies_let_a_second_rewind_give_back_the_file():
     env.update(SCRUBSCRIPT_STATE=str(state / "last-full-scrub.json"), SCRUBSCRIPT_HOOK_LOG=str(state / "hooks.log"),
                SCRUBSCRIPT_DELAY_SECONDS="600")
     shutil.rmtree(state, ignore_errors=True)
+    # A sweep counts as just started, so no session start here begins one over your other sessions.
+    state.mkdir()
+    (state / "sweep-started").write_text("1")
     work = Path(tempfile.mkdtemp(prefix="scrubscript-rewind-", dir=Path.home() / ".cache"))
     scrub_env = dict(env, XDG_CONFIG_HOME=str(work / "config"))
     token = fresh_token()
@@ -60,8 +68,10 @@ def test_restored_copies_let_a_second_rewind_give_back_the_file():
         return text.replace(token, "<token>")[:400]
 
     try:
+        # --setup ends in a sweep of its own, whatever the mark says: give it no sessions to find.
         said = subprocess.run([*TERMINAL, "--answer", "Press Enter", "", "--", *SCRIPT, "--setup"],
-                              env=scrub_env, capture_output=True, text=True).stdout
+                              env=dict(scrub_env, SCRUBSCRIPT_PROJECTS=str(work / "no-projects")),
+                              capture_output=True, text=True).stdout
         code = next(iter(re.findall(r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+", said)), None)
         assert code is not None, "setup shows a recovery code"
 

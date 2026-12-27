@@ -6,10 +6,16 @@ option on and one with it off. Each is given a fake token seven ways: in the pro
 a file the prompt mentions, in a command's output, in a file it reads, in the output of
 a command that fails, in output too long for the transcript, and in an MCP tool's
 result. With the option on, no token may be in what the transcript records as sent to
-the model, nor anywhere else in the transcript or the files beside it, but for the
-mentioned file's own record: Claude Code stores that as it came and lets no mod rewrite
-it, so it waits for the scrub when the session ends. With the option off every token
-must be there, or the first result proves nothing.
+the model, nor anywhere else in the transcript or the files beside it. With the option
+off every token must be there, or the first result proves nothing.
+
+It needs Claude Code 2.1.333 or later: before that, the mentioned file's own record
+keeps its token until the scrub when the session ends.
+
+A run leaves both sessions' project folders in your config folder. The plugin's hooks,
+loaded from this checkout, use your real scrubscript state: they log there and, once
+backups are set up, schedule a scrub of each session for 2 minutes after it ends, whose
+backups go there too. docs/testing.md says how to clear up.
 """
 
 import json
@@ -84,8 +90,8 @@ def test_live_redaction_on_keeps_tokens_from_the_model_and_off_does_not(tmp_path
     (tmp_path / "on").mkdir()
     (tmp_path / "off").mkdir()
     left, sent = session(True, tmp_path / "on")
-    assert left == ["mention"], \
-        f"with live redaction on, only a mentioned file's record keeps its token: still there from {left}"
+    assert left == [], \
+        f"with live redaction on, no token is left in the transcript or beside it: still there from {left}"
     assert sent == [], f"no token is in a request recorded as sent to the model: there from {sent}"
     left, sent = session(False, tmp_path / "off")
     assert left == list(WAYS) and sent[:2] == ["prompt", "mention"], \

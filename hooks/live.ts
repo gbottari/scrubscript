@@ -98,8 +98,9 @@ async function redact($: any, text: string, isJson = false): Promise<string> {
       warn($, 'no transcript', 'This session saves no transcript to file a backup with, and nothing is replaced without a backup.')
       return text
     }
+    // The default cwd is the session's folder, and nothing starts there once a tool call has deleted it.
     const ran = await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--filter', '--live', transcriptPath, ...(isJson ? ['--json'] : [])],
-      { stdin: text, timeoutMs: TIMEOUT_MS })
+      { cwd: $.plugin.root, stdin: text, timeoutMs: TIMEOUT_MS })
     if (ran.exitCode === 0 && !ran.isStdoutTruncated) {
       remember(ran.stderr)
       return ran.stdout
@@ -192,7 +193,7 @@ async function logSent($: any, e: any): Promise<void> {
   try {
     const { transcriptPath } = await $.session.info()
     await $.process.run(['python3', `${$.plugin.root}/scrubscript.py`, '--marker-sent', String(e.tool), '--live', transcriptPath ?? '', ...ids],
-      { timeoutMs: TIMEOUT_MS })
+      { cwd: $.plugin.root, timeoutMs: TIMEOUT_MS })
   } catch {
     // A log line is not worth failing the call over.
   }
@@ -257,8 +258,10 @@ export const register: Register = (on, options) => {
     return next({ ...e, text, ...(said ? { context: [...(e.context ?? []), said] } : {}) })
   })
 
-  // A file the prompt mentions comes in here too. What the model reads of it is
-  // rewritten; the record of the file beside that is stored as it came, whatever a mod does.
+  // A file the prompt mentions comes in here too. What the model reads of it is rewritten
+  // here; the record of the file beside that is not. When a secret was replaced, Claude Code
+  // 2.1.333 and later stores that record's content empty, and 2.1.326 to 2.1.332 stores it
+  // as it came, for the scrub when the session ends.
   on('session.append', async ($, e, next) => {
     if (!DOORS.has(e.door)) return next(e)
     const content = []

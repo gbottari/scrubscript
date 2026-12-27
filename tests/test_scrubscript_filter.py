@@ -81,6 +81,24 @@ def test_airtable_ids_are_left_alone_and_its_key_still_redacted(sandbox):
         and "airtable key: [redacted]" in result.out, f"Airtable ids left alone, its key still redacted: {result}"
 
 
+def test_a_word_as_long_as_an_airtable_key_is_left_alone_after_airtable(sandbox):
+    """Any 17 letters or digits after "airtable" read as a key when the rule does not ask for the "key" prefix.
+    Each word is split because the stock gitleaks rule, which CI runs over this file, takes it for a key."""
+    for given in ('"dataSourceType":"airtableSharedView","external' 'SourceKey":"abc123"\n',
+                  "airtable: misunder" "standings\n"):
+        result = run_split("--filter", stdin=given.encode())
+        assert result.out == given, f"a 17-letter word after airtable is left alone: {result}"
+
+
+def test_a_legacy_airtable_key_is_redacted_with_and_without_digits(sandbox):
+    """Each in a text of its own, since a value found once is replaced everywhere. No other
+    rule takes the key with no digit: generic-api-key passes over a value of letters only."""
+    for key in ("keyQ7rTz2KpW9mXaB", "keyQvrTzNKpWdmXaB"):
+        for before, after in (("airtable key: ", "\n"), ('{"airtableApiKey":"', '"}\n')):
+            result = run_split("--filter", stdin=f"{before}{key}{after}".encode())
+            assert result.out == f"{before}[redacted]{after}", f"a legacy Airtable key is redacted: {result}"
+
+
 def test_a_posthog_personal_key_is_redacted_and_a_project_key_left_alone(sandbox):
     """A PostHog personal key as an MCP server's config holds it: behind "Bearer ", and
     alone inside a transcript's JSON. Each in a text of its own, since a value found once

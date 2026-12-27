@@ -370,6 +370,52 @@ test('a tool call carrying a marker the session issued is logged, and still runs
   expect(logged[0]).toContain(TRANSCRIPT)
 })
 
+// Answers a run as the engine does once a tool call has deleted the session's folder:
+// one that names no cwd would start there, and fails.
+function folderGone(e: any) {
+  if (!e.init?.cwd) throw new Error('spawn python3 ENOENT')
+  return issuedRun(e)
+}
+
+// The folder of the script a run starts: it is there as long as the plugin is.
+function scriptFolder(e: any): string {
+  return e.argv[1].slice(0, -'/scrubscript.py'.length)
+}
+
+test('the output of a call that deleted the session\'s folder is still redacted', ON, async ($, on) => {
+  const runs: any[] = []
+  const shown = session(on, e => {
+    runs.push(e)
+    return folderGone(e)
+  })
+  on('tool.call', () => ({ result: { stdout: 'removed; GITHUB_TOKEN=the-value-the-filter-takes was set' } }))
+
+  const ran: any = await $.tool.call({ tool: 'Bash', command: 'git worktree remove .' })
+
+  expect(ran.result.stdout).toBe(`removed; GITHUB_TOKEN=${ISSUED} was set`)
+  expect(shown.length).toBe(0)
+  expect(runs.length).toBe(1)
+  expect(runs[0].init.cwd).toBe(scriptFolder(runs[0]))
+})
+
+test('a call carrying an issued marker is logged though the session\'s folder is gone', ON, async ($, on) => {
+  const runs: any[] = []
+  session(on, e => {
+    // The filter that issued the marker ran while the folder was still there.
+    if (!e.argv.includes('--marker-sent')) return issuedRun(e)
+    const ran = folderGone(e)
+    runs.push(e)
+    return ran
+  })
+  on('tool.call', () => ({ result: { stdout: '' } }))
+
+  await $.prompt.submit({ ...TYPED, text: WITH_VALUE })
+  await $.tool.call({ tool: 'Bash', command: `echo '${ISSUED}'` })
+
+  expect(runs.length).toBe(1)
+  expect(runs[0].init.cwd).toBe(scriptFolder(runs[0]))
+})
+
 test('a marker the session never issued, such as an example in a document, is not logged', ON, async ($, on) => {
   const runs: string[][] = []
   session(on, e => {

@@ -436,7 +436,7 @@ def test_setup_runs_the_age_keygen_beside_the_age_it_is_given(sandbox, monkeypat
 def classic_recipient(sandbox):
     """The public half of a new classic X25519 age key."""
     key = sandbox.root / "classic.key"
-    subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq=false", "-o", str(key)], check=True, capture_output=True)
     return subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True).stdout
 
 
