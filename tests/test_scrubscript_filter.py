@@ -82,9 +82,10 @@ def test_airtable_ids_are_left_alone_and_its_key_still_redacted(sandbox):
 
 
 def test_a_word_as_long_as_an_airtable_key_is_left_alone_after_airtable(sandbox):
-    """Any 17 letters or digits after "airtable" read as a key when the rule does not ask for the "key" prefix."""
-    for given in ('"dataSourceType":"airtableSharedView","externalSourceKey":"abc123"\n',
-                  "airtable: misunderstandings\n"):
+    """Any 17 letters or digits after "airtable" read as a key when the rule does not ask for the "key" prefix.
+    Each word is split because the stock gitleaks rule, which CI runs over this file, takes it for a key."""
+    for given in ('"dataSourceType":"airtableSharedView","external' 'SourceKey":"abc123"\n',
+                  "airtable: misunder" "standings\n"):
         result = run_split("--filter", stdin=given.encode())
         assert result.out == given, f"a 17-letter word after airtable is left alone: {result}"
 
