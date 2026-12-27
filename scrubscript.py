@@ -190,14 +190,23 @@ regexTarget = "secret"
 regexes = ['''^[a-z]+(?:-[a-z0-9]+)*-\d{4}-?\d{2}-?\d{2}$''']
 
 # Airtable names its bases, tables, fields, records, views and the rest with a
-# three-letter prefix and 14 letters and digits, which both rules read as a key after
-# "key:" or near "airtable". Its credentials take other prefixes, "pat" and the legacy
-# "key", so those are still caught.
+# three-letter prefix and 14 letters and digits, which generic-api-key reads as a key
+# after "key:". Its credentials take other prefixes, "pat" and the legacy "key", so those
+# are still caught.
 [[allowlists]]
 description = "Airtable object ids, such as a field id"
-targetRules = ["generic-api-key", "airtable-api-key"]
+targetRules = ["generic-api-key"]
 regexTarget = "secret"
 regexes = ['''^(?:app|tbl|fld|rec|viw|sel|usr|wsp)[A-Za-z0-9]{14}$''']
+
+# Replaces the stock rule of this id, which takes any 17 letters or digits after
+# "airtable", a JSON key name or a plain word too. A legacy key is "key" and 14 letters or
+# digits. An allowlist for letters only would pass a real key that holds no digit.
+[[rules]]
+id = "airtable-api-key"
+description = "Airtable legacy API key"
+regex = '''(?i)[\w.-]{0,50}?(?:airtable)(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}(key[a-z0-9]{14})(?:[\x60'"\s;]|\\[nr]|$)'''
+keywords = ["airtable"]
 
 # The stock age-secret-key rule knows only classic keys; age 1.3's post-quantum identity,
 # which --setup shows as the recovery code, carries "PQ-" before the bech32 separator.
