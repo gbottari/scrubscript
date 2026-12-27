@@ -9,6 +9,12 @@ a second rewind gives back the original file, byte for byte.
 The session is saved in your own ~/.claude, as any session is. scrubscript's choice and
 state are this test's own, under ~/.cache, and the test scrubs the session again when
 it is done.
+
+A run leaves the session's project folder and its file-history copies in your config
+folder, and its state, with a hook log and backups, in ~/.cache/scrubscript-rewind-test-state
+until the next run deletes it. An installed scrubscript uses that state too, for a scrub
+of the session 10 minutes later and for a sweep of your other recent sessions, whose
+backups then go there. docs/testing.md says how to clear up.
 """
 
 import json

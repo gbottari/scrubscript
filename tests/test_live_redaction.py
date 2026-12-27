@@ -10,6 +10,11 @@ the model, nor anywhere else in the transcript or the files beside it, but for t
 mentioned file's own record: Claude Code stores that as it came and lets no mod rewrite
 it, so it waits for the scrub when the session ends. With the option off every token
 must be there, or the first result proves nothing.
+
+A run leaves both sessions' project folders in your config folder. The plugin's hooks,
+loaded from this checkout, use your real scrubscript state: they log there and, once
+backups are set up, schedule a scrub of each session for 2 minutes after it ends, whose
+backups go there too. docs/testing.md says how to clear up.
 """
 
 import json
