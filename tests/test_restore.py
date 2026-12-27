@@ -528,7 +528,7 @@ def test_rekey_refuses_without_a_post_quantum_key_and_outside_a_terminal(sandbox
     before = {path: path.read_bytes() for path in install.backups.glob("*.age")}
     no_code = sandbox.run("--rekey")
     classic = sandbox.root / "classic.key"
-    subprocess.run(["age-keygen", "-o", str(classic)], check=True, capture_output=True)
+    subprocess.run(["age-keygen", "-pq=false", "-o", str(classic)], check=True, capture_output=True)
     (sandbox.config / "backup-recipients.txt").write_text(
         subprocess.run(["age-keygen", "-y", str(classic)], check=True, capture_output=True, text=True).stdout)
     no_key = sandbox.run("--rekey", "--identity", str(install.key))
