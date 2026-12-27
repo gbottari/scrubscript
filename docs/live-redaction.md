@@ -5,7 +5,7 @@ By default a secret sits in the transcript until the session ends. With the plug
 - **What you type.** The prompt goes to the model, the transcript and the prompt history already redacted.
 - **What a tool returns.** A command's output, a file Claude reads, the output of a command that failed, an MCP tool's result, and output too long for the transcript, which Claude Code saves in a file of its own.
 - **What a `!` command prints.** The output of a command you run at the prompt with `!` is redacted on the screen, in the transcript, and in what the model reads next.
-- **What the model is sent of a file you mention with `@`.** The file's own record in the transcript is stored as it came, because Claude Code lets no plugin rewrite it; the scrub at the end of the session redacts that.
+- **What the model is sent of a file you mention with `@`.** From Claude Code 2.1.333 on, when a secret in the file is replaced, the text sent holds the marker, and the file's own record in the transcript is stored with its content empty. Versions 2.1.326 to 2.1.332 send the marker too, but keep the secret in that record until the scrub at the end of the session.
 
 It is off by default because it changes the session, where the scrub at the end does not:
 

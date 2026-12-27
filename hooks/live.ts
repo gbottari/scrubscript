@@ -258,8 +258,10 @@ export const register: Register = (on, options) => {
     return next({ ...e, text, ...(said ? { context: [...(e.context ?? []), said] } : {}) })
   })
 
-  // A file the prompt mentions comes in here too. What the model reads of it is
-  // rewritten; the record of the file beside that is stored as it came, whatever a mod does.
+  // A file the prompt mentions comes in here too. What the model reads of it is rewritten
+  // here; the record of the file beside that is not. When a secret was replaced, Claude Code
+  // 2.1.333 and later stores that record's content empty, and 2.1.326 to 2.1.332 stores it
+  // as it came, for the scrub when the session ends.
   on('session.append', async ($, e, next) => {
     if (!DOORS.has(e.door)) return next(e)
     const content = []
